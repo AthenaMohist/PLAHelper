@@ -4416,14 +4416,20 @@
     var e1 = E.vecs[order[0]], e2 = E.vecs[order[1]], e3 = vcross(e1, e2);   // 右手系
     var moments = order.map(function (j) { return vol > 0 ? Math.sqrt(Math.max(0, E.vals[j]) / vol) / k : 0; });
     // 手性: 主轴系里表面三阶矩之积的符号(翻任一轴的方向, 为保持右手系另一轴也翻, 积不变; 镜像 → 积变号)
-    var s = [0, 0, 0];
+    var s = [0, 0, 0], J = 0;
     tris.forEach(function (t) {
       var d = [t[0] - cen[0], t[1] - cen[1], t[2] - cen[2]];
       var p1 = vdot(d, e1), p2 = vdot(d, e2), p3 = vdot(d, e3);
       s[0] += t[3] * p1 * p1 * p1; s[1] += t[3] * p2 * p2 * p2; s[2] += t[3] * p3 * p3 * p3;
+      J += t[3] * p1 * p2 * p3;
     });
     var L = Math.max(moments[2] * k, 1e-12), eps = NAMES.bom.chiralEps * area * L * L * L;
     var chiral = Math.abs(s[0]) > eps && Math.abs(s[1]) > eps && Math.abs(s[2]) > eps ? (s[0] * s[1] * s[2] > 0 ? 1 : -1) : 0;
+    // 上面的三阶矩之积在零件绕某根主轴有 180° 对称时必为 0(有两个 sᵢ = 0), 但这种零件照样分左右(用户 2026-12-15:
+    // 对称但不相同的零件被归成同一个)。补一个伪标量 J = ∮ p1·p2·p3 dA(右手主轴系): 翻任意两根轴 / 绕主轴转 180° 不变,
+    // 镜像变号, 只有真有镜面时才是 0。主矩两两相近时主轴不定, J 不可信 → 不用。原来判得出的不变(key 不跟着变)。
+    var distinct = function (x, y) { return Math.abs(x - y) > 1e-3 * Math.max(x, y, 1e-12); };
+    if (chiral === 0 && distinct(moments[0], moments[1]) && distinct(moments[1], moments[2]) && Math.abs(J) > eps) chiral = J > 0 ? 1 : -1;
     // 各曲面类型面数
     var counts = {};
     groupEntries(view, 'face', 1).forEach(function (e) { var md = modelOf('face', e.id); var t; try { t = md[NAMES.surfaceGetter]()[NAMES.surfaceInnerKey].constructor.name; } catch (x) { t = '?'; } counts[t] = (counts[t] || 0) + 1; });

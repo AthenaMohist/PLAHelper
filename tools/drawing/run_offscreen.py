@@ -22,10 +22,12 @@ except BaseException:
         import json
 
         spec = os.environ.get("PLA_DRAW_SPEC", "")
-        out = json.load(open(spec, encoding="utf-8-sig")).get("out") if spec else None
-        out = out or os.path.join(HERE, "out")
+        sp = json.load(open(spec, encoding="utf-8-sig")) if spec else {}
+        out = sp.get("out") or os.path.join(HERE, "out")
+        base = sp.get("basename") or (sp.get("title") or {}).get("pn") or "drawing"
         os.makedirs(out, exist_ok=True)
-        open(os.path.join(out, "compile_error.txt"), "w", encoding="utf-8").write(traceback.format_exc())
+        # 每张图一个错误文件(几张并行出图时不互相覆盖)
+        open(os.path.join(out, base + ".compile_error.txt"), "w", encoding="utf-8").write(traceback.format_exc())
     except BaseException:
         pass
 finally:

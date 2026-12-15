@@ -656,23 +656,53 @@ pub fn is_import_group(name: &str) -> bool {
 pub fn looks_standard(name: &str, pn: &str) -> bool {
     let s = format!("{name} {pn}");
     let low = s.to_lowercase();
-    const WORDS: [&str; 22] = [
-        "螺钉", "螺栓", "螺丝", "螺母", "垫圈", "平垫", "弹垫", "垫片", "销", "轴承", "杯内六", "内六角", "沉头", "半圆头", "挡圈", "卡簧", "平键", "铆钉", "screw", "bolt", "washer", "bearing",
+    // 自制件常见的字(2026-12-15 用户: 一些零件默认是外购 —— "轴承座""销轴座""leadscrew mount""支架 M4x2 孔"被当成了标准件)
+    const CUSTOM: [&str; 19] = ["座", "板", "架", "块", "盖", "壳", "支撑", "安装", "夹具", "治具", "mount", "bracket", "plate", "holder", "housing", "base", "adapter", "jig", "fixture"];
+    if CUSTOM.iter().any(|w| low.contains(w)) {
+        return false;
+    }
+    const WORDS: [&str; 21] = [
+        "螺钉", "螺栓", "螺丝", "螺母", "垫圈", "平垫", "弹垫", "销钉", "轴承", "杯内六", "内六角", "沉头", "半圆头", "挡圈", "卡簧", "平键", "铆钉", "screw", "bolt", "washer", "bearing",
     ];
     if WORDS.iter().any(|w| low.contains(w)) {
+        return true;
+    }
+    // "销" 单独成词(定位销 / 圆柱销 / 弹簧销 / "销 3x10"), 不认"插销""销轴"这类自制件里的字
+    if ["定位销", "圆柱销", "圆锥销", "弹簧销", "开口销", "弹性销"].iter().any(|w| low.contains(w)) || low.split_whitespace().next() == Some("销") {
         return true;
     }
     if low.contains("gb/t") || low.contains("din ") || low.contains("din9") || low.contains("iso 4") || low.contains("iso4") {
         return true;
     }
-    // M3x10 / M4×12 规格
-    let b = low.as_bytes();
-    (0..b.len()).any(|i| {
-        b[i] == b'm'
-            && (i == 0 || !b[i - 1].is_ascii_alphabetic())
-            && b.get(i + 1).is_some_and(|c| c.is_ascii_digit())
-            && low[i + 1..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').starts_with(['x', '×', '*'])
-    })
+    // M3x10 / M4×12 规格: 只认名字的第一个或最后一个词(中间的"M4x2 孔"是在说孔)
+    let spec = |w: &str| {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '×' && c != '*');
+        let Some(rest) = w.strip_prefix('m') else { return false };
+        rest.starts_with(|c: char| c.is_ascii_digit()) && rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').starts_with(['x', '×', '*'])
+    };
+    let lname = name.to_lowercase();
+    let lw: Vec<&str> = lname.split_whitespace().collect();
+    lw.first().is_some_and(|w| spec(w)) || lw.last().is_some_and(|w| spec(w)) || {
+        // "杯内六M3x10.001" 这类名字和规格连写: 规格在开头或紧跟在汉字后面
+        let b = lname.as_bytes();
+        (0..b.len()).any(|i| {
+            b[i] == b'm' && (i == 0 || !b[i - 1].is_ascii()) && b.get(i + 1).is_some_and(|c| c.is_ascii_digit()) && lname[i + 1..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').starts_with(['x', '×', '*'])
+        })
+    }
+}
+
+/// 整个模型都在一个"导入文件"组里(自己的模型从 STEP 导进来的, 顶层组叫 xxx.step): 这时别把这个组当外购组件。
+pub fn import_is_whole_model(lines: &Value) -> bool {
+    let mut tops: Vec<String> = Vec::new();
+    for l in lines.as_array().into_iter().flatten() {
+        for m in l["members"].as_array().into_iter().flatten() {
+            let top = m["path"].as_array().and_then(|p| p.first()).and_then(|g| g.as_str()).unwrap_or("").to_string();
+            if !tops.contains(&top) {
+                tops.push(top);
+            }
+        }
+    }
+    tops.len() == 1 && is_import_group(&tops[0])
 }
 
 /// 装配图 key: ASM_KEY = 整个范围; ASM_KEY + ":" + 组名 = 某个顶层组(方案 / 子装配)。
@@ -692,6 +722,8 @@ pub fn is_asm(key: &str) -> bool {
 /// purchased = 人标的外购组(组名, 与名字像导入文件的组同样处理)。
 pub fn asm_lines(lines: &Value, info: &dyn Fn(&str) -> RowInfo, group: Option<&str>, purchased: &[String]) -> Vec<AsmLine> {
     let is_sub = |p: &str| is_import_group(p) || purchased.iter().any(|g| g == p);
+    // 整个模型在一个导入组里(自己的模型从 STEP 导进来): 顶层那个组不合成外购件
+    let whole = import_is_whole_model(lines);
     let mut out: Vec<AsmLine> = Vec::new();
     // 外购组: 前缀路径 → (行下标, 每个 BOM 行在组里的实例数)
     let mut subs: Vec<(String, usize, BTreeMap<String, u64>)> = Vec::new();
@@ -707,7 +739,7 @@ pub fn asm_lines(lines: &Value, info: &dyn Fn(&str) -> RowInfo, group: Option<&s
                 }
             }
             let id = m["id"].as_str().unwrap_or("").to_string();
-            match path.iter().position(|p| is_sub(p)) {
+            match path.iter().enumerate().position(|(i, p)| is_sub(p) && !(whole && i == 0 && !purchased.iter().any(|g| g == p))) {
                 Some(i) => {
                     let prefix = path[..=i].join("/");
                     let si = match subs.iter().position(|s| s.0 == prefix) {
@@ -799,10 +831,30 @@ pub fn all_groups(lines: &Value) -> Vec<String> {
 
 /// 零件的全部实例都在外购组里(导入文件组或人标的组)。
 pub fn member_bought(members: &Value, purchased: &[String]) -> bool {
+    member_bought_ex(members, purchased, false)
+}
+
+/// 同上; whole_import = 整个模型在一个导入文件组里(import_is_whole_model): 顶层那个组不算外购组件(组里更深的导入组照算)。
+pub fn member_bought_ex(members: &Value, purchased: &[String], whole_import: bool) -> bool {
     members.as_array().is_some_and(|ms| {
         !ms.is_empty()
-            && ms.iter().all(|m| m["path"].as_array().is_some_and(|p| p.iter().filter_map(|g| g.as_str()).any(|g| is_import_group(g) || purchased.iter().any(|x| x == g))))
+            && ms.iter().all(|m| {
+                m["path"].as_array().is_some_and(|p| {
+                    p.iter().filter_map(|g| g.as_str()).enumerate().any(|(i, g)| (is_import_group(g) && !(whole_import && i == 0)) || purchased.iter().any(|x| x == g))
+                })
+            })
     })
+}
+
+/// 外购 / 标准件判断(出图列表、批量出图、MCP 共用) → (外购组件, 标准件)。
+/// BOM「来源」列人填过就按它: 含 采购 / 外购 → 外购, 含 标准 → 标准件, 别的(代工 / 自制 …)→ 自制;
+/// 没填过才按组(导入文件组 / 人标的外购组)和名字猜(2026-12-15 用户: 一些零件默认是外购, 要能改)。
+pub fn bought_kind(origin_override: Option<&str>, members: Option<&Value>, purchased: &[String], whole_import: bool, name: &str, pn: &str) -> (bool, bool) {
+    if let Some(o) = origin_override.map(str::trim).filter(|o| !o.is_empty()) {
+        return (o.contains("采购") || o.contains("外购") || o.to_lowercase().contains("bought"), o.contains("标准"));
+    }
+    let bought = members.is_some_and(|m| member_bought_ex(m, purchased, whole_import));
+    (bought, !bought && looks_standard(name, pn))
 }
 
 /// 装配图方案 JSON(格式见 tools/drawing/compile_assembly.py 文件头)。
@@ -1179,6 +1231,10 @@ pub fn freecad_bin() -> Option<PathBuf> {
 
 /// 编译一张图(阻塞, 15–90 s; 在后台线程调用): draw.ps1 -Spec <spec> -Png → PDF / SVG / PNG / 报告。
 pub fn compile(tools: &Path, spec_file: &Path) -> Result<String, String> {
+    // 错误文件按图名分开(<base>.compile_error.txt, 几张并行出图时不互相覆盖); 先删掉上次的, 免得读到旧错误
+    let base = spec_file.file_name().and_then(|n| n.to_str()).map(|n| n.trim_end_matches(".spec.json").to_string()).unwrap_or_default();
+    let err_file = spec_file.with_file_name(format!("{base}.compile_error.txt"));
+    let _ = std::fs::remove_file(&err_file);
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(tools.join("draw.ps1")).arg("-Spec").arg(spec_file).arg("-Png");
     #[cfg(windows)]
@@ -1191,7 +1247,7 @@ pub fn compile(tools: &Path, spec_file: &Path) -> Result<String, String> {
     if out.status.success() {
         Ok(text.lines().last().unwrap_or("").to_string())
     } else {
-        let err = spec_file.parent().and_then(|d| std::fs::read_to_string(d.join("compile_error.txt")).ok()).unwrap_or_default();
+        let err = std::fs::read_to_string(&err_file).unwrap_or_default();
         let tail: Vec<&str> = err.lines().rev().take(3).collect();
         Err(format!("{text}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")).trim().to_string())
     }
@@ -1338,6 +1394,31 @@ mod tests {
         for (n, pn) in [("Extruded.006", "904002001"), ("motor plate", ""), ("big platform", ""), ("Shaft adapter", ""), ("MX bracket", "")] {
             assert!(!looks_standard(n, pn), "{n} {pn}");
         }
+        // 2026-12-15: 自制件被误当标准件 / 外购
+        for (n, pn) in [("轴承座", ""), ("销轴座", ""), ("leadscrew mount", ""), ("支架 M4x2 孔", ""), ("调整垫片", ""), ("插销", ""), ("GB/T 70.1 安装板", "")] {
+            assert!(!looks_standard(n, pn), "{n} {pn}");
+        }
+        for (n, pn) in [("定位销 4x12", ""), ("M3x8", ""), ("lead screw", ""), ("深沟球轴承 6001", "")] {
+            assert!(looks_standard(n, pn), "{n} {pn}");
+        }
+    }
+
+    #[test]
+    fn bought_override_and_whole_import() {
+        let lines = json!([
+            {"key": "a", "members": [{"id": "1", "path": ["jig.step", "frame"]}]},
+            {"key": "b", "members": [{"id": "2", "path": ["jig.step", "motor.step"]}]}
+        ]);
+        assert!(import_is_whole_model(&lines), "整个模型在一个导入组里");
+        let ma = &lines[0]["members"];
+        assert!(member_bought(ma, &[]) && !member_bought_ex(ma, &[], true), "顶层导入组不算外购");
+        assert!(member_bought_ex(&lines[1]["members"], &[], true), "里面的导入组照算");
+        // 来源列人填过就按它
+        assert_eq!(bought_kind(Some("代工"), Some(&lines[1]["members"]), &[], false, "x", ""), (false, false));
+        assert_eq!(bought_kind(Some("采购"), None, &[], false, "plate", ""), (true, false));
+        assert_eq!(bought_kind(None, None, &[], false, "M3x8", ""), (false, true));
+        let two = json!([{"key": "a", "members": [{"id": "1", "path": ["a.step"]}]}, {"key": "b", "members": [{"id": "2", "path": ["mine"]}]}]);
+        assert!(!import_is_whole_model(&two));
     }
 
     #[test]

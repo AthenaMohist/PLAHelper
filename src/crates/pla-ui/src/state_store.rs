@@ -49,11 +49,22 @@ impl StateStore {
         let fallback = exe_dir()
             .join(self.legacy_subdir.unwrap_or(self.subdir))
             .join(super::snapshot::sanitize_filename(doc_key));
-        let dir = super::snapshot::doc_side_dir(doc_key, self.subdir).unwrap_or_else(|| fallback.clone());
-        if dir != fallback && self.legacy_subdir.is_some() {
-            super::snapshot::migrate_dir(&fallback, &dir);
+        match super::snapshot::doc_side_dir(doc_key, self.subdir) {
+            // 找到文档: 以前定位不到时落在 exe 同级的(BOM / 出图 / 外发包 …)搬过来 —— 只在文档旁还没有这个目录时复制, 不删旧的
+            // (2026-12-15 用户: 3D 打印外发包生成在 PLAhelper 安装目录, 不在模型文件旁边)
+            Some(dir) => {
+                super::snapshot::migrate_dir(&fallback, &dir);
+                dir
+            }
+            None => {
+                static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let tag = format!("{}|{doc_key}", self.subdir);
+                if !cfg!(test) && WARNED.lock().map(|mut w| if w.contains(&tag) { false } else { w.push(tag); true }).unwrap_or(false) {
+                    crate::diag::log(&format!("{}: document '{doc_key}' not located, using {}", self.subdir, fallback.display()));
+                }
+                fallback
+            }
         }
-        dir
     }
 
     /// 下一个序号名 PREFIX001/PREFIX002…

@@ -45,10 +45,17 @@ impl DocState {
     }
 }
 
+/// BOM「来源」列(id = origin)是人填的(本文档覆盖或零件库条目)就返回它; 默认值不算。
+pub fn origin_override(r: &bom_table::Row, cols: &[bom_table::Col]) -> Option<String> {
+    let i = cols.iter().position(|c| c.id == "origin")?;
+    (r.overridden.get(i).copied().unwrap_or(false) || r.from_lib.get(i).copied().unwrap_or(false)).then(|| r.cells[i].trim().to_string())
+}
+
 /// BOM 扫描结果 → 零件(手填行除外)。
 pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, purchased: &[String]) -> Vec<Part> {
     let (rows, _) = bom_table::build(scan, tpl, edits, lib);
     let cols = &tpl.columns;
+    let whole = drawing::import_is_whole_model(&scan["lines"]);
     let mut out = Vec::new();
     for r in rows.iter().filter(|r| !r.manual) {
         let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
@@ -65,7 +72,8 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
         }
         title.insert("qty".into(), qty.to_string());
         let name = if get("name").is_empty() { member.1.clone() } else { get("name") };
-        let bought = line.is_some_and(|l| drawing::member_bought(&l["members"], purchased)) || drawing::looks_standard(&name, &get("pn"));
+        let (b, std_) = drawing::bought_kind(origin_override(r, cols).as_deref(), line.map(|l| &l["members"]), purchased, whole, &name, &get("pn"));
+        let bought = b || std_;
         let info = PartInfo { key: r.key.clone(), pn: get("pn"), name, qty, material: get("material"), supplier: release::process_of(edits, &r.key).to_string(), bought };
         out.push((title, member, info));
     }
@@ -208,12 +216,53 @@ pub fn write_part_spec(doc_key: &str, key: &str, sheets: &Sheets, prefs: &Prefs,
 /// B4: BOM 的一行存成零件库新条目(料号按规则自动给 —— 行里已有且库里没占用就用它; 字段 / 单价取这一行的当前值;
 /// 记下零件 key 与模型名作匹配; 认出的标准件规格记进 spec)并链接到这一行; 已进库的字段不再作为文档覆盖重复保存。返回料号。不存盘。
 pub fn lib_add_from_row(lib: &mut Library, edits: &mut Edits, tpl: &Template, row: &Row, model_name: &str) -> String {
+    let en = lib_proposal(lib, &edits.project, tpl, row, model_name);
+    lib_commit(lib, edits, en, &row.key)
+}
+
+/// 零件库里出现过的供应商名(用得多的在前): 条目表单 / 扫描新零件的供应商下拉。
+pub fn known_suppliers(lib: &Library, extra: &[String]) -> Vec<String> {
+    let mut n: BTreeMap<String, usize> = BTreeMap::new();
+    for e in &lib.entries {
+        for s in &e.suppliers {
+            let k = s.name.trim();
+            if !k.is_empty() {
+                *n.entry(k.to_string()).or_default() += 1;
+            }
+        }
+    }
+    for x in extra {
+        if !x.trim().is_empty() {
+            n.entry(x.trim().to_string()).or_default();
+        }
+    }
+    let mut v: Vec<(String, usize)> = n.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.into_iter().map(|(k, _)| k).collect()
+}
+
+/// 推荐供应商: 同类型条目里最常用的首选供应商(没有就空)。
+pub fn suggest_supplier(lib: &Library, category: &str) -> Option<String> {
+    let mut n: BTreeMap<String, usize> = BTreeMap::new();
+    for e in lib.entries.iter().filter(|e| e.category == category) {
+        if let Some(s) = e.suppliers.get(e.preferred).or_else(|| e.suppliers.first()) {
+            if !s.name.trim().is_empty() {
+                *n.entry(s.name.trim().to_string()).or_default() += 1;
+            }
+        }
+    }
+    n.into_iter().max_by_key(|(_, c)| *c).map(|(k, _)| k)
+}
+
+/// 一行 BOM → 建议的零件库条目(不改库): 料号按规则给、类型按名称 / 型号 / 材料 / 来源猜、字段取这一行、
+/// 单价 + 推荐供应商(同类型最常用的)进供应商表、认出的标准件规格进 spec。
+pub fn lib_proposal(lib: &Library, project: &str, tpl: &Template, row: &Row, model_name: &str) -> parts_lib::Entry {
     let cols = &tpl.columns;
     let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| row.cells[i].clone()).unwrap_or_default();
     let origin = get("origin");
     let category = parts_lib::guess_category(&get("name"), &get("model"), &get("material"), &origin).unwrap_or("001");
-    let pn = if get("pn").trim().is_empty() || lib.find(get("pn").trim()).is_some() { lib.next_pn_for(&edits.project, category) } else { get("pn").trim().to_string() };
-    let mut en = parts_lib::Entry { pn: pn.clone(), name: get("name"), category: category.into(), ..Default::default() };
+    let pn = if get("pn").trim().is_empty() || lib.find(get("pn").trim()).is_some() { lib.next_pn_for(project, category) } else { get("pn").trim().to_string() };
+    let mut en = parts_lib::Entry { pn, name: get("name"), category: category.into(), ..Default::default() };
     for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && c.id != "pn" && c.id != "unit_price") {
         let v = get(&c.id);
         if !v.trim().is_empty() {
@@ -221,8 +270,10 @@ pub fn lib_add_from_row(lib: &mut Library, edits: &mut Edits, tpl: &Template, ro
         }
     }
     let price = get("unit_price");
-    if price.trim().parse::<f64>().is_ok_and(|p| p != 0.0) {
-        en.suppliers.push(parts_lib::Supplier { price, date: parts_lib::today(), ..Default::default() });
+    let has_price = price.trim().parse::<f64>().is_ok_and(|p| p != 0.0);
+    let sup = suggest_supplier(lib, category).unwrap_or_default();
+    if has_price || !sup.is_empty() {
+        en.suppliers.push(parts_lib::Supplier { name: sup, price: if has_price { price } else { String::new() }, currency: "CNY".into(), date: parts_lib::today(), ..Default::default() });
     }
     if !model_name.is_empty() && model_name != en.name {
         en.aliases.push(model_name.to_string());
@@ -236,9 +287,20 @@ pub fn lib_add_from_row(lib: &mut Library, edits: &mut Edits, tpl: &Template, ro
             en.fields.insert("model".into(), sp.text());
         }
     }
+    en
+}
+
+/// 建议的条目存进库并链接到这一行(料号空了 / 被占了就重新给); 已进库的字段不再作为文档覆盖重复保存。返回料号。不存盘。
+pub fn lib_commit(lib: &mut Library, edits: &mut Edits, mut en: parts_lib::Entry, row_key: &str) -> String {
+    en.pn = en.pn.trim().to_string();
+    if en.pn.is_empty() || lib.find(&en.pn).is_some() {
+        en.pn = lib.next_pn_for(&edits.project, &en.category);
+    }
+    en.suppliers.retain(|s| !s.name.trim().is_empty() || !s.price.trim().is_empty());
+    let pn = en.pn.clone();
     lib.upsert(en);
-    edits.links.insert(row.key.clone(), pn.clone());
-    if let Some(m) = edits.parts.get_mut(&row.key) {
+    edits.links.insert(row_key.to_string(), pn.clone());
+    if let Some(m) = edits.parts.get_mut(row_key) {
         m.retain(|k, _| k == "usage" || k == "sets");
     }
     pn

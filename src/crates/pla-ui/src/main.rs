@@ -202,6 +202,13 @@ struct PlaApp {
     bom_edits: pla_ui::bom_table::Edits,
     bom_edits_doc: String,
     bom_cell_buf: std::collections::HashMap<String, String>,
+    /// BOM 多选(行 key)/ 上次点的行号(Shift 连选)/ 批量改的列 id 与值(用户 2026-12-15: BOM 里不能批量改)。
+    bom_sel: std::collections::BTreeSet<String>,
+    /// 零件库「扫描新零件」: 建议的条目 (勾选, 条目, BOM 行 key)(用户 2026-12-15: 一键扫描 + 推荐默认值)。
+    lib_scan: Option<Vec<(bool, pla_ui::parts_lib::Entry, String)>>,
+    bom_sel_anchor: Option<usize>,
+    bom_batch_col: String,
+    bom_batch_val: String,
     /// B4 零件库: BOM 窗口标签(0 清单 / 1 零件库); 库内容 + 修改时间 / 上次检查(外部改了热生效);
     /// 库里搜索词; 正在编辑的条目(副本)及其原料号(None = 新建); 行"库"菜单里的搜索词。
     bom_tab: u8,
@@ -211,6 +218,8 @@ struct PlaApp {
     draw_doc: String,
     draw_sel: Option<String>,
     draw_job: Option<DrawJob>,
+    /// 并行编译中的图(最多 draw_slots() 张)。
+    draw_comp: Vec<DrawJob>,
     draw_report: Option<(String, pla_ui::drawing::Report)>,
     draw_png: Option<(String, egui::load::Bytes)>,
     /// D8: 预览显示的是上传的图纸(第几页, 共几页, 纸张 mm); None = 生成的图。
@@ -257,9 +266,11 @@ struct PlaApp {
     draw_prev_uri: Option<String>,
     draw_zoom: f32,
     draw_pan: egui::Vec2,
-    /// 批量出图: 待出的 (零件 key, 重新导出 STEP?, 标题栏); 本批 (总数, 失败的图名)。
-    draw_queue: std::collections::VecDeque<(String, bool, std::collections::BTreeMap<String, String>)>,
+    /// 批量出图: 待出的图; 本批 (总数, 失败的图名)。
+    draw_queue: std::collections::VecDeque<DrawQ>,
     draw_batch: Option<(usize, Vec<String>)>,
+    /// 这一批是"只导出 STEP"(完成提示不同, 不合订)。
+    draw_batch_step: bool,
     /// 本批的零件顺序(出完合订用); 合订 PDF 的后台线程。
     draw_batch_keys: Vec<String>,
     draw_book: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
@@ -2037,6 +2048,7 @@ fn refresh_button(ui: &mut egui::Ui, size: f32) -> egui::Response {
 }
 
 /// D1 出图任务: 导出 STEP(等 CDP 回包 FILE_EXPORT_STEP)→ 编译(后台线程跑 tools/drawing/draw.ps1)。
+/// 导出走 Plasticity 的另存为对话框, 一次只能一个(`draw_job`); 编译各起一个 FreeCAD, 可以几张并行(`draw_comp`)。
 struct DrawJob {
     key: String,
     stage: DrawStage,
@@ -2045,6 +2057,22 @@ struct DrawJob {
     t0: Instant,
     /// 本次用的标题栏(BOM 值 + 本图覆盖), 导出完编译时用。
     title: std::collections::BTreeMap<String, String>,
+    /// 只导出 STEP, 不出图(用户 2026-12-15)。
+    step_only: bool,
+}
+
+/// 出图队列的一项。export = 先重新导出 STEP; step_only = 只导出 STEP 不编译。
+#[derive(Clone)]
+struct DrawQ {
+    key: String,
+    export: bool,
+    title: std::collections::BTreeMap<String, String>,
+    step_only: bool,
+}
+
+/// 同时编译几张(每张一个离屏 FreeCAD, 各占一个多核心、约 0.5 GB): 核数 / 4, 1–3。
+fn draw_slots() -> usize {
+    std::thread::available_parallelism().map(|n| n.get() / 4).unwrap_or(1).clamp(1, 3)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2641,11 +2669,18 @@ impl PlaApp {
             bom_edits: Default::default(),
             bom_edits_doc: String::new(),
             bom_cell_buf: Default::default(),
+            bom_sel: Default::default(),
+            lib_scan: None,
+            bom_sel_anchor: None,
+            bom_batch_col: String::new(),
+            bom_batch_val: String::new(),
             bom_tab: 0,
             draw_sheets: Default::default(),
             draw_doc: String::new(),
             draw_sel: None,
             draw_job: None,
+            draw_comp: Vec::new(),
+            draw_batch_step: false,
             draw_report: None,
             draw_png: None,
             draw_up_view: None,
@@ -4424,6 +4459,125 @@ impl PlaApp {
         self.bom_cell_buf.clear();
         self.set_notice((false, t!("已存入零件库: {pn}", "Saved to the parts library: {pn}")));
     }
+    /// 供应商下拉的候选: 零件库里出现过的 + 外发包的加工厂。
+    fn known_suppliers(&self) -> Vec<String> {
+        let extra: Vec<String> = self.suppliers.list.iter().map(|s| s.name.clone()).collect();
+        pla_ui::doc_jobs::known_suppliers(&self.lib, &extra)
+    }
+
+    /// 当前 BOM 里还没链接零件库的行 (行, 模型里的名字)。
+    fn lib_unlinked_rows(&self) -> Vec<(pla_ui::bom_table::Row, String)> {
+        let Some(Ok(v)) = &self.bom_result else { return Vec::new() };
+        let (rows, _) = pla_ui::bom_table::build(v, &self.bom_tpl, &self.bom_edits, &self.lib);
+        let names: std::collections::HashMap<String, String> =
+            v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
+        rows.into_iter().filter(|r| r.link.is_none()).map(|r| {
+            let n = names.get(&r.key).cloned().unwrap_or_default();
+            (r, n)
+        }).collect()
+    }
+
+    /// 扫描新零件: 每个没进库的 BOM 行一条建议(料号依次给, 互不重复)。
+    fn lib_scan_start(&mut self) {
+        let mut tmp = self.lib.clone();
+        let mut out = Vec::new();
+        for (r, mn) in self.lib_unlinked_rows() {
+            let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.project, &self.bom_tpl, &r, &mn);
+            tmp.upsert(en.clone());
+            out.push((true, en, r.key.clone()));
+        }
+        self.lib_scan = Some(out);
+    }
+
+    /// 扫描新零件的确认表: 勾选 / 改名称、类型、材料、型号、供应商; 「详细…」= 先存这一条再进完整表单。
+    fn lib_scan_ui(&mut self, ui: &mut egui::Ui, field_cols: &[pla_ui::bom_table::Col]) {
+        let Some(mut plan) = self.lib_scan.take() else { return };
+        let cats: Vec<(String, String)> = self.lib.pn_rule.categories.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let known = self.known_suppliers();
+        let has = |id: &str| field_cols.iter().any(|c| c.id == id);
+        ui.label(egui::RichText::new(t!("{} 个新零件(按名称 / 型号 / 材料推荐了类型、料号和供应商; 改好后存入)", "{} new part(s) (type, part number and supplier suggested from name / model / material; adjust, then save)", plan.len())).strong());
+        let (mut save, mut cancel, mut detail) = (false, false, None::<usize>);
+        egui::ScrollArea::both().id_salt("lib-scan").max_height(460.0).show(ui, |ui| {
+            egui::Grid::new("lib-scan-g").striped(true).spacing([6.0, 3.0]).show(ui, |ui| {
+                for h in ["", tr("料号", "Part no."), tr("名称", "Name"), tr("类型", "Type"), tr("材料", "Material"), tr("型号", "Model"), tr("供应商", "Supplier"), ""] {
+                    ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.5));
+                }
+                ui.end_row();
+                for (i, (on, e, _)) in plan.iter_mut().enumerate() {
+                    ui.checkbox(on, "");
+                    ui.add(egui::TextEdit::singleline(&mut e.pn).desired_width(90.0));
+                    ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(150.0));
+                    let before = e.category.clone();
+                    egui::ComboBox::from_id_salt(("lib-scan-c", i)).width(120.0).selected_text(cats.iter().find(|c| c.0 == e.category).map(|c| format!("{} {}", c.0, c.1)).unwrap_or(e.category.clone())).show_ui(ui, |ui| {
+                        for (k, v) in &cats {
+                            if ui.selectable_label(e.category == *k, format!("{k} {v}")).clicked() {
+                                e.category = k.clone();
+                            }
+                        }
+                    });
+                    if e.category != before {
+                        e.pn.clear(); // 存入时按新类型重新给号
+                    }
+                    for id in ["material", "model"] {
+                        if has(id) {
+                            let mut v = e.fields.get(id).cloned().unwrap_or_default();
+                            if ui.add(egui::TextEdit::singleline(&mut v).desired_width(110.0)).changed() {
+                                if v.trim().is_empty() { e.fields.remove(id); } else { e.fields.insert(id.to_string(), v); }
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                    }
+                    if e.suppliers.is_empty() {
+                        e.suppliers.push(pla_ui::parts_lib::Supplier { currency: "CNY".into(), date: pla_ui::parts_lib::today(), ..Default::default() });
+                    }
+                    supplier_pick(ui, ("lib-scan-s", i), &mut e.suppliers[0].name, &known, 110.0);
+                    if ui.small_button(tr("详细…", "Details…")).on_hover_text(tr("先存入这一条, 再打开完整表单(单价、别名、更多供应商…)", "Saves this one first, then opens the full form (price, aliases, more suppliers…)")).clicked() {
+                        detail = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        let n_on = plan.iter().filter(|p| p.0).count();
+        ui.horizontal(|ui| {
+            save = ui.add_enabled(n_on > 0, egui::Button::new(egui::RichText::new(t!("存入勾选的 {n_on} 个", "Save {n_on} ticked")).strong())).clicked();
+            cancel = ui.button(tr("取消", "Cancel")).clicked();
+        });
+        if let Some(i) = detail {
+            let (_, e, key) = plan.remove(i);
+            let pn = pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, e, &key);
+            self.lib_save();
+            self.bom_edits_save();
+            self.bom_cell_buf.clear();
+            if let Some(e) = self.lib.find(&pn).cloned() {
+                self.lib_edit_aliases = e.aliases.join(", ");
+                self.lib_edit_orig = Some(pn);
+                self.lib_edit = Some(e);
+            }
+            self.lib_scan = (!plan.is_empty()).then_some(plan);
+            return;
+        }
+        if cancel {
+            return;
+        }
+        if !save {
+            self.lib_scan = Some(plan);
+            return;
+        }
+        let mut n = 0;
+        for (on, e, key) in plan.into_iter() {
+            if on {
+                pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, e, &key);
+                n += 1;
+            }
+        }
+        self.lib_save();
+        self.bom_edits_save();
+        self.bom_cell_buf.clear();
+        self.set_notice((false, t!("已存入零件库 {n} 个, 并链接到 BOM", "Saved {n} part(s) to the library and linked them in the BOM")));
+    }
+
     /// B4: 从 CSV 导入零件库, 报告写进 lib_import_report。
     fn lib_import(&mut self) {
         let path = self.lib_import_path.trim().trim_matches('"').to_string();
@@ -4526,7 +4680,19 @@ impl PlaApp {
             self.lib_reclass_ui(ui);
             return;
         }
+        if self.lib_scan.is_some() {
+            self.lib_scan_ui(ui, &field_cols);
+            return;
+        }
         ui.horizontal(|ui| {
+            let unlinked = self.lib_unlinked_rows().len();
+            if ui
+                .add_enabled(unlinked > 0, egui::Button::new(egui::RichText::new(t!("扫描新零件({unlinked})", "Scan new parts ({unlinked})")).strong()))
+                .on_hover_text(tr("当前 BOM 里还没进零件库的零件: 按名称 / 型号 / 材料推荐类型、料号、供应商, 看过改过再一起存入", "Parts in the current BOM that aren't in the library yet: type, part number and supplier are suggested from name / model / material; review, adjust, then save them together"))
+                .clicked()
+            {
+                self.lib_scan_start();
+            }
             ui.add(egui::TextEdit::singleline(&mut self.lib_search).hint_text(tr("搜索料号 / 名称 / 型号…", "Search part number / name / model…")).desired_width(220.0));
             if ui.button(tr("＋ 新建", "+ New")).clicked() {
                 let pn = self.lib.next_pn_for(&self.bom_edits.project, "009");
@@ -4603,8 +4769,13 @@ impl PlaApp {
                 }
                 ui.end_row();
                 for e in &entries {
-                    ui.label(&e.pn);
-                    ui.label(&e.name);
+                    // 点料号 / 名称就进编辑(用户 2026-12-15: 点击单个零件修改参数值)
+                    if ui.add(egui::Label::new(egui::RichText::new(&e.pn).color(COL_ACCENT)).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
+                        edit = Some(e.clone());
+                    }
+                    if ui.add(egui::Label::new(&e.name).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
+                        edit = Some(e.clone());
+                    }
                     ui.label(e.fields.get("model").cloned().unwrap_or_default());
                     let s = e.suppliers.get(e.preferred).or_else(|| e.suppliers.first());
                     ui.label(s.map(|s| format!("{} {}", s.price, s.currency)).unwrap_or_default()).on_hover_text(s.map(|s| t!("{} · 记录于 {}", "{} · recorded {}", s.name, s.date)).unwrap_or_default());
@@ -4671,6 +4842,7 @@ impl PlaApp {
         ui.add_space(4.0);
         ui.label(egui::RichText::new(tr("供应商(选中的 = 首选, BOM 单价取它)", "Suppliers (the selected one is preferred; BOM price uses it)")).strong());
         let mut remove: Option<usize> = None;
+        let known_sups = self.known_suppliers();
         egui::ScrollArea::horizontal().id_salt("lib-sup-h").show(ui, |ui| {
             egui::Grid::new("lib-sup").num_columns(9).spacing([6.0, 3.0]).show(ui, |ui| {
                 for h in ["", tr("名称", "Name"), tr("链接", "Link"), "", tr("单价", "Price"), tr("币种", "Currency"), tr("起订量", "MOQ"), tr("交期", "Lead time"), tr("记录日期", "Recorded")] {
@@ -4680,7 +4852,7 @@ impl PlaApp {
                 ui.end_row();
                 for (i, s) in e.suppliers.iter_mut().enumerate() {
                     ui.radio_value(&mut e.preferred, i, "");
-                    ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(90.0));
+                    supplier_pick(ui, ("lib-sup-name", i), &mut s.name, &known_sups, 90.0);
                     ui.add(egui::TextEdit::singleline(&mut s.url).desired_width(140.0));
                     if ui.add_enabled(s.url.starts_with("http"), egui::Button::new("↗").small()).on_hover_text(tr("在浏览器里打开", "Open in the browser")).clicked() {
                         let _ = std::process::Command::new("cmd").args(["/C", "start", "", &s.url]).spawn();
@@ -4809,37 +4981,55 @@ impl PlaApp {
             self.draw_queue.clear();
             self.draw_batch = None;
         }
-        let got = match self.draw_job.as_ref().and_then(|j| j.rx.as_ref()) {
-            Some(rx) => match rx.try_recv() {
-                Ok(r) => Some(r),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(tr("编译线程意外退出", "The compile thread exited unexpectedly").to_string())),
-            },
-            None => None,
-        };
-        if let Some(r) = got {
-            let key = self.draw_job.take().map(|j| j.key).unwrap_or_default();
+        // 收并行编译的结果
+        let mut finished = Vec::new();
+        self.draw_comp.retain(|j| match j.rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(r)) => {
+                finished.push((j.key.clone(), r));
+                false
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                finished.push((j.key.clone(), Err(tr("编译线程意外退出", "The compile thread exited unexpectedly").to_string())));
+                false
+            }
+            _ => true,
+        });
+        for (key, r) in finished {
             self.draw_compiled(&key, r);
         }
-        // 批量: 上一张出完(或起不来)就接下一张; 排空了报一次结果
-        while self.draw_job.is_none() {
-            let Some((key, export, title)) = self.draw_queue.pop_front() else { break };
-            self.draw_start(&key, export, title);
-            if self.draw_job.is_none() {
-                self.draw_failed(&key);
+        // 排队的: 要导出的等导出口空(一次一个, 走 Plasticity 的另存为), 只编译的等编译位(draw_slots 张并行);
+        // 前面的在等导出时, 后面只编译的照样先走(2026-12-15 用户: 出图太慢)
+        let slots = draw_slots();
+        let mut i = 0;
+        while i < self.draw_queue.len() {
+            let q = self.draw_queue[i].clone();
+            if self.draw_running(&q.key).is_some() {
+                i += 1;
+                continue;
+            }
+            let ok = if self.draw_needs_export(&q) { self.draw_job.is_none() } else { self.draw_comp.len() < slots };
+            if !ok {
+                i += 1;
+                continue;
+            }
+            self.draw_queue.remove(i);
+            if !self.draw_start(q.clone()) {
+                self.draw_failed(&q.key);
             }
         }
-        if self.draw_job.is_none() && self.draw_queue.is_empty() {
+        if self.draw_idle() && self.draw_queue.is_empty() {
             if let Some((n, failed)) = self.draw_batch.take() {
                 let ok = n.saturating_sub(failed.len());
-                let msg = if failed.is_empty() {
-                    t!("批量出图完成: {ok} 张", "Batch drawing done: {ok} sheet(s)")
-                } else {
-                    t!("批量出图: {ok} 张完成, 失败 {}: {}", "Batch drawing: {ok} done, {} failed: {}", failed.len(), failed.join(", "))
+                let step = std::mem::take(&mut self.draw_batch_step);
+                let msg = match (step, failed.is_empty()) {
+                    (true, true) => t!("批量导出 STEP 完成: {ok} 个", "Batch STEP export done: {ok} file(s)"),
+                    (true, false) => t!("批量导出 STEP: {ok} 个完成, 失败 {}: {}", "Batch STEP export: {ok} done, {} failed: {}", failed.len(), failed.join(", ")),
+                    (false, true) => t!("批量出图完成: {ok} 张", "Batch drawing done: {ok} sheet(s)"),
+                    (false, false) => t!("批量出图: {ok} 张完成, 失败 {}: {}", "Batch drawing: {ok} done, {} failed: {}", failed.len(), failed.join(", ")),
                 };
                 self.set_notice((!failed.is_empty(), msg));
                 // 出成了两张以上 → 顺手合订一份
-                if ok >= 2 {
+                if ok >= 2 && !step {
                     let keys = std::mem::take(&mut self.draw_batch_keys);
                     self.draw_book_start(&keys);
                 }
@@ -4947,51 +5137,92 @@ impl PlaApp {
         }
     }
 
-    /// 出一张图: 没有 STEP(或要求重新导出)→ 先让 Plasticity 导出, 回包后编译; 否则直接编译。
-    fn draw_start(&mut self, key: &str, export: bool, title: std::collections::BTreeMap<String, String>) {
-        if self.draw_job.is_some() {
+    /// 这张图在导出 / 编译吗: (阶段, 已用秒数)。
+    fn draw_running(&self, key: &str) -> Option<(DrawStage, u64)> {
+        self.draw_job.iter().chain(self.draw_comp.iter()).find(|j| j.key == key).map(|j| (j.stage, j.t0.elapsed().as_secs()))
+    }
+
+    /// 没有在导出也没有在编译的。
+    fn draw_idle(&self) -> bool {
+        self.draw_job.is_none() && self.draw_comp.is_empty()
+    }
+
+    /// 在跑或在排队。
+    fn draw_pending(&self, key: &str) -> bool {
+        self.draw_running(key).is_some() || self.draw_queue.iter().any(|q| q.key == key)
+    }
+
+    /// 这一项要先从 Plasticity 导出 STEP 吗(装配图每次都导; 只导 STEP 的当然要导)。
+    fn draw_needs_export(&self, q: &DrawQ) -> bool {
+        if q.export || q.step_only || pla_ui::drawing::is_asm(&q.key) {
+            return true;
+        }
+        let dir = pla_ui::drawing::dir(&self.doc_key);
+        self.draw_sheets.get(&q.key).is_none_or(|s| !pla_ui::drawing::file(&dir, s, "step").exists())
+    }
+
+    /// 排一张图(单张点的放在队首, 马上轮到)。已经在跑 / 在排的不重复。
+    fn draw_enqueue(&mut self, q: DrawQ, front: bool) {
+        if self.draw_pending(&q.key) {
             return;
         }
-        let Some(s) = self.draw_sheets.get(key).cloned() else { return };
-        // D8: 以上传图纸为准的图不生成(用户解锁才行)
-        if s.locked() {
+        if front {
+            self.draw_queue.push_front(q);
+        } else {
+            self.draw_queue.push_back(q);
+        }
+    }
+
+    /// 起一项: 要 STEP 的先让 Plasticity 导出(回包后编译, 或只导 STEP 就到此为止); 否则直接编译。起不来 → false(已提示)。
+    fn draw_start(&mut self, q: DrawQ) -> bool {
+        let DrawQ { key, export, title, step_only } = q;
+        let key = key.as_str();
+        let Some(s) = self.draw_sheets.get(key).cloned() else { return false };
+        // D8: 以上传图纸为准的图不生成(用户解锁才行); 只导 STEP 不受影响
+        if s.locked() && !step_only {
             self.set_notice((true, t!("{} 以上传的图纸为准(已锁定), 要重新生成先解锁", "{} follows the uploaded drawing (locked); unlock it to regenerate", s.base)));
-            return;
+            return false;
         }
-        if pla_ui::drawing::tools_dir().is_none() || pla_ui::drawing::freecad_bin().is_none() {
+        if !step_only && (pla_ui::drawing::tools_dir().is_none() || pla_ui::drawing::freecad_bin().is_none()) {
             self.set_notice((true, tr("出图需要 tools/drawing 编译器和 FreeCAD 1.1", "Drawing needs the tools/drawing compiler and FreeCAD 1.1").to_string()));
-            return;
+            return false;
         }
         let dir = pla_ui::drawing::dir(&self.doc_key);
         let step = pla_ui::drawing::file(&dir, &s, "step");
-        if pla_ui::drawing::is_asm(key) {
+        let need = self.draw_needs_export(&DrawQ { key: key.to_string(), export, title: Default::default(), step_only });
+        if !need {
+            return self.draw_compile(key, title);
+        }
+        if self.draw_job.is_some() {
+            return false;
+        }
+        let ids: Vec<String> = if pla_ui::drawing::is_asm(key) {
             // 装配图: 每次都重新导出整个范围(哪个零件动了都会影响装配)
-            let ids: Vec<String> = self.draw_asm.get(key).into_iter().flatten().flat_map(|l| l.ids.iter().cloned()).collect();
-            if ids.is_empty() {
-                self.set_notice((true, tr("BOM 里没有零件(先扫描 BOM)", "No parts in the BOM (scan the BOM first)").to_string()));
-                return;
-            }
-            let _ = export;
-            self.cdp.send(pla_bridge::cdp::CdpCmd::ExportStep { path: step.display().to_string(), ids, format: Some("AP214".into()) });
-            self.draw_job = Some(DrawJob { key: key.to_string(), stage: DrawStage::Export, rx: None, t0: Instant::now(), title });
-            return;
-        }
-        if export || !step.exists() {
-            if s.member.is_empty() {
-                self.set_notice((true, tr("这张图没有对应的模型实体(重新扫描 BOM)", "No model solid for this drawing (rescan the BOM)").to_string()));
-                return;
-            }
-            self.cdp.send(pla_bridge::cdp::CdpCmd::ExportStep { path: step.display().to_string(), ids: vec![s.member.clone()], format: Some("AP214".into()) });
-            self.draw_job = Some(DrawJob { key: key.to_string(), stage: DrawStage::Export, rx: None, t0: Instant::now(), title });
+            self.draw_asm.get(key).into_iter().flatten().flat_map(|l| l.ids.iter().cloned()).collect()
+        } else if s.member.is_empty() {
+            Vec::new()
         } else {
-            self.draw_compile(key, title);
+            vec![s.member.clone()]
+        };
+        if ids.is_empty() {
+            let msg = if pla_ui::drawing::is_asm(key) {
+                tr("BOM 里没有零件(先扫描 BOM)", "No parts in the BOM (scan the BOM first)")
+            } else {
+                tr("这张图没有对应的模型实体(重新扫描 BOM)", "No model solid for this drawing (rescan the BOM)")
+            };
+            self.set_notice((true, msg.to_string()));
+            return false;
         }
+        let _ = std::fs::create_dir_all(&dir);
+        self.cdp.send(pla_bridge::cdp::CdpCmd::ExportStep { path: step.display().to_string(), ids, format: Some("AP214".into()) });
+        self.draw_job = Some(DrawJob { key: key.to_string(), stage: DrawStage::Export, rx: None, t0: Instant::now(), title, step_only });
+        true
     }
 
     /// STEP 导出回包(只认出图面板发起的)。
     fn draw_exported(&mut self, result: Result<serde_json::Value, String>) {
         let Some(job) = self.draw_job.as_ref().filter(|j| j.stage == DrawStage::Export) else { return };
-        let (key, title) = (job.key.clone(), job.title.clone());
+        let (key, title, step_only) = (job.key.clone(), job.title.clone(), job.step_only);
         match result {
             Ok(v) => {
                 if let Some(mut s) = self.draw_sheets.get(&key).cloned() {
@@ -5005,9 +5236,15 @@ impl PlaApp {
                     self.draw_save();
                 }
                 self.draw_job = None;
-                self.draw_compile(&key, title);
-                if self.draw_job.is_none() {
-                    self.draw_failed(&key);
+                if step_only {
+                    let base = self.draw_sheets.get(&key).map(|s| s.base.clone()).unwrap_or_default();
+                    if self.draw_batch.is_none() {
+                        let p = pla_ui::drawing::dir(&self.doc_key).join(format!("{base}.step"));
+                        self.set_notice((false, t!("已导出 STEP: {}", "STEP exported: {}", p.display())));
+                    }
+                } else {
+                    // 编译排到队首: 有空的编译位就马上开始, 导出口同时去导下一个
+                    self.draw_queue.push_front(DrawQ { key, export: false, title, step_only: false });
                 }
             }
             Err(e) => {
@@ -5018,8 +5255,9 @@ impl PlaApp {
         }
     }
 
-    fn draw_compile(&mut self, key: &str, title: std::collections::BTreeMap<String, String>) {
-        let (Some(s), Some(tools)) = (self.draw_sheets.get(key).cloned(), pla_ui::drawing::tools_dir()) else { return };
+    /// 起一张编译(后台线程, 进 draw_comp 并行跑)。写方案失败 → false(已提示)。
+    fn draw_compile(&mut self, key: &str, title: std::collections::BTreeMap<String, String>) -> bool {
+        let (Some(s), Some(tools)) = (self.draw_sheets.get(key).cloned(), pla_ui::drawing::tools_dir()) else { return false };
         let dir = pla_ui::drawing::dir(&self.doc_key);
         let spec_file = if pla_ui::drawing::is_asm(key) {
             // D6: 偏好(标题栏默认字段、技术要求)垫在底下, BOM / 本图覆盖
@@ -5029,7 +5267,7 @@ impl PlaApp {
             let spec_file = pla_ui::drawing::file(&dir, &s, "spec.json");
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&spec_file, serde_json::to_vec_pretty(&spec).unwrap_or_default())) {
                 self.set_notice((true, t!("写出图方案失败: {e}", "Writing the drawing spec failed: {e}")));
-                return;
+                return false;
             }
             spec_file
         } else {
@@ -5039,14 +5277,15 @@ impl PlaApp {
                 Ok(p) => p,
                 Err(e) => {
                     self.set_notice((true, t!("写出图方案失败: {e}", "Writing the drawing spec failed: {e}")));
-                    return;
+                    return false;
                 }
             }
         };        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(pla_ui::drawing::compile(&tools, &spec_file));
         });
-        self.draw_job = Some(DrawJob { key: key.to_string(), stage: DrawStage::Compile, rx: Some(rx), t0: Instant::now(), title: Default::default() });
+        self.draw_comp.push(DrawJob { key: key.to_string(), stage: DrawStage::Compile, rx: Some(rx), t0: Instant::now(), title: Default::default(), step_only: false });
+        true
     }
 
     fn draw_compiled(&mut self, key: &str, r: Result<String, String>) {
@@ -5181,7 +5420,7 @@ impl PlaApp {
             drawings_dir: pla_ui::drawing::dir(&self.doc_key).display().to_string(),
             parts: parts.iter().map(|p| p.2.clone()).collect(),
             selected: self.draw_sel.clone(),
-            drawing: self.draw_job.as_ref().map(|j| j.key.clone()),
+            drawing: self.draw_job.iter().chain(self.draw_comp.iter()).next().map(|j| j.key.clone()),
             queued: self.draw_queue.len(),
             hwnd: self.snap_target.as_ref().map(|t| t.hwnd).unwrap_or(0),
             ts: 0,
@@ -5252,7 +5491,7 @@ impl PlaApp {
                 json!({"ok": true, "results": results})
             }
             "draw" => {
-                let skipped = self.mcp_queue_draw(&keys, req["export"].as_bool().unwrap_or(false), parts);
+                let skipped = self.mcp_queue_draw_ex(&keys, req["export"].as_bool().unwrap_or(false), req["step_only"].as_bool().unwrap_or(false), parts);
                 json!({"ok": true, "skipped": skipped})
             }
             // 还没扫过 BOM(零件清单空): 按当前范围扫一次(只读)
@@ -5331,6 +5570,11 @@ impl PlaApp {
 
     /// 排队出图(同批量出图的队列); 锁定的跳过。返回跳过的图名。
     fn mcp_queue_draw(&mut self, keys: &[String], export: bool, parts: &[(std::collections::BTreeMap<String, String>, (String, String), pla_ui::mcp_bridge::PartInfo)]) -> Vec<String> {
+        self.mcp_queue_draw_ex(keys, export, false, parts)
+    }
+
+    /// 同上; step_only = 只导出 STEP(锁定的图也能导)。
+    fn mcp_queue_draw_ex(&mut self, keys: &[String], export: bool, step_only: bool, parts: &[(std::collections::BTreeMap<String, String>, (String, String), pla_ui::mcp_bridge::PartInfo)]) -> Vec<String> {
         let mut skipped = Vec::new();
         let mut n = 0;
         for k in keys {
@@ -5340,20 +5584,21 @@ impl PlaApp {
             };
             self.draw_ensure(k, &p.0, &p.1);
             let Some(s) = self.draw_sheets.get(k) else { continue };
-            if s.locked() {
+            if s.locked() && !step_only {
                 skipped.push(format!("{} (locked)", s.base));
                 continue;
             }
-            if self.draw_queue.iter().any(|q| &q.0 == k) || self.draw_job.as_ref().is_some_and(|j| &j.key == k) {
+            if self.draw_pending(k) {
                 continue;
             }
             let mut title = p.0.clone();
             title.extend(s.title.clone());
-            self.draw_queue.push_back((k.clone(), export, title));
+            self.draw_enqueue(DrawQ { key: k.clone(), export, title, step_only }, false);
             n += 1;
         }
         if n > 0 && self.draw_batch.is_none() {
             self.draw_batch = Some((n, Vec::new()));
+            self.draw_batch_step = step_only;
             self.draw_batch_keys = Vec::new();
         }
         skipped
@@ -5419,7 +5664,7 @@ impl PlaApp {
             }
         }
         let Some((_, _, keys)) = &self.rel_wait else { return };
-        let pending = keys.iter().any(|k| self.draw_queue.iter().any(|q| &q.0 == k) || self.draw_job.as_ref().is_some_and(|j| &j.key == k));
+        let pending = keys.iter().any(|k| self.draw_pending(k));
         if pending {
             return;
         }
@@ -5884,7 +6129,7 @@ impl PlaApp {
                     if done.len() == 1 && done[0] == key {
                         let mut title = bom_title.clone();
                         title.extend(self.draw_sheets.get(key).map(|s| s.title.clone()).unwrap_or_default());
-                        self.draw_start(key, false, title);
+                        self.draw_enqueue(DrawQ { key: key.to_string(), export: false, title, step_only: false }, true);
                     } else {
                         self.mcp_queue_draw(&done, false, &parts);
                     }
@@ -5934,6 +6179,7 @@ impl PlaApp {
         if let Some(Ok(v)) = &self.bom_result {
             let (rows, _) = pla_ui::bom_table::build(v, &self.bom_tpl, &self.bom_edits, &self.lib);
             let cols = &self.bom_tpl.columns;
+            let whole_import = pla_ui::drawing::import_is_whole_model(&v["lines"]);
             for r in rows.iter().filter(|r| !r.manual) {
                 let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
                 let line = v["lines"].as_array().into_iter().flatten().find(|l| l["key"].as_str() == Some(r.key.as_str()));
@@ -5949,10 +6195,16 @@ impl PlaApp {
                 }
                 let qty = line.and_then(|l| l["qty"].as_u64()).unwrap_or(1);
                 title.insert("qty".into(), qty.to_string());
-                let bought = line.is_some_and(|l| pla_ui::drawing::member_bought(&l["members"], &self.draw_sheets.purchased));
-                // 标准件(螺钉 / 销 / 轴承 …, 看名字猜): 同外购一样不进批量, 单张还能出
+                // 外购 / 标准件(螺钉 / 销 / 轴承 …): 同外购一样不进批量, 单张还能出; BOM「来源」列人填过就按它
                 let nm = if get("name").is_empty() { member.1.clone() } else { get("name") };
-                let standard = !bought && pla_ui::drawing::looks_standard(&nm, &get("pn"));
+                let (bought, standard) = pla_ui::drawing::bought_kind(
+                    pla_ui::doc_jobs::origin_override(r, cols).as_deref(),
+                    line.map(|l| &l["members"]),
+                    &self.draw_sheets.purchased,
+                    whole_import,
+                    &nm,
+                    &get("pn"),
+                );
                 let tag = if bought {
                     tr("  (外购)", "  (purchased)")
                 } else if standard {
@@ -6056,15 +6308,26 @@ impl PlaApp {
                 if sheet.is_some_and(|s| s.model_changed && !s.locked()) {
                     mark.push_str(tr("  · 模型改过, 待重出", "  · model changed, redraw"));
                 }
-                let busy = self.draw_job.as_ref().is_some_and(|j| j.key == it.key);
+                let busy = self.draw_pending(&it.key);
                 let text = egui::RichText::new(format!("{}{}{}", it.label, mark, if busy { "  …" } else { "" }));
                 if ui.selectable_label(self.draw_sel.as_deref() == Some(it.key.as_str()), text).clicked() {
                     pick = Some(i);
                 }
             }
         });
+        if items.iter().any(|it| it.bought) {
+            ui.label(
+                egui::RichText::new(tr(
+                    "(外购)(标准件)是按组和名字猜的, 不进批量出图; 猜错了在 BOM「来源」列填 代工 / 自制(或 采购)就按你填的",
+                    "(purchased) / (standard part) are guessed from groups and names and skipped in batches; if wrong, set the BOM \"origin\" column to 代工 / 自制 (or 采购)",
+                ))
+                .size(11.0)
+                .color(COL_MUTED),
+            );
+        }
         // ---- 批量: 当前 BOM 范围里的零件(不在范围里的旧图不管) ----
         let mut batch: Option<bool> = None; // Some(包括已出过的?)
+        let mut batch_step = false; // 批量只导出 STEP
         // 批量出哪些: 装配图 + 自制件(外购组件里的零件不出零件图)
         // D8: 以上传图纸为准(锁定)的不出
         let drawable = |it: &Item| (pla_ui::drawing::is_asm(&it.key) || (!it.member.0.is_empty() && !it.bought)) && !locked_keys.contains(&it.key);
@@ -6072,7 +6335,7 @@ impl PlaApp {
         ui.horizontal(|ui| {
             if self.draw_batch.is_some() {
                 let (n, f) = self.draw_batch.as_ref().map(|(n, f)| (*n, f.len())).unwrap_or_default();
-                let left = self.draw_queue.len() + usize::from(self.draw_job.is_some());
+                let left = self.draw_queue.len() + usize::from(self.draw_job.is_some()) + self.draw_comp.len();
                 ui.label(egui::RichText::new(t!("批量出图 {}/{n}(失败 {f})", "Batch {}/{n} ({f} failed)", (n + 1).saturating_sub(left).min(n))).color(COL_ACCENT));
                 if ui.small_button(tr("停止", "Stop")).on_hover_text(tr("正在出的这张出完就停", "Stops after the current sheet")).clicked() {
                     // 当前这张出完为止; 没排上的不算失败
@@ -6083,15 +6346,30 @@ impl PlaApp {
                     }
                 }
             } else {
-                let free = self.draw_job.is_none() && !self.bom_busy;
+                let free = !self.bom_busy;
                 // 没出过的 + 模型改过待重出的
                 let todo = items.iter().filter(|it| drawable(it) && self.draw_sheets.get(&it.key).map_or(true, |s| s.compiled.is_empty() || s.model_changed)).count();
                 let all = items.iter().filter(|it| drawable(it)).count();
-                if ui.add_enabled(free && todo > 0, egui::Button::new(t!("出未出的 {todo} 张", "Draw {todo} undrawn"))).on_hover_text(tr("按 BOM 顺序一张张出(每张约 20–90 s); 可以接着在 Plasticity 里干活, 但别关文档", "Draws one by one in BOM order (~20–90 s each); you can keep working in Plasticity, but keep the document open")).clicked() {
+                let par = draw_slots();
+                let tip_par = t!(
+                    "按 BOM 顺序出: STEP 一个个导出, 编译同时跑 {par} 张(每张约 20–90 s); 可以接着在 Plasticity 里干活, 但别关文档",
+                    "In BOM order: STEPs export one by one, {par} sheets compile at a time (~20–90 s each); you can keep working in Plasticity, but keep the document open"
+                );
+                if ui.add_enabled(free && todo > 0, egui::Button::new(t!("出未出的 {todo} 张", "Draw {todo} undrawn"))).on_hover_text(tip_par.clone()).clicked() {
                     batch = Some(false);
                 }
                 if ui.add_enabled(free && all > 0, egui::Button::new(t!("全部重出 {all} 张", "Redraw all {all}"))).on_hover_text(tr("每张都重新导出 STEP 再出图(模型改过之后用)", "Re-exports every STEP, then draws (use after the model changed)")).clicked() {
                     batch = Some(true);
+                }
+                // 用户 2026-12-15: 不能批量导出 STEP / 不能只出 STEP 不出图
+                let steps = items.iter().filter(|it| pla_ui::drawing::is_asm(&it.key) || !it.member.0.is_empty()).count();
+                if ui
+                    .add_enabled(free && steps > 0, egui::Button::new(t!("导出 STEP {steps} 个", "Export {steps} STEP")))
+                    .on_hover_text(tr("只从 Plasticity 导出 STEP(不出图), 含外购件和锁定的图; 放在出图目录, 文件名 = 图名", "Exports STEP files from Plasticity only (no drawings), bought and locked parts included; into the drawings folder, named after each sheet"))
+                    .clicked()
+                {
+                    batch = Some(true);
+                    batch_step = true;
                 }
                 if n_locked > 0 {
                     ui.label(egui::RichText::new(t!("{n_locked} 张以上传图纸为准, 不出", "{n_locked} follow uploads, skipped")).size(11.0).color(COL_MUTED))
@@ -6115,16 +6393,18 @@ impl PlaApp {
             }
         });
         if let Some(redo) = batch {
-            for it in items.iter().filter(|it| drawable(it)) {
+            let want = |it: &&Item| if batch_step { pla_ui::drawing::is_asm(&it.key) || !it.member.0.is_empty() } else { drawable(it) };
+            for it in items.iter().filter(want) {
                 if !redo && self.draw_sheets.get(&it.key).is_some_and(|s| !s.compiled.is_empty() && !s.model_changed) {
                     continue;
                 }
                 self.draw_ensure(&it.key, &it.title, &it.member);
                 let mut title = it.title.clone();
                 title.extend(self.draw_sheets.get(&it.key).map(|s| s.title.clone()).unwrap_or_default());
-                self.draw_queue.push_back((it.key.clone(), redo, title));
+                self.draw_enqueue(DrawQ { key: it.key.clone(), export: redo, title, step_only: batch_step }, false);
             }
             self.draw_batch = Some((self.draw_queue.len(), Vec::new()));
+            self.draw_batch_step = batch_step;
             // 合订按 BOM 顺序收全部图(含之前出过、这批没重出的)
             self.draw_batch_keys = items.iter().map(|it| it.key.clone()).collect();
         }
@@ -6147,12 +6427,14 @@ impl PlaApp {
         let bom_title = items.iter().find(|i| i.key == key).map(|i| i.title.clone()).unwrap_or_default();
         let orig = s.clone();
         let mut go: Option<bool> = None; // Some(重新导出?)
-        let job = self.draw_job.as_ref().map(|j| (j.key == key, j.stage, j.t0.elapsed().as_secs()));
+        let mut go_step = false; // 只导出 STEP
+        let job = self.draw_running(&key);
+        let queued = job.is_none() && self.draw_queue.iter().any(|q| q.key == key);
         // ---- 操作 + 状态 ----
         let locked = s.locked();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(&s.base).strong());
-            let free = job.is_none() && !locked;
+            let free = job.is_none() && !queued && !locked;
             let why_locked = tr("以上传的图纸为准(已锁定); 要重新生成先解锁", "Follows the uploaded drawing (locked); unlock to regenerate");
             let r = ui.add_enabled(free, egui::Button::new(tr("出图", "Draw")));
             if r.on_hover_text(if locked { why_locked } else { tr("没有 STEP 时先从 Plasticity 导出; 有了直接按当前设置编译", "Exports a STEP from Plasticity if there is none, then compiles with the current settings") }).clicked() {
@@ -6162,20 +6444,31 @@ impl PlaApp {
             if r.on_hover_text(if locked { why_locked } else { tr("模型改过之后用", "Use after the model changed") }).clicked() {
                 go = Some(true);
             }
+            if ui
+                .add_enabled(job.is_none() && !queued, egui::Button::new(tr("只导出 STEP", "STEP only")))
+                .on_hover_text(tr("从 Plasticity 重新导出这个零件的 STEP, 不出图(放在出图目录)", "Re-exports this part's STEP from Plasticity without drawing (into the drawings folder)"))
+                .clicked()
+            {
+                go_step = true;
+            }
             let dir = pla_ui::drawing::dir(&self.doc_key);
             let pdf = pla_ui::drawing::file(&dir, &s, "pdf");
             if ui.add_enabled(pdf.exists(), egui::Button::new(tr("打开 PDF", "Open PDF"))).clicked() {
                 self.open_path(&pdf);
             }
+            let stp = pla_ui::drawing::file(&dir, &s, "step");
+            if stp.exists() && ui.button(tr("STEP 所在文件夹", "STEP folder")).clicked() {
+                self.open_path(&dir);
+            }
             match job {
-                Some((true, DrawStage::Export, t)) => {
+                Some((DrawStage::Export, t)) => {
                     ui.label(egui::RichText::new(t!("导出 STEP… {t}s", "Exporting STEP… {t}s")).color(COL_ACCENT));
                 }
-                Some((true, DrawStage::Compile, t)) => {
+                Some((DrawStage::Compile, t)) => {
                     ui.label(egui::RichText::new(t!("编译中… {t}s", "Compiling… {t}s")).color(COL_ACCENT));
                 }
-                Some((false, _, _)) => {
-                    ui.label(egui::RichText::new(tr("另一张图在出", "Another drawing is running")).color(COL_MUTED));
+                None if queued => {
+                    ui.label(egui::RichText::new(tr("排队中", "Queued")).color(COL_MUTED));
                 }
                 None => {}
             }
@@ -6888,10 +7181,11 @@ impl PlaApp {
             self.draw_sheets.upsert(s.clone());
             self.draw_save();
         }
-        if let Some(export) = go {
+        if go.is_some() || go_step {
             let mut title = bom_title.clone();
             title.extend(s.title.clone());
-            self.draw_start(&key, export, title);
+            // 单张点的排到队首(批量在跑时也马上轮到; 编译和别的图并行)
+            self.draw_enqueue(DrawQ { key: key.clone(), export: go.unwrap_or(false), title, step_only: go_step }, true);
         }
         // D8: 上传动作放在设置保存之后(上面会用本帧开头的副本覆盖整张图); 不算"人修正"次数
         if let Some(act) = up_act {
@@ -6997,7 +7291,7 @@ impl PlaApp {
             self.draw_zoom = 1.0;
             self.draw_pan = egui::Vec2::ZERO;
         }
-        let busy = self.draw_job.as_ref().is_some_and(|j| j.key == key);
+        let busy = self.draw_running(&key).is_some();
         let mut zoom = self.draw_zoom;
         let mut pan = self.draw_pan;
         let mut pick: Option<(f64, f64)> = None;
@@ -7334,6 +7628,66 @@ impl PlaApp {
                         }
                         let mut cell_edits: Vec<(String, String, String)> = Vec::new();
                         let mut remove_row: Option<String> = None;
+                        // ---- 批量改(多选的行): 某一列统一填一个值 / 一起排除 ----
+                        self.bom_sel.retain(|k| rows.iter().any(|r| &r.key == k));
+                        let mut excl_sel = false;
+                        if !self.bom_sel.is_empty() {
+                            let editable: Vec<&pla_ui::bom_table::Col> = cols.iter().filter(|c| c.formula.is_none()).collect();
+                            if !editable.iter().any(|c| c.id == self.bom_batch_col) {
+                                self.bom_batch_col = editable.first().map(|c| c.id.clone()).unwrap_or_default();
+                            }
+                            let ci = cols.iter().position(|c| c.id == self.bom_batch_col);
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(t!("已选 {} 行", "{} row(s) selected", self.bom_sel.len())).strong().color(COL_ACCENT));
+                                    ui.label(tr("把", "Set"));
+                                    let cur = editable.iter().find(|c| c.id == self.bom_batch_col).map(|c| c.header.clone()).unwrap_or_default();
+                                    egui::ComboBox::from_id_salt("bom-batch-col").selected_text(cur).width(110.0).show_ui(ui, |ui| {
+                                        for c in &editable {
+                                            ui.selectable_value(&mut self.bom_batch_col, c.id.clone(), &c.header);
+                                        }
+                                    });
+                                    ui.label(tr("改成", "to"));
+                                    ui.add(egui::TextEdit::singleline(&mut self.bom_batch_val).desired_width(140.0).hint_text(tr("空 = 恢复原值", "empty = restore")));
+                                    // 这一列已有的值, 点一下填进去
+                                    if let Some(ci) = ci {
+                                        let mut seen: Vec<String> = rows.iter().map(|r| r.cells[ci].trim().to_string()).filter(|s| !s.is_empty()).collect();
+                                        seen.sort();
+                                        seen.dedup();
+                                        if !seen.is_empty() {
+                                            ui.menu_button("▾", |ui| {
+                                                for s_ in seen.iter().take(30) {
+                                                    if ui.button(s_).clicked() {
+                                                        self.bom_batch_val = s_.clone();
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(tr("这一列已有的值", "Values already in this column"));
+                                        }
+                                    }
+                                    if ui.button(tr("应用到所选", "Apply to selected")).clicked() {
+                                        let v = self.bom_batch_val.trim().to_string();
+                                        for k in &self.bom_sel {
+                                            cell_edits.push((k.clone(), self.bom_batch_col.clone(), v.clone()));
+                                        }
+                                    }
+                                    if ui.button(tr("排除所选", "Exclude selected")).on_hover_text(tr("从 BOM 里排除(手动行删掉); 可恢复", "Exclude from the BOM (manual rows are deleted); restorable")).clicked() {
+                                        excl_sel = true;
+                                    }
+                                    if ui.button(tr("取消选择", "Clear selection")).clicked() {
+                                        self.bom_sel.clear();
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.label(egui::RichText::new(tr("勾选行号可多选(Shift 连选), 再批量改某一列", "Tick row numbers to select several (Shift for a range), then set a column for all")).size(11.0).color(COL_MUTED));
+                        }
+                        let sel = &mut self.bom_sel;
+                        let sel_anchor = &mut self.bom_sel_anchor;
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        let row_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
                         let buf_map = &mut self.bom_cell_buf;
                         // 列宽(表头右缘拖动; 按列 id 记住)+ 冻结前 N 列(左边一块不随横向滚动)
                         let nf = self.bom_freeze.min(cols.len());
@@ -7389,21 +7743,50 @@ impl PlaApp {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         // 冻结块: 序号 + 前 nf 列
                         egui::Grid::new("bom-grid-frozen").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
-                            fixed_label(ui, 22.0, egui::RichText::new("#").color(COL_MUTED).size(11.5));
+                            ui.horizontal(|ui| {
+                                let mut all = !row_keys.is_empty() && row_keys.iter().all(|k| sel.contains(k));
+                                if ui.checkbox(&mut all, "").on_hover_text(tr("全选 / 全不选", "Select all / none")).changed() {
+                                    if all {
+                                        sel.extend(row_keys.iter().cloned());
+                                    } else {
+                                        sel.clear();
+                                    }
+                                }
+                                fixed_label(ui, 22.0, egui::RichText::new("#").color(COL_MUTED).size(11.5));
+                            });
                             for j in 0..nf {
                                 head(ui, j, &mut ws[j]);
                             }
                             ui.end_row();
                             for (i, r) in rows.iter().enumerate() {
-                                fixed_label(ui, 22.0, if r.manual { egui::RichText::new(format!("{}*", i + 1)).color(COL_MUTED) } else { egui::RichText::new(format!("{}", i + 1)) })
-                                    .on_hover_text(if r.manual { tr("手动行(模型里没有)", "Manual row (not in the model)") } else { "" });
+                                ui.horizontal(|ui| {
+                                    let mut on = sel.contains(&r.key);
+                                    if ui.checkbox(&mut on, "").changed() {
+                                        // Shift: 从上次点的那行到这行都设成同样的状态
+                                        let range = match (*sel_anchor, shift) {
+                                            (Some(a), true) => a.min(i)..=a.max(i),
+                                            _ => i..=i,
+                                        };
+                                        for k in row_keys[range].iter() {
+                                            if on {
+                                                sel.insert(k.clone());
+                                            } else {
+                                                sel.remove(k);
+                                            }
+                                        }
+                                        *sel_anchor = Some(i);
+                                    }
+                                    let txt = if r.manual { egui::RichText::new(format!("{}*", i + 1)).color(COL_MUTED) } else { egui::RichText::new(format!("{}", i + 1)) };
+                                    fixed_label(ui, 22.0, if on { txt.color(COL_ACCENT) } else { txt })
+                                        .on_hover_text(if r.manual { tr("手动行(模型里没有)", "Manual row (not in the model)") } else { "" });
+                                });
                                 for j in 0..nf {
                                     cell(ui, r, j, ws[j]);
                                 }
                                 ui.end_row();
                             }
                             if has_sum {
-                                fixed_label(ui, 22.0, egui::RichText::new(""));
+                                fixed_label(ui, 44.0, egui::RichText::new(""));
                                 for j in 0..nf {
                                     totals_cell(ui, j, ws[j]);
                                 }
@@ -7553,7 +7936,11 @@ impl PlaApp {
                             self.bom_cell_buf.remove(&format!("{rk}|{cid}"));
                             edits_changed = true;
                         }
-                        if let Some(rk) = remove_row {
+                        let mut removes: Vec<String> = remove_row.into_iter().collect();
+                        if excl_sel {
+                            removes.extend(std::mem::take(&mut self.bom_sel));
+                        }
+                        for rk in removes {
                             if let Some(mid) = rk.strip_prefix("manual:") {
                                 self.bom_edits.manual.retain(|m| m.id != mid);
                             } else if !self.bom_edits.excluded.contains(&rk) {
@@ -10556,6 +10943,24 @@ const BOM_COLS_KEY: &str = "bom_cols";
 const DRAW_PREV_RECT_KEY: &str = "draw_prev_rect";
 
 /// 固定宽度、左对齐、超长截断的标签(表格里各行对齐用)。
+/// 供应商名: 下拉选已有的(▾), 也能直接打新名字(用户 2026-12-15: 供应商做成下拉框)。
+fn supplier_pick(ui: &mut egui::Ui, id: impl std::hash::Hash, name: &mut String, known: &[String], w: f32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add(egui::TextEdit::singleline(name).desired_width(w).hint_text(tr("供应商", "Supplier")));
+        let _ = egui::ComboBox::from_id_salt(id).width(18.0).selected_text("").show_ui(ui, |ui| {
+            if known.is_empty() {
+                ui.label(egui::RichText::new(tr("(还没有供应商, 直接输入)", "(no suppliers yet, type one)")).color(COL_MUTED));
+            }
+            for k in known {
+                if ui.selectable_label(name == k, k).clicked() {
+                    *name = k.clone();
+                }
+            }
+        });
+    });
+}
+
 fn fixed_label(ui: &mut egui::Ui, w: f32, text: egui::RichText) -> egui::Response {
     ui.allocate_ui_with_layout(egui::vec2(w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_width(w);
@@ -12641,7 +13046,7 @@ impl eframe::App for PlaApp {
         self.mcp_tick();
         self.rel_tick();
         ctx.request_repaint_after(Duration::from_secs(2));
-        if self.draw_job.is_some() || self.draw_book.is_some() {
+        if !self.draw_idle() || self.draw_book.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         if self.show_bom {

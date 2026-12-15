@@ -32,9 +32,10 @@ fn tools() -> Value {
         {"name": "list_parts", "description": "Parts in the current BOM scope with part number, name, quantity, material, supplier and drawing status (drawn / uploaded+locked / model changed / not drawn).", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "get_drawing", "description": "One part's drawing: current settings, the last compile report (dimension names and values, hole groups, warnings) and the preview image of the sheet. Use the dimension names from here in apply_drawing_changes.", "inputSchema": part},
         {"name": "apply_drawing_changes", "description": "Apply a settings patch to one or more part drawings (orientation, section, hole positions, threads, density, hide/show dims, key dims, dim text, tolerances, technical requirements, title block, datums / geometric tolerances / surface roughness - saved in the sheet settings, so they survive redrawing; never edit <base>.spec.json by hand, PLAhelper rewrites it on every draw). Applies immediately - confirm with the user first when the request was ambiguous. Locked parts (uploaded drawing) are skipped.", "inputSchema": patch_schema()},
-        {"name": "draw", "description": "Compile drawings in PLAhelper (re-exports STEP from Plasticity when needed; ~20-90 s per sheet). parts = list, or [\"undrawn\"] for every part not drawn yet or changed since. Optionally waits.", "inputSchema": {"type": "object", "properties": {
+        {"name": "draw", "description": "Compile drawings in PLAhelper (re-exports STEP from Plasticity when needed; ~20-90 s per sheet, several sheets compile in parallel). parts = list, or [\"undrawn\"] for every part not drawn yet or changed since. step_only = only export STEP files (no drawing; bought and locked parts allowed), into the drawings folder named after each sheet. Optionally waits.", "inputSchema": {"type": "object", "properties": {
             "parts": {"type": "array", "items": {"type": "string"}},
             "export": {"type": "boolean", "description": "Force STEP re-export (after the model changed)"},
+            "step_only": {"type": "boolean", "description": "Only export STEP, don't draw"},
             "wait_seconds": {"type": "integer", "description": "Wait up to this long for the sheets to finish (0 = return at once, max 600)"}
         }, "required": ["parts"]}},
         {"name": "list_rules", "description": "The user's standing drawing rules (applied by the in-app assistant to every drawing).", "inputSchema": {"type": "object", "properties": {}}},
@@ -833,8 +834,10 @@ fn call_tool(name: &str, a: &Value) -> Value {
                 return text("Nothing to draw.");
             }
             let dir = std::path::PathBuf::from(&st.drawings_dir);
-            let before: Vec<Option<std::time::SystemTime>> = keys.iter().map(|k| report_mtime(&dir, &sh, k)).collect();
-            let r = match ask(json!({"op": "draw", "keys": keys, "export": a["export"].as_bool().unwrap_or(false)}), 20) {
+            let step_only = a["step_only"].as_bool().unwrap_or(false);
+            let ext = if step_only { "step" } else { "report.json" };
+            let before: Vec<Option<std::time::SystemTime>> = keys.iter().map(|k| out_mtime(&dir, &sh, k, ext)).collect();
+            let r = match ask(json!({"op": "draw", "keys": keys, "export": a["export"].as_bool().unwrap_or(false), "step_only": step_only}), 20) {
                 Ok(v) => v,
                 Err(e) => return err(e),
             };
@@ -845,7 +848,7 @@ fn call_tool(name: &str, a: &Value) -> Value {
             let t0 = std::time::Instant::now();
             let done = loop {
                 let sh2 = drawing::load_in(&dir);
-                let done: Vec<String> = keys.iter().zip(&before).filter(|(k, b)| report_mtime(&dir, &sh2, k) != **b).map(|(k, _)| k.clone()).collect();
+                let done: Vec<String> = keys.iter().zip(&before).filter(|(k, b)| out_mtime(&dir, &sh2, k, ext) != **b).map(|(k, _)| k.clone()).collect();
                 if done.len() == keys.len() || t0.elapsed().as_secs() >= wait {
                     break done;
                 }
@@ -1020,9 +1023,10 @@ fn build_spec(h: isize, a: &Value) -> Result<Value, String> {
     Ok(json!({"built": sp.name, "bodies": st.bodies, "steps": end.saturating_sub(start), "checks": format!("{} passed", sp.checks.len()), "saved": saved}))
 }
 
-fn report_mtime(dir: &std::path::Path, sh: &drawing::Sheets, key: &str) -> Option<std::time::SystemTime> {
+/// 一张图的产物(report.json = 出完了; step = 导出完了)的修改时间。
+fn out_mtime(dir: &std::path::Path, sh: &drawing::Sheets, key: &str, ext: &str) -> Option<std::time::SystemTime> {
     let s = sh.get(key)?;
-    std::fs::metadata(dir.join(format!("{}.report.json", s.base))).and_then(|m| m.modified()).ok()
+    std::fs::metadata(dir.join(format!("{}.{ext}", s.base))).and_then(|m| m.modified()).ok()
 }
 
 fn handle(msg: &Value) -> Option<Value> {

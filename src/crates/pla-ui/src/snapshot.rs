@@ -280,18 +280,23 @@ pub fn migrate_dir(legacy: &std::path::Path, new: &std::path::Path) {
     if legacy == new || !legacy.is_dir() || new.exists() {
         return;
     }
-    if std::fs::create_dir_all(new).is_err() {
+    copy_tree(legacy, new);
+}
+
+/// 递归复制(外发包按供应商分子目录)。失败的条目跳过。
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+    if std::fs::create_dir_all(dst).is_err() {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(legacy) else { return };
-    let mut any = false;
+    let Ok(rd) = std::fs::read_dir(src) else { return };
     for e in rd.flatten() {
-        let name = e.file_name();
-        if std::fs::copy(e.path(), new.join(&name)).is_ok() {
-            any = true;
+        let p = e.path();
+        if p.is_dir() {
+            copy_tree(&p, &dst.join(e.file_name()));
+        } else {
+            let _ = std::fs::copy(&p, dst.join(e.file_name()));
         }
     }
-    let _ = any;
 }
 
 // ---------------- 收藏/改名/删除/元数据(R7-6, R7-10) ----------------
@@ -679,6 +684,22 @@ fn match_doc(cands: &mut [(SystemTime, PathBuf)], doc_key: &str) -> Option<PathB
 /// 解析 `%APPDATA%\Plasticity\Local Storage\leveldb\*.{log,ldb}` 中记录的 `.plasticity` 路径。
 /// Plasticity 将最近打开的文档列表以 JSON (`[{"path":"C:\\...\\model1.plasticity","lastOpened":...}]`)
 /// 写入 LevelDB(可能为 UTF-8 或偶/奇字节对齐的 UTF-16LE)。
+/// 读整个文件, 允许别的进程同时开着写 / 删(Windows 共享模式全开)。
+fn read_shared(p: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0x1 | 0x2 | 0x4); // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    }
+    let mut f = o.open(p).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn plasticity_leveldb_targets() -> Vec<PathBuf> {
     let mut out = Vec::new();
     let appdata = std::env::var("APPDATA")
@@ -710,7 +731,9 @@ fn plasticity_leveldb_targets() -> Vec<PathBuf> {
     files.sort_by(|a, b| b.0.cmp(&a.0)); // 新→旧
 
     for (_, file_path) in files {
-        let Ok(bytes) = std::fs::read(&file_path) else {
+        // Plasticity 开着时它自己的 .log(最新的最近文件都在里面)按独占写打开着: 普通读会被拒(共享冲突),
+        // 必须带 FILE_SHARE_READ | WRITE | DELETE 打开(2026-12-15: 最近打开的 "firmware JIG" 因此没找到, 存档落到了 exe 旁边)
+        let Some(bytes) = read_shared(&file_path) else {
             continue;
         };
         // 视图 1: UTF-8
@@ -971,6 +994,19 @@ fn dirs_home() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本机排查用(cargo test -- --ignored probe_doc_lookup --nocapture, PLA_PROBE_DOC=文档名)。
+    #[test]
+    #[ignore]
+    fn probe_doc_lookup() {
+        let key = std::env::var("PLA_PROBE_DOC").unwrap_or_default();
+        let ld = plasticity_leveldb_targets();
+        println!("leveldb targets: {}", ld.len());
+        for p in ld.iter().filter(|p| p.to_string_lossy().contains(&key)) {
+            println!("  ld hit: {} exists={}", p.display(), p.exists());
+        }
+        println!("find_latest_doc: {:?}", find_latest_doc(&key));
+    }
 
     /// 净化函数: 非法字符全替换, 边界输入兜底(返工单要求)。
     #[test]

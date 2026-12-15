@@ -10,8 +10,12 @@ $env:QT_QPA_FONTDIR = "$env:WINDIR\Fonts"
 $env:PLA_DRAW_SPEC = $specPath
 # FreeCAD 用独立的临时目录: 恢复文件不进用户缓存; 每次先清空 —— 残留的恢复目录会让启动弹"恢复文档"对话框,
 # 离屏模式下会一直挂着。(不隔离用户目录: 全新用户目录会弹 1.x 的首次启动向导, 同样挂住。)
-$fcTemp = Join-Path $env:LOCALAPPDATA 'PLAhelper\freecad-temp'
-Remove-Item $fcTemp -Recurse -Force -ErrorAction SilentlyContinue
+# 每次一个独立子目录(2026-12-15: 出图改成几张并行, 共用一个目录时后起的会把先起的 FreeCAD 的临时 / 恢复文件删掉);
+# 顺手清掉 6 小时前的残留(被强杀的那几次)
+$fcRoot = Join-Path $env:LOCALAPPDATA 'PLAhelper\freecad-temp'
+New-Item -ItemType Directory -Force $fcRoot | Out-Null
+Get-ChildItem $fcRoot -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-6) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+$fcTemp = Join-Path $fcRoot ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $fcTemp | Out-Null
 $env:FREECAD_USER_TEMP = $fcTemp
 $t = Get-Date
@@ -29,7 +33,8 @@ while (-not $p.HasExited) {
   Start-Sleep -Milliseconds 500
 }
 Remove-Item Env:QT_QPA_PLATFORM, Env:QT_QPA_FONTDIR, Env:FREECAD_USER_HOME, Env:FREECAD_USER_TEMP -ErrorAction SilentlyContinue
-if (-not $forced -and $p.ExitCode -ne 0) { Write-Output ("compile failed (exit {0}), see compile_error.txt" -f $p.ExitCode); exit 1 }
+Remove-Item $fcTemp -Recurse -Force -ErrorAction SilentlyContinue
+if (-not $forced -and $p.ExitCode -ne 0) { Write-Output ("compile failed (exit {0}), see {1}.compile_error.txt" -f $p.ExitCode, $base0); exit 1 }
 
 # 找输出(与 compile_freecad.py 的规则一致: spec.out 或 tools/drawing/out; basename 或 title.pn 或 drawing)
 $s = Get-Content -Raw -Encoding utf8 $specPath | ConvertFrom-Json
