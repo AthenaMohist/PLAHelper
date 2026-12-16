@@ -843,6 +843,11 @@
       后台副本烘焙爆炸 STEP。分期 P0 探针（model1）→ P5。
       用户确认整体方案（2026-12-16），补两条：① 自动 + 人工拖动混合（路径段带 auto / manual，重新自动只改 auto；视口里拖手柄改距离 / 方向 / 加折线）；
       ② 步骤确定后画路径虚线，每步 / 全局可开关（指导书、FreeCAD 爆炸图同样遵守）。见设计 §3a / §3b。
+  - [x] P0 探针（2026-12-16，model1，脚本 tools/lab/explode-p0/）：Plasticity 合批渲染（BatchedMesh），改物体 / LOD 网格 position 画面不动 →
+        改用"原件 visible=false + 克隆进 editor.temps.temporaryObjects"（正确遮挡、随相机、像素级复原、选中 / scene.update 不重置）；
+        helpers 层单独深度、永远在最前 → 只放手柄和"透过零件"虚线；虚线用 LineSegments2 + LineMaterial dashed（要关 frustumCulled）；
+        window 捕获阶段拦指针可完全挡住 Plasticity 的环绕 / 平移 / 缩放，移除即恢复。未测：隐藏原件能否被点中（合成点击不触发选择）。
+  - [ ] P1 数据 + 手工步骤 + 拖动手柄 + 虚线开关 + 爆炸滑块 + 复原保障（等用户说开始）。
 - [x] **D9b 形位公差进图纸设置**（2026-11-20，另一会话实际出编码器轴 / 磁环座时暴露：基准 / 形位 / 粗糙度只能手改 spec.json，PLAhelper 一重新出图就丢）：
       Sheet 加 datums / gdt / roughness（编译器格式原样存进 sheets.json，出图方案原样带上）；补丁（MCP apply_drawing_changes 与面板出图助手共用）加这三项，
       各自整体替换、空列表清掉；Rust 侧先粗查（符号名、数值、选择器只有一种且参数齐、near 三个数），坏条目整个补丁不生效；细查（找不找得到面、基准关系）仍在编译器。
