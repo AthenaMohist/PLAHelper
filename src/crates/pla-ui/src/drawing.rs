@@ -750,7 +750,10 @@ pub fn asm_lines(lines: &Value, info: &dyn Fn(&str) -> RowInfo, group: Option<&s
                             } else {
                                 path[i].trim().to_string()
                             };
-                            out.push(AsmLine { key: format!("@sub:{prefix}"), name: stem, note: "外购".into(), ..Default::default() });
+                            // 整组算一个零件的(PCBA)在 BOM 里有自己的行: 料号 / 名称从那一行来
+                            let r = info(&crate::bom_table::group_key(&path[i]));
+                            let name = if r.name.trim().is_empty() { stem } else { r.name.trim().to_string() };
+                            out.push(AsmLine { key: format!("@sub:{prefix}"), pn: r.pn, name, note: "外购".into(), ..Default::default() });
                             subs.push((prefix, out.len() - 1, BTreeMap::new()));
                             subs.len() - 1
                         }

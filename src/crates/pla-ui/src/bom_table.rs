@@ -226,6 +226,57 @@ pub struct Edits {
     /// 本文档的项目编号(料号前三位, 如 904 = OYM); 空 = 零件库规则里的默认前缀。
     #[serde(default)]
     pub project: String,
+    /// 标成 PCBA 的组(组名): 整组算一个零件(一行, key = GROUP_KEY + 组名, 可链接料号), 组里的零件不再单列, 出图当外购。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pcba: Vec<String>,
+}
+
+/// 整组算一个零件的行 key 前缀(PCBA)。
+pub const GROUP_KEY: &str = "@grp:";
+
+pub fn group_key(group: &str) -> String {
+    format!("{GROUP_KEY}{group}")
+}
+
+/// 一个实例(bom.scan 的 member)在哪个 PCBA 组里(路径上第一个标过的组)。
+pub fn kit_of<'a>(member: &Value, kits: &'a [String]) -> Option<&'a String> {
+    member["path"].as_array()?.iter().filter_map(|g| g.as_str()).find_map(|g| kits.iter().find(|k| k.as_str() == g))
+}
+
+/// PCBA 组 → (组名, 套数, 路径到这个组为止)。套数 = 组里各零件实例数的最小值(组复制了几份)。
+pub fn kit_counts(scan: &Value, kits: &[String]) -> Vec<(String, u64, String)> {
+    let mut out: Vec<(String, BTreeMap<String, u64>, String)> = Vec::new();
+    if kits.is_empty() {
+        return Vec::new();
+    }
+    for line in scan["lines"].as_array().into_iter().flatten() {
+        let key = line["key"].as_str().unwrap_or("");
+        for m in line["members"].as_array().into_iter().flatten() {
+            if let Some(k) = kit_of(m, kits) {
+                let i = match out.iter().position(|o| &o.0 == k) {
+                    Some(i) => i,
+                    None => {
+                        let path: Vec<&str> = m["path"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
+                        let upto = path.iter().position(|g| g == k).map(|i| path[..=i].join(" / ")).unwrap_or_else(|| k.clone());
+                        out.push((k.clone(), BTreeMap::new(), upto));
+                        out.len() - 1
+                    }
+                };
+                *out[i].1.entry(key.to_string()).or_default() += 1;
+            }
+        }
+    }
+    out.into_iter().map(|(k, c, p)| (k, c.values().copied().min().unwrap_or(1).max(1), p)).collect()
+}
+
+/// 这一行在 PCBA 组外还有几个实例(全部在组里 = 0)。
+pub fn qty_outside_kits(line: &Value, kits: &[String]) -> u64 {
+    let qty = line["qty"].as_u64().unwrap_or(0);
+    if kits.is_empty() {
+        return qty;
+    }
+    let inside = line["members"].as_array().into_iter().flatten().filter(|m| kit_of(m, kits).is_some()).count() as u64;
+    qty.saturating_sub(inside)
 }
 
 fn edits_path(doc_key: &str) -> PathBuf {
@@ -409,11 +460,48 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
         }
         Row { key, cells: t.columns.iter().map(|c| vals.get(&c.id).cloned().unwrap_or_default()).collect(), overridden, from_lib, manual, link, suggest, spec }
     };
+    // PCBA 组: 整组一行, 放在组里第一个零件原来的位置; 组里的零件只按组外剩下的数量列
+    let kits = kit_counts(scan, &e.pcba);
+    let mut kit_done: Vec<&str> = Vec::new();
     for line in scan["lines"].as_array().into_iter().flatten() {
         let key = line["key"].as_str().unwrap_or("").to_string();
+        for m in line["members"].as_array().into_iter().flatten() {
+            let Some(k) = kit_of(m, &e.pcba) else { continue };
+            if kit_done.contains(&k.as_str()) {
+                continue;
+            }
+            kit_done.push(k);
+            let gk = group_key(k);
+            if e.excluded.contains(&gk) {
+                continue;
+            }
+            let (qty, path) = kits.iter().find(|x| &x.0 == k).map(|x| (x.1, x.2.clone())).unwrap_or((1, k.clone()));
+            let base = |c: &Col| match c.source.as_deref() {
+                Some("name") => k.clone(),
+                Some("qty") => qty.to_string(),
+                Some("group") => path.clone(),
+                Some("remark") => "PCBA".into(),
+                Some("field") | None if c.id == "origin" => "采购".into(),
+                Some("field") | None => field_default(c),
+                _ => String::new(),
+            };
+            rows.push(fill(&base, e.parts.get(&gk), gk.clone(), false, k, None));
+        }
         if e.excluded.contains(&key) {
             continue;
         }
+        let outside = qty_outside_kits(line, &e.pcba);
+        if outside == 0 && line["qty"].as_u64().unwrap_or(0) > 0 {
+            continue;
+        }
+        let mut adjusted;
+        let line = if outside != line["qty"].as_u64().unwrap_or(0) {
+            adjusted = line.clone();
+            adjusted["qty"] = serde_json::json!(outside);
+            &adjusted
+        } else {
+            line
+        };
         let remark = crate::bom::remark(line);
         let spec = crate::std_parts::classify(&line["shape"]);
         let spec_text = spec.as_ref().map(|s| s.text()).unwrap_or_default();
@@ -521,6 +609,36 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert!(lines[0].trim_start_matches('\u{feff}').starts_with("名称,料号,Column 16,型号,用途,材料,来源,一套用量,套数,总数量"));
         assert!(lines[4].ends_with("total,4007.7"));
+    }
+
+    #[test]
+    fn pcba_group_is_one_row() {
+        let t = builtin();
+        let m = |id: &str, path: &[&str]| json!({ "id": id, "name": "x", "path": path });
+        // 两份 "Main PCBA"(每份 板 1 + 螺丝 4); 组外还有 3 个螺丝
+        let scan = json!({ "lines": [
+            { "key": "plate", "name": "Plate", "qty": 1, "material": "6061", "path": "", "members": [m("1", &["Frame"])] },
+            { "key": "board", "name": "Board", "qty": 2, "material": "FR4", "path": "",
+              "members": [m("2", &["Frame", "Main PCBA"]), m("3", &["Frame", "Main PCBA"])] },
+            { "key": "screw", "name": "M2x4", "qty": 11, "material": "", "path": "",
+              "members": (0..11).map(|i| m(&format!("s{i}"), if i < 8 { &["Frame", "Main PCBA"] } else { &["Frame"] })).collect::<Vec<_>>() },
+        ]});
+        let mut e = Edits::default();
+        e.pcba.push("Main PCBA".into());
+        let (rows, _) = build(&scan, &t, &e, &crate::parts_lib::Library::default());
+        let col = |id: &str| t.columns.iter().position(|c| c.id == id).unwrap();
+        let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, vec!["plate", "@grp:Main PCBA", "screw"], "board 全在组里不单列, 组行在它原来的位置");
+        let g = &rows[1];
+        assert_eq!((g.cells[col("name")].as_str(), g.cells[col("per_set")].as_str(), g.cells[col("origin")].as_str()), ("Main PCBA", "2", "采购"));
+        assert_eq!(rows[2].cells[col("per_set")], "3", "组外剩 3 个螺丝");
+        // 取消标记 → 回到逐个零件
+        e.pcba.clear();
+        assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 3);
+        // 排除组行
+        e.pcba.push("Main PCBA".into());
+        e.excluded.push(group_key("Main PCBA"));
+        assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 2);
     }
 
     #[test]

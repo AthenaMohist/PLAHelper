@@ -6291,8 +6291,14 @@ impl PlaApp {
             let (rows, _) = pla_ui::bom_table::build(v, &self.bom_tpl, &self.bom_edits, &self.lib);
             let cols = &self.bom_tpl.columns;
             let whole_import = pla_ui::drawing::import_is_whole_model(&v["lines"]);
+            let bought_groups = pla_ui::doc_jobs::bought_groups(&self.draw_sheets.purchased, &self.bom_edits);
             for r in rows.iter().filter(|r| !r.manual) {
                 let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
+                if r.key.starts_with(pla_ui::bom_table::GROUP_KEY) {
+                    // PCBA 组: 不出零件图; 料号 / 名称给装配图明细那一行
+                    infos.insert(r.key.clone(), pla_ui::drawing::RowInfo { pn: get("pn"), name: get("name"), material: get("material"), finish: get("finish") });
+                    continue;
+                }
                 let line = v["lines"].as_array().into_iter().flatten().find(|l| l["key"].as_str() == Some(r.key.as_str()));
                 let m = line.and_then(|l| l["members"].as_array()).and_then(|a| a.first());
                 let member = m.map(|m| (m["id"].as_str().unwrap_or("").to_string(), m["name"].as_str().unwrap_or("").to_string())).unwrap_or_default();
@@ -6304,14 +6310,14 @@ impl PlaApp {
                         title.insert(id.to_string(), x);
                     }
                 }
-                let qty = line.and_then(|l| l["qty"].as_u64()).unwrap_or(1);
+                let qty = line.map(|l| pla_ui::bom_table::qty_outside_kits(l, &self.bom_edits.pcba)).unwrap_or(1);
                 title.insert("qty".into(), qty.to_string());
                 // 外购 / 标准件(螺钉 / 销 / 轴承 …): 同外购一样不进批量, 单张还能出; BOM「来源」列人填过就按它
                 let nm = if get("name").is_empty() { member.1.clone() } else { get("name") };
                 let (bought, standard) = pla_ui::drawing::bought_kind(
                     pla_ui::doc_jobs::origin_override(r, cols).as_deref(),
                     line.map(|l| &l["members"]),
-                    &self.draw_sheets.purchased,
+                    &bought_groups,
                     whole_import,
                     &nm,
                     &get("pn"),
@@ -6328,7 +6334,7 @@ impl PlaApp {
             }
             let info = |k: &str| infos.get(k).cloned().unwrap_or_default();
             let stem = self.doc_key.rsplit(['/', '\\']).next().unwrap_or("").to_string();
-            let pur = &self.draw_sheets.purchased;
+            let pur = &bought_groups;
             let all = pla_ui::drawing::asm_lines(&v["lines"], &info, None, pur);
             if !all.is_empty() {
                 asms.push((pla_ui::drawing::asm_key(None), stem.clone(), all));
@@ -7723,6 +7729,37 @@ impl PlaApp {
                                 self.bom_cols_dirty = true;
                             }
                         });
+                        // ---- PCBA 组: 整组算一个零件(一行, 有自己的料号), 组里的零件不单列; 出图当外购 ----
+                        let groups = pla_ui::drawing::all_groups(&v["lines"]);
+                        if !groups.is_empty() {
+                            let mut kits = self.bom_edits.pcba.clone();
+                            egui::CollapsingHeader::new(t!("PCBA 组(已标 {})", "PCBA groups ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "勾上的组整组算一个零件: BOM 里一行(名称 = 组名, 数量 = 套数, 类型 PCBA, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件, 装配图明细一行",
+                                        "A ticked group counts as one part: one BOM row (name = group name, qty = number of copies, type PCBA, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased (one parts-list line)",
+                                    ))
+                                    .size(11.0)
+                                    .color(COL_MUTED),
+                                );
+                                egui::ScrollArea::vertical().id_salt("bom-pcba-list").max_height(120.0).show(ui, |ui| {
+                                    for g in &groups {
+                                        let mut on = kits.contains(g);
+                                        let lbl = if pla_ui::parts_lib::looks_pcba(g) && !on { format!("{g}  ← {}", tr("像 PCBA", "looks like a PCBA")) } else { g.clone() };
+                                        if ui.checkbox(&mut on, lbl).changed() {
+                                            kits.retain(|x| x != g);
+                                            if on {
+                                                kits.push(g.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            if kits != self.bom_edits.pcba {
+                                self.bom_edits.pcba = kits;
+                                edits_changed = true;
+                            }
+                        }
                         if let Some(sk) = v["skipped"].as_array().filter(|a| !a.is_empty()) {
                             let names: Vec<&str> = sk.iter().filter_map(|x| x["name"].as_str()).collect();
                             ui.label(egui::RichText::new(t!("{} 个实体没算进来(读不到网格): {}", "{} solid(s) skipped (no mesh): {}", sk.len(), names.join(", "))).size(11.0).color(COL_RED));

@@ -51,18 +51,37 @@ pub fn origin_override(r: &bom_table::Row, cols: &[bom_table::Col]) -> Option<St
     (r.overridden.get(i).copied().unwrap_or(false) || r.from_lib.get(i).copied().unwrap_or(false)).then(|| r.cells[i].trim().to_string())
 }
 
-/// BOM 扫描结果 → 零件(手填行除外)。
+/// 出图当外购组件的组: 人标的外购组 + 标成 PCBA 的组(装配图明细合成一行, 组里零件不出零件图)。
+pub fn bought_groups(purchased: &[String], edits: &Edits) -> Vec<String> {
+    let mut v = purchased.to_vec();
+    for g in &edits.pcba {
+        if !v.contains(g) {
+            v.push(g.clone());
+        }
+    }
+    v
+}
+
+/// BOM 扫描结果 → 零件(手填行除外; PCBA 组算一个外购零件)。
 pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, purchased: &[String]) -> Vec<Part> {
     let (rows, _) = bom_table::build(scan, tpl, edits, lib);
     let cols = &tpl.columns;
     let whole = drawing::import_is_whole_model(&scan["lines"]);
+    let bought_groups = bought_groups(purchased, edits);
+    let purchased = bought_groups.as_slice();
+    let kit_qty = bom_table::kit_counts(scan, &edits.pcba);
     let mut out = Vec::new();
     for r in rows.iter().filter(|r| !r.manual) {
         let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
         let line = scan["lines"].as_array().into_iter().flatten().find(|l| l["key"].as_str() == Some(r.key.as_str()));
         let m = line.and_then(|l| l["members"].as_array()).and_then(|a| a.first());
         let member = m.map(|m| (m["id"].as_str().unwrap_or("").to_string(), m["name"].as_str().unwrap_or("").to_string())).unwrap_or_default();
-        let qty = line.and_then(|l| l["qty"].as_u64()).unwrap_or(1);
+        // PCBA 组的行: 数量 = 套数; 零件行: 组外剩下的
+        let kit = r.key.strip_prefix(bom_table::GROUP_KEY);
+        let qty = match kit {
+            Some(k) => kit_qty.iter().find(|x| x.0 == k).map(|x| x.1).unwrap_or(1),
+            None => line.map(|l| bom_table::qty_outside_kits(l, &edits.pcba)).unwrap_or(1),
+        };
         let mut title = BTreeMap::new();
         for id in ["pn", "name", "material", "finish"] {
             let x = get(id);
@@ -73,7 +92,7 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
         title.insert("qty".into(), qty.to_string());
         let name = if get("name").is_empty() { member.1.clone() } else { get("name") };
         let (b, std_) = drawing::bought_kind(origin_override(r, cols).as_deref(), line.map(|l| &l["members"]), purchased, whole, &name, &get("pn"));
-        let bought = b || std_;
+        let bought = b || std_ || kit.is_some();
         let info = PartInfo { key: r.key.clone(), pn: get("pn"), name, qty, material: get("material"), supplier: release::process_of(edits, &r.key).to_string(), bought };
         out.push((title, member, info));
     }
@@ -260,7 +279,12 @@ pub fn lib_proposal(lib: &Library, project: &str, tpl: &Template, row: &Row, mod
     let cols = &tpl.columns;
     let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| row.cells[i].clone()).unwrap_or_default();
     let origin = get("origin");
-    let category = parts_lib::guess_category(&get("name"), &get("model"), &get("material"), &origin).unwrap_or("001");
+    let pcba_code = lib.pn_rule.pcba_code();
+    let category = if row.key.starts_with(bom_table::GROUP_KEY) || parts_lib::looks_pcba(&get("name")) {
+        pcba_code.as_str()
+    } else {
+        parts_lib::guess_category(&get("name"), &get("model"), &get("material"), &origin).unwrap_or("001")
+    };
     let pn = if get("pn").trim().is_empty() || lib.find(get("pn").trim()).is_some() { lib.next_pn_for(project, category) } else { get("pn").trim().to_string() };
     let mut en = parts_lib::Entry { pn, name: get("name"), category: category.into(), ..Default::default() };
     for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && c.id != "pn" && c.id != "unit_price") {

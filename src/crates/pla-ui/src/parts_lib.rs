@@ -102,12 +102,39 @@ impl Default for PnRule {
             ("007", "外购组件(快夹 / 合页 / 搭扣 / 气动件)"),
             ("008", "包装 / 标签 / 耗材"),
             ("009", "配件工具(工具 / 量具)"),
+            ("010", PCBA_CATEGORY),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
         PnRule { prefix: "904".into(), digits: 3, categories: c }
     }
+}
+
+/// PCBA 分类的说明(用户 2026-12-16: PCBA 是一个零件类型; 组标成 PCBA 后整组一个料号)。
+pub const PCBA_CATEGORY: &str = "PCBA(电路板组件, 整组一个料号)";
+
+impl PnRule {
+    /// PCBA 的类型码: 说明里带 PCBA 的那个(用户的表可能改过码)。
+    pub fn pcba_code(&self) -> String {
+        self.categories.iter().find(|(_, v)| v.to_lowercase().contains("pcba")).map(|(k, _)| k.clone()).unwrap_or_else(|| "010".into())
+    }
+
+    /// 没有 PCBA 分类就补一个(用第一个空着的码, 从 010 起)。返回是否补了。
+    pub fn ensure_pcba(&mut self) -> bool {
+        if self.categories.values().any(|v| v.to_lowercase().contains("pcba")) {
+            return false;
+        }
+        let code = (10..1000).map(|n| format!("{n:03}")).find(|c| !self.categories.contains_key(c)).unwrap_or_else(|| "010".into());
+        self.categories.insert(code, PCBA_CATEGORY.into());
+        true
+    }
+}
+
+/// 名字像 PCBA(电路板组件)。
+pub fn looks_pcba(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("pcba") || n.contains("电路板组件") || n.contains("线路板组件")
 }
 
 /// 由材料名猜类型码(导入时的一致性检查、存入库时给分类; 不改已有料号): 塑胶 → 001, 金属 → 002, 认不出 → None。
@@ -286,6 +313,7 @@ pub fn load_in(dir: &Path) -> Library {
     if lib.pn_rule.categories.len() == 3 && old.iter().all(|(k, v)| lib.pn_rule.categories.get(*k).map(String::as_str) == Some(*v)) {
         lib.pn_rule.categories = PnRule::default().categories;
     }
+    lib.pn_rule.ensure_pcba();
     lib
 }
 
