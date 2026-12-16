@@ -844,6 +844,13 @@ fn call_tool(name: &str, a: &Value) -> Value {
             if r["ok"] != true {
                 return err(r["error"].as_str().unwrap_or("failed").to_string());
             }
+            if r["waiting_save"] == true {
+                return text(format!(
+                    "Queued {} item(s), but the document is not saved yet (PLAhelper cannot find its file, and drawings / STEP go into the .pla folder next to it). PLAhelper is showing the user a dialog asking them to save in Plasticity; the queue starts by itself once the file is saved. Tell the user. Skipped: {}",
+                    keys.len(),
+                    r["skipped"]
+                ));
+            }
             let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(600);
             let t0 = std::time::Instant::now();
             let done = loop {
@@ -1440,6 +1447,7 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
 }
 
 fn bom_export_tool(d: &Doc, a: &Value) -> Result<Value, String> {
+    require_saved(d, "导出 BOM / BOM export")?;
     let scope = a["scope"].as_str().filter(|s| !s.is_empty());
     let (scan, m) = doc_scan(d, scope)?;
     let st = pla_ui::doc_jobs::DocState::load(&d.key);
@@ -1553,8 +1561,18 @@ fn draw_tool(d: &Doc, a: &Value) -> Result<Value, String> {
 
 // ---- 外发
 
+/// 前台文档没存盘(找不到文件): 写出的东西会落到 PLAhelper 安装目录 → 不做, 请 pla-ui 弹窗让用户先保存(用户 2026-12-16)。
+fn require_saved(d: &Doc, what: &str) -> Result<(), String> {
+    if d.bg || pla_ui::snapshot::latest_doc_cached(&d.key).is_some() {
+        return Ok(());
+    }
+    let _ = bridge::call(&json!({"op": "save_ask", "what": what}), Duration::from_secs(5));
+    Err(format!("{} is not saved yet (PLAhelper cannot find its file; output goes into the .pla folder next to it). PLAhelper is asking the user to save it in Plasticity - tell the user, and retry after they saved.", d.label))
+}
+
 fn release_tool(d: &Doc, a: &Value) -> Result<Value, String> {
     use pla_ui::release as rel;
+    require_saved(d, "生成外发包 / release package")?;
     let (scan, _) = doc_scan(d, None)?;
     let mut st = pla_ui::doc_jobs::DocState::load(&d.key);
     let parts = pla_ui::doc_jobs::bom_parts(&scan, &st.tpl, &st.edits, &st.lib, &st.sheets.purchased);

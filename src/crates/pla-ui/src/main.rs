@@ -204,6 +204,10 @@ struct PlaApp {
     bom_cell_buf: std::collections::HashMap<String, String>,
     /// BOM 多选(行 key)/ 上次点的行号(Shift 连选)/ 批量改的列 id 与值(用户 2026-12-15: BOM 里不能批量改)。
     bom_sel: std::collections::BTreeSet<String>,
+    /// 导出类任务碰上没存盘的文档: 弹窗请用户先保存(用户 2026-12-16)。Some(哪个任务在等)。
+    save_ask: Option<String>,
+    /// 文档有没有存盘(找得到文件)的缓存: (doc_key, 查的时间, 结果) —— 查一次要读 Plasticity 的最近文件表, 别每帧查。
+    doc_saved_cache: Option<(String, Instant, bool)>,
     /// 零件库「扫描新零件」: 建议的条目 (勾选, 条目, BOM 行 key)(用户 2026-12-15: 一键扫描 + 推荐默认值)。
     lib_scan: Option<Vec<(bool, pla_ui::parts_lib::Entry, String)>>,
     bom_sel_anchor: Option<usize>,
@@ -2670,6 +2674,8 @@ impl PlaApp {
             bom_edits_doc: String::new(),
             bom_cell_buf: Default::default(),
             bom_sel: Default::default(),
+            save_ask: None,
+            doc_saved_cache: None,
             lib_scan: None,
             bom_sel_anchor: None,
             bom_batch_col: String::new(),
@@ -4954,7 +4960,98 @@ impl PlaApp {
     }
 
     /// 按当前模板 + 本文档编辑 + 零件库导出一份 CSV(含手动行与合计)。
+    /// 当前文档存过盘、找得到文件吗(导出的东西要放在它旁边的 .pla 里; 找不到会落到 PLAhelper 安装目录)。
+    /// 没起名(Untitled)= 没存; 其余按最近文件表找, 结果缓存 2 s。force = 不用缓存(用户点了"已保存, 重新检查")。
+    fn doc_saved(&mut self, force: bool) -> bool {
+        let key = self.doc_key.clone();
+        if key.trim().is_empty() || key.to_lowercase().starts_with("untitled") {
+            return false;
+        }
+        if !force {
+            if let Some((k, t, ok)) = &self.doc_saved_cache {
+                if *k == key && t.elapsed() < Duration::from_secs(2) {
+                    return *ok;
+                }
+            }
+        }
+        let ok = pla_ui::snapshot::latest_doc_cached(&key).is_some();
+        self.doc_saved_cache = Some((key, Instant::now(), ok));
+        ok
+    }
+
+    /// 导出类任务开始前: 文档没存盘 → 弹窗请用户先保存, 返回 false(任务不做)。
+    fn require_saved(&mut self, what: &str) -> bool {
+        if self.doc_saved(false) {
+            return true;
+        }
+        self.save_ask = Some(what.to_string());
+        false
+    }
+
+    /// "请先保存"弹窗: 存好了(找得到文件)自动关; 排队的出图 / STEP 导出接着走。
+    fn show_save_ask(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.save_ask.clone() else { return };
+        if self.doc_saved(false) {
+            self.save_ask = None;
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new("save-ask-flashed")));
+            self.set_notice((false, t!("文档已保存, 继续: {what}", "Document saved, continuing: {what}")));
+            return;
+        }
+        let (mut recheck, mut cancel) = (false, false);
+        // 工具栏窗口很小(贴在 Plasticity 标题栏上), 弹窗单独开一个置顶小窗, 放在屏幕中间偏上; 不抢焦点
+        const W: f32 = 440.0;
+        const HGT: f32 = 190.0;
+        let mon = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
+        let builder = egui::ViewportBuilder::default()
+            .with_title(tr("请先保存文档", "Please save the document first"))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop)
+            .with_active(false)
+            .with_position(egui::pos2((mon.x - W) / 2.0, (mon.y - HGT) / 3.0))
+            .with_inner_size(egui::vec2(W, HGT));
+        let doc = if self.doc_key.trim().is_empty() { tr("当前文档", "the current document").to_string() } else { self.doc_key.clone() };
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("save-ask"), builder, |vctx, _class| {
+            egui::CentralPanel::default().frame(panel_frame().inner_margin(egui::Margin::symmetric(14.0, 12.0))).show(vctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(egui::RichText::new(tr("请先保存文档", "Please save the document first")).size(14.0).strong().color(COL_ACCENT));
+                ui.add(egui::Label::new(egui::RichText::new(t!(
+                    "「{what}」要把文件放在模型文件旁边的 .pla 文件夹里, 但 Plasticity 里的「{doc}」还没存盘(或者 PLAhelper 找不到它的文件)。",
+                    "\"{what}\" writes its files into the .pla folder next to the model file, but \"{doc}\" in Plasticity isn't saved yet (or PLAhelper can't find its file)."
+                )).color(COL_TEXT)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(tr("请先在 Plasticity 里保存(Ctrl+S)。存好后自动继续, 排队的出图 / STEP 导出不会丢。", "Save it in Plasticity first (Ctrl+S). It continues on its own once saved; queued drawings / STEP exports are kept.")).strong().color(egui::Color32::WHITE)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    recheck = ui.button(tr("已保存, 重新检查", "Saved, check again")).clicked();
+                    cancel = ui.button(tr("取消这些任务", "Cancel these tasks")).clicked();
+                });
+            });
+        });
+        if recheck {
+            self.doc_saved(true);
+        }
+        if cancel {
+            self.save_ask = None;
+            ctx.data_mut(|d| d.remove::<String>(egui::Id::new("save-ask-flashed")));
+            let n = self.draw_queue.len();
+            self.draw_queue.clear();
+            self.draw_batch = None;
+            if n > 0 {
+                self.set_notice((false, t!("已取消 {n} 个排队的出图 / 导出", "Cancelled {n} queued drawing / export task(s)")));
+            }
+        }
+        // 第一次弹出时闪一下任务栏提醒(不抢焦点)
+        let flag = egui::Id::new("save-ask-flashed");
+        if ctx.data(|d| d.get_temp::<String>(flag)).as_deref() != Some(what.as_str()) {
+            ctx.data_mut(|d| d.insert_temp(flag, what.clone()));
+            ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of("save-ask"), egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+    }
+
     fn bom_export(&mut self, scope_label: &str, scan: &serde_json::Value) -> Result<std::path::PathBuf, String> {
+        if !self.require_saved(tr("导出 BOM", "Export BOM")) {
+            return Err(tr("文档还没保存, 先在 Plasticity 里保存", "The document isn't saved yet; save it in Plasticity first").to_string());
+        }
         self.bom_template_tick();
         self.lib_tick();
         let (rows, totals) = pla_ui::bom_table::build(scan, &self.bom_tpl, &self.bom_edits, &self.lib);
@@ -5000,8 +5097,13 @@ impl PlaApp {
         // 排队的: 要导出的等导出口空(一次一个, 走 Plasticity 的另存为), 只编译的等编译位(draw_slots 张并行);
         // 前面的在等导出时, 后面只编译的照样先走(2026-12-15 用户: 出图太慢)
         let slots = draw_slots();
+        // 文档没存盘: 排队的先不动(STEP / 图要放在模型文件旁边), 弹窗请用户保存; 存好了自动接着走
+        let hold = !self.draw_queue.is_empty() && !self.doc_saved(false);
+        if hold && self.save_ask.is_none() {
+            self.save_ask = Some(tr("出图 / 导出 STEP", "Drawings / STEP export").to_string());
+        }
         let mut i = 0;
-        while i < self.draw_queue.len() {
+        while !hold && i < self.draw_queue.len() {
             let q = self.draw_queue[i].clone();
             if self.draw_running(&q.key).is_some() {
                 i += 1;
@@ -5086,7 +5188,7 @@ impl PlaApp {
 
     /// 按 keys 的顺序把出过的图(有 SVG 的)合成一份 PDF(后台线程)。
     fn draw_book_start(&mut self, keys: &[String]) {
-        if self.draw_book.is_some() {
+        if self.draw_book.is_some() || !self.require_saved(tr("合订 PDF", "Combine PDF")) {
             return;
         }
         let Some(tools) = pla_ui::drawing::tools_dir() else { return };
@@ -5492,7 +5594,13 @@ impl PlaApp {
             }
             "draw" => {
                 let skipped = self.mcp_queue_draw_ex(&keys, req["export"].as_bool().unwrap_or(false), req["step_only"].as_bool().unwrap_or(false), parts);
-                json!({"ok": true, "skipped": skipped})
+                // 文档没存盘: 排着不动, 弹窗请用户保存(draw_tick 里); 告诉 agent 在等
+                json!({"ok": true, "skipped": skipped, "waiting_save": !self.doc_saved(false)})
+            }
+            // pla-mcp 自己写文件的作业(BOM 导出 / 外发包)碰上没存盘的文档: 请用户保存
+            "save_ask" => {
+                self.save_ask = Some(req["what"].as_str().unwrap_or("MCP").to_string());
+                json!({"ok": true})
             }
             // 还没扫过 BOM(零件清单空): 按当前范围扫一次(只读)
             "scan" => {
@@ -5617,6 +5725,9 @@ impl PlaApp {
     /// 点了「生成外发包」: 记版本(新外发冻结 ECN / 同一批补发重算)→ ECN 涉及的已出图零件重出(变更表带 ECN)→ 出完写包(rel_tick)。
     fn rel_start(&mut self) {
         use pla_ui::release as rel;
+        if !self.require_saved(tr("生成外发包", "Release package")) {
+            return;
+        }
         let root = rel::STORE.dir(&self.doc_key);
         let mut hist = rel::History::load(&root);
         if hist.open_by.trim().is_empty() {
@@ -13042,6 +13153,8 @@ impl eframe::App for PlaApp {
         }
         // D1 出图任务在后台跑, 窗口关了也要收结果
         self.draw_tick();
+        // 导出类任务碰上没存盘的文档: 请用户先保存
+        self.show_save_ask(ctx);
         // MCP 桥: 心跳 / 状态 + 处理 pla-mcp 的请求(窗口不动也每 2 s 醒一次)
         self.mcp_tick();
         self.rel_tick();
