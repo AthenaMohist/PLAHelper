@@ -911,7 +911,12 @@
         var vk = NAMES.versionIdKey;
         var id = String(x && typeof x === 'object' && x[vk] !== undefined ? x[vk] : x);
         // info: 可读描述(所属物体名 / 自身名字 / 曲面类型), 供界面区分同类项。
-        items.push({ kind: k[0], e: idElem(x), info: describe(k[0], id) });
+        var info = describe(k[0], id);
+        // 组(大纲文件夹): 名字按组 id 现读(PCBA 标记用; describe 只认物体 / 拓扑)
+        if (k[0] === 'group' && !info.name) {
+          try { var g = invokeOn('groups.byId', [x && typeof x === 'object' ? x[NAMES.bom.groupId] : x]); var gn = g && folderName(g); if (gn) info = { name: gn }; } catch (eg) {}
+        }
+        items.push({ kind: k[0], e: idElem(x), info: info });
       });
     });
     var size = get('sel.size', s);
@@ -4499,8 +4504,8 @@
     return ka.join() === kb.join() && ka.every(function (t) { return a.faces[t] === b.faces[t]; });
   }
 
-  // 物体所在组的路径(外 → 内; 不含根组)
-  function groupPath(nodeKey) {
+  // 物体所在组的路径(外 → 内; 不含根组)。ids 给了就同时按同样顺序填组 id(组改名也不变, PCBA 标记按它认)
+  function groupPath(nodeKey, ids) {
     var out = [], G = get('ed.groupsDb');
     if (!G) return out;
     var k = nodeKey;
@@ -4510,6 +4515,7 @@
       if (!g || g[NAMES.bom.groupId] === NAMES.bom.rootGroupId) break;
       var gk = invokeOn('nodes.item2key', [g]);
       out.unshift(invokeOn('nodes.getName', [gk]));
+      if (ids) ids.unshift(String(g[NAMES.bom.groupId]));
       k = gk;
     }
     return out;
@@ -4534,7 +4540,8 @@
     var parts = [], skipped = [];
     pool.forEach(function (v) {
       var key = invokeOn('nodes.item2key', [v]), sid = st[NAMES.node2id].get(key), nm = nameOf(v);
-      try { parts.push({ id: sid, name: nm, path: groupPath(key), fp: partPrint(v, k), material: matName[sid] || null, view: v }); }
+      var gids = [];
+      try { parts.push({ id: sid, name: nm, path: groupPath(key, gids), gpath: gids, fp: partPrint(v, k), material: matName[sid] || null, view: v }); }
       catch (e) { skipped.push({ id: sid, name: nm, err: errMsg(e) }); }
     });
     // 归并: 指纹相同且手性相同(或有一方分不清) → 同一行; 指纹相同手性相反 → 镜像件单列
@@ -4557,7 +4564,7 @@
       return { key: [l.fp.volume, l.fp.area, l.fp.moments.join('/'), fk, l.fp.chiral].join('|'),
                name: common(names), names: names.filter(function (x, i) { return names.indexOf(x) === i; }), qty: l.members.length,
                // H9: solid = 当前版本 id(model_exec / model_view 用的那个), bbox 区分同一零件的多个实例
-               members: l.members.map(function (p) { return { id: p.id, name: p.name, path: p.path, solid: itemIdOf(p.view), bbox: bboxOf(p.view, k) }; }),
+               members: l.members.map(function (p) { return { id: p.id, name: p.name, path: p.path, gpath: p.gpath, solid: itemIdOf(p.view), bbox: bboxOf(p.view, k) }; }),
                path: common(paths) || '', material: common(l.members.map(function (p) { return p.material || ''; })) || null,
                volume: l.fp.volume, area: l.fp.area, faces: l.fp.faces, chiral: l.fp.chiral, mirrorOf: l.mirrorOf,
                shape: (function () { try { return revShape(l.members[0].view, k); } catch (x) { return null; } })() };

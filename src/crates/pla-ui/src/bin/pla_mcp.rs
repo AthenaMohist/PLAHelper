@@ -196,7 +196,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "description": "The BOM of a document as PLAhelper computes it (template columns with formulas, user entries, part library, part identity tracking): columns (id, header, editable, formula, default), rows (row key, cells by column id, which cells were overridden, supplier for release, drawing status), totals, excluded rows, document defaults, available templates and suppliers. doc = foreground (default, the document open in the user's Plasticity) / background. scope = a configuration name (default: currently visible). Use it before bom_edit to see row keys and column ids.",
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}}}},
         {"name": "bom_edit", "annotations": {"destructiveHint": true},
-         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project number prefix for part numbers. pcba: {mark: [group], unmark: [group]} = treat a whole group as one part (type PCBA): one row with key \"@grp:<group>\" (qty = copies of the group), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
+         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project number prefix for part numbers. pcba: {mark: [group], unmark: [group]} (group name or group id; stored by id so a renamed group keeps the mark) = treat a whole group as one part (type PCBA): one row with key \"@grp:<group id>\" (qty = copies of the group), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"},
             "set": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "column": {"type": "string"}, "value": {}}, "required": ["part", "column"]}},
@@ -1342,19 +1342,38 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
         log.push(format!("project = {p}"));
     }
     // PCBA 组: 整组一个零件
-    let groups = pla_ui::drawing::all_groups(&scan["lines"]);
-    for g in a["pcba"]["mark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
-        if !groups.iter().any(|x| x == g) {
-            return Err(format!("no group {g:?} in this BOM (groups: {})", groups.join(", ")));
+    // 组 (id, 名): 名字或 id 都认, 存 id(组改名后标记跟着走)
+    let mut groups: Vec<(String, String)> = Vec::new();
+    for l in scan["lines"].as_array().into_iter().flatten() {
+        for m in l["members"].as_array().into_iter().flatten() {
+            for g in pla_ui::bom_table::member_groups(m) {
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
         }
-        if !st.edits.pcba.iter().any(|x| x == g) {
-            st.edits.pcba.push(g.to_string());
-        }
-        log.push(format!("PCBA group {g} (row {})", pla_ui::bom_table::group_key(g)));
     }
-    for g in a["pcba"]["unmark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
-        st.edits.pcba.retain(|x| x != g);
-        log.push(format!("{g} no longer a PCBA group"));
+    let resolve = |q: &str| -> Result<(String, String), String> {
+        let hit: Vec<&(String, String)> = groups.iter().filter(|(id, n)| id == q || n == q).collect();
+        match hit.as_slice() {
+            [g] => Ok((*g).clone()),
+            [] => Err(format!("no group {q:?} in this BOM (groups: {})", groups.iter().map(|(id, n)| format!("{n} (id {id})")).collect::<Vec<_>>().join(", "))),
+            many => Err(format!("{q:?} names {} groups - use the id: {}", many.len(), many.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "))),
+        }
+    };
+    for q in a["pcba"]["mark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        let (id, name) = resolve(q)?;
+        if !st.edits.pcba.contains(&id) {
+            st.edits.pcba.push(id.clone());
+        }
+        st.edits.pcba_names.insert(id.clone(), name.clone());
+        log.push(format!("PCBA group {name} (row {})", pla_ui::bom_table::group_key(&id)));
+    }
+    for q in a["pcba"]["unmark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        let id = resolve(q).map(|g| g.0).unwrap_or_else(|_| q.to_string());
+        st.edits.pcba.retain(|x| *x != id && x != q);
+        st.edits.pcba_names.remove(&id);
+        log.push(format!("{q} no longer a PCBA group"));
     }
     // 供应商自有列也能当列名用(填表面处理 / 颜色 …)
     let extra: Vec<pla_ui::bom_table::Col> = st.suppliers.list.iter().flat_map(|s| s.extra.clone()).collect();

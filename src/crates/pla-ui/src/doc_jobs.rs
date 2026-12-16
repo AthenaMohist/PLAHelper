@@ -51,12 +51,12 @@ pub fn origin_override(r: &bom_table::Row, cols: &[bom_table::Col]) -> Option<St
     (r.overridden.get(i).copied().unwrap_or(false) || r.from_lib.get(i).copied().unwrap_or(false)).then(|| r.cells[i].trim().to_string())
 }
 
-/// 出图当外购组件的组: 人标的外购组 + 标成 PCBA 的组(装配图明细合成一行, 组里零件不出零件图)。
-pub fn bought_groups(purchased: &[String], edits: &Edits) -> Vec<String> {
+/// 出图当外购组件的组(组名): 人标的外购组 + 标成 PCBA 的组的现在名字(装配图明细合成一行, 组里零件不出零件图)。
+pub fn bought_groups(purchased: &[String], edits: &Edits, scan: &Value) -> Vec<String> {
     let mut v = purchased.to_vec();
-    for g in &edits.pcba {
-        if !v.contains(g) {
-            v.push(g.clone());
+    for k in bom_table::kit_counts(scan, &edits.pcba) {
+        if !v.contains(&k.name) {
+            v.push(k.name);
         }
     }
     v
@@ -67,7 +67,7 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
     let (rows, _) = bom_table::build(scan, tpl, edits, lib);
     let cols = &tpl.columns;
     let whole = drawing::import_is_whole_model(&scan["lines"]);
-    let bought_groups = bought_groups(purchased, edits);
+    let bought_groups = bought_groups(purchased, edits, scan);
     let purchased = bought_groups.as_slice();
     let kit_qty = bom_table::kit_counts(scan, &edits.pcba);
     let mut out = Vec::new();
@@ -79,7 +79,7 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
         // PCBA 组的行: 数量 = 套数; 零件行: 组外剩下的
         let kit = r.key.strip_prefix(bom_table::GROUP_KEY);
         let qty = match kit {
-            Some(k) => kit_qty.iter().find(|x| x.0 == k).map(|x| x.1).unwrap_or(1),
+            Some(k) => kit_qty.iter().find(|x| x.id == k).map(|x| x.qty).unwrap_or(1),
             None => line.map(|l| bom_table::qty_outside_kits(l, &edits.pcba)).unwrap_or(1),
         };
         let mut title = BTreeMap::new();

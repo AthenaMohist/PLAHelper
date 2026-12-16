@@ -226,9 +226,13 @@ pub struct Edits {
     /// 本文档的项目编号(料号前三位, 如 904 = OYM); 空 = 零件库规则里的默认前缀。
     #[serde(default)]
     pub project: String,
-    /// 标成 PCBA 的组(组名): 整组算一个零件(一行, key = GROUP_KEY + 组名, 可链接料号), 组里的零件不再单列, 出图当外购。
+    /// 标成 PCBA 的组(组 id; 2026-12-16 早先的版本存的是组名, 照样认): 整组算一个零件(一行, key = GROUP_KEY + 组 id, 可链接料号),
+    /// 组里的零件不再单列, 出图当外购。按 id 认 → 组改名后标记跟着走, 名称显示现在的组名。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pcba: Vec<String>,
+    /// PCBA 组 id → 最近一次见到的组名(组不在当前范围时显示用)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pcba_names: BTreeMap<String, String>,
 }
 
 /// 整组算一个零件的行 key 前缀(PCBA)。
@@ -238,27 +242,53 @@ pub fn group_key(group: &str) -> String {
     format!("{GROUP_KEY}{group}")
 }
 
-/// 一个实例(bom.scan 的 member)在哪个 PCBA 组里(路径上第一个标过的组)。
-pub fn kit_of<'a>(member: &Value, kits: &'a [String]) -> Option<&'a String> {
-    member["path"].as_array()?.iter().filter_map(|g| g.as_str()).find_map(|g| kits.iter().find(|k| k.as_str() == g))
+/// 一个实例的组路径: (组 id, 组名), 外 → 内。老扫描结果没有 gpath → id 用组名。
+pub fn member_groups(member: &Value) -> Vec<(String, String)> {
+    let ids: Vec<&str> = member["gpath"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
+    member["path"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.as_str())
+        .enumerate()
+        .map(|(i, n)| (ids.get(i).map(|s| s.to_string()).unwrap_or_else(|| n.to_string()), n.to_string()))
+        .collect()
 }
 
-/// PCBA 组 → (组名, 套数, 路径到这个组为止)。套数 = 组里各零件实例数的最小值(组复制了几份)。
-pub fn kit_counts(scan: &Value, kits: &[String]) -> Vec<(String, u64, String)> {
-    let mut out: Vec<(String, BTreeMap<String, u64>, String)> = Vec::new();
+/// 一个实例(bom.scan 的 member)在哪个 PCBA 组里(路径上第一个标过的组) → (标记, 现在的组名, 在路径里第几层)。
+/// 标记 = kits 里认出它的那一项(组 id; 老标记是组名)。
+pub fn kit_of(member: &Value, kits: &[String]) -> Option<(String, String, usize)> {
+    if kits.is_empty() {
+        return None;
+    }
+    member_groups(member).into_iter().enumerate().find_map(|(i, (id, name))| kits.iter().find(|k| **k == id || **k == name).map(|k| (k.clone(), name, i)))
+}
+
+/// 一个 PCBA 组: 标记(行 key = group_key(id))、现在的组名、套数(组里各零件实例数的最小值 = 组复制了几份)、路径到这个组为止。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kit {
+    pub id: String,
+    pub name: String,
+    pub qty: u64,
+    pub path: String,
+}
+
+/// 当前扫描里出现的 PCBA 组。
+pub fn kit_counts(scan: &Value, kits: &[String]) -> Vec<Kit> {
+    let mut out: Vec<(Kit, BTreeMap<String, u64>)> = Vec::new();
     if kits.is_empty() {
         return Vec::new();
     }
     for line in scan["lines"].as_array().into_iter().flatten() {
         let key = line["key"].as_str().unwrap_or("");
         for m in line["members"].as_array().into_iter().flatten() {
-            if let Some(k) = kit_of(m, kits) {
-                let i = match out.iter().position(|o| &o.0 == k) {
+            if let Some((id, name, depth)) = kit_of(m, kits) {
+                let i = match out.iter().position(|o| o.0.id == id) {
                     Some(i) => i,
                     None => {
                         let path: Vec<&str> = m["path"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
-                        let upto = path.iter().position(|g| g == k).map(|i| path[..=i].join(" / ")).unwrap_or_else(|| k.clone());
-                        out.push((k.clone(), BTreeMap::new(), upto));
+                        let upto = path.get(..=depth).map(|p| p.join(" / ")).unwrap_or_else(|| name.clone());
+                        out.push((Kit { id, name, qty: 1, path: upto }, BTreeMap::new()));
                         out.len() - 1
                     }
                 };
@@ -266,7 +296,10 @@ pub fn kit_counts(scan: &Value, kits: &[String]) -> Vec<(String, u64, String)> {
             }
         }
     }
-    out.into_iter().map(|(k, c, p)| (k, c.values().copied().min().unwrap_or(1).max(1), p)).collect()
+    out.into_iter().map(|(mut k, c)| {
+        k.qty = c.values().copied().min().unwrap_or(1).max(1);
+        k
+    }).collect()
 }
 
 /// 这一行在 PCBA 组外还有几个实例(全部在组里 = 0)。
@@ -462,30 +495,30 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
     };
     // PCBA 组: 整组一行, 放在组里第一个零件原来的位置; 组里的零件只按组外剩下的数量列
     let kits = kit_counts(scan, &e.pcba);
-    let mut kit_done: Vec<&str> = Vec::new();
+    let mut kit_done: Vec<String> = Vec::new();
     for line in scan["lines"].as_array().into_iter().flatten() {
         let key = line["key"].as_str().unwrap_or("").to_string();
         for m in line["members"].as_array().into_iter().flatten() {
-            let Some(k) = kit_of(m, &e.pcba) else { continue };
-            if kit_done.contains(&k.as_str()) {
+            let Some((id, _, _)) = kit_of(m, &e.pcba) else { continue };
+            if kit_done.contains(&id) {
                 continue;
             }
-            kit_done.push(k);
-            let gk = group_key(k);
+            kit_done.push(id.clone());
+            let gk = group_key(&id);
             if e.excluded.contains(&gk) {
                 continue;
             }
-            let (qty, path) = kits.iter().find(|x| &x.0 == k).map(|x| (x.1, x.2.clone())).unwrap_or((1, k.clone()));
+            let Some(kit) = kits.iter().find(|x| x.id == id) else { continue };
             let base = |c: &Col| match c.source.as_deref() {
-                Some("name") => k.clone(),
-                Some("qty") => qty.to_string(),
-                Some("group") => path.clone(),
+                Some("name") => kit.name.clone(),
+                Some("qty") => kit.qty.to_string(),
+                Some("group") => kit.path.clone(),
                 Some("remark") => "PCBA".into(),
                 Some("field") | None if c.id == "origin" => "采购".into(),
                 Some("field") | None => field_default(c),
                 _ => String::new(),
             };
-            rows.push(fill(&base, e.parts.get(&gk), gk.clone(), false, k, None));
+            rows.push(fill(&base, e.parts.get(&gk), gk.clone(), false, &kit.name, None));
         }
         if e.excluded.contains(&key) {
             continue;
@@ -614,31 +647,44 @@ mod tests {
     #[test]
     fn pcba_group_is_one_row() {
         let t = builtin();
-        let m = |id: &str, path: &[&str]| json!({ "id": id, "name": "x", "path": path });
-        // 两份 "Main PCBA"(每份 板 1 + 螺丝 4); 组外还有 3 个螺丝
-        let scan = json!({ "lines": [
-            { "key": "plate", "name": "Plate", "qty": 1, "material": "6061", "path": "", "members": [m("1", &["Frame"])] },
-            { "key": "board", "name": "Board", "qty": 2, "material": "FR4", "path": "",
-              "members": [m("2", &["Frame", "Main PCBA"]), m("3", &["Frame", "Main PCBA"])] },
-            { "key": "screw", "name": "M2x4", "qty": 11, "material": "", "path": "",
-              "members": (0..11).map(|i| m(&format!("s{i}"), if i < 8 { &["Frame", "Main PCBA"] } else { &["Frame"] })).collect::<Vec<_>>() },
-        ]});
+        // 组 id: Frame = 5, 两份 PCBA = 7 / 8(复制出来的组 id 不同、名字相同)
+        let mk = |kit: &str| {
+            let m = |id: &str, gp: &[(&str, &str)]| json!({ "id": id, "name": "x", "path": gp.iter().map(|g| g.1).collect::<Vec<_>>(), "gpath": gp.iter().map(|g| g.0).collect::<Vec<_>>() });
+            let (a, b) = ([("5", "Frame"), ("7", kit)], [("5", "Frame"), ("8", kit)]);
+            json!({ "lines": [
+                { "key": "plate", "name": "Plate", "qty": 1, "material": "6061", "path": "", "members": [m("1", &[("5", "Frame")])] },
+                { "key": "board", "name": "Board", "qty": 1, "material": "FR4", "path": "", "members": [m("2", &a)] },
+                { "key": "screw", "name": "M2x4", "qty": 7, "material": "", "path": "",
+                  "members": (0..7).map(|i| m(&format!("s{i}"), if i < 4 { &a[..] } else { &[("5", "Frame")][..] })).collect::<Vec<_>>() },
+                { "key": "board2", "name": "Board", "qty": 1, "material": "FR4", "path": "", "members": [m("3", &b)] },
+            ]})
+        };
+        let scan = mk("Main PCBA");
         let mut e = Edits::default();
-        e.pcba.push("Main PCBA".into());
+        e.pcba.push("7".into());
         let (rows, _) = build(&scan, &t, &e, &crate::parts_lib::Library::default());
         let col = |id: &str| t.columns.iter().position(|c| c.id == id).unwrap();
         let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, vec!["plate", "@grp:Main PCBA", "screw"], "board 全在组里不单列, 组行在它原来的位置");
+        assert_eq!(keys, vec!["plate", "@grp:7", "screw", "board2"], "只标了 id 7 那一份; board 全在组里不单列, 组行在它原来的位置");
         let g = &rows[1];
-        assert_eq!((g.cells[col("name")].as_str(), g.cells[col("per_set")].as_str(), g.cells[col("origin")].as_str()), ("Main PCBA", "2", "采购"));
+        assert_eq!((g.cells[col("name")].as_str(), g.cells[col("per_set")].as_str(), g.cells[col("origin")].as_str()), ("Main PCBA", "1", "采购"));
         assert_eq!(rows[2].cells[col("per_set")], "3", "组外剩 3 个螺丝");
+        // 组改名: 标记按 id 跟着走, 名称跟着变
+        let renamed = mk("Control board");
+        let (rows, _) = build(&renamed, &t, &e, &crate::parts_lib::Library::default());
+        assert_eq!((rows[1].key.as_str(), rows[1].cells[col("name")].as_str()), ("@grp:7", "Control board"));
+        // 老标记(组名): 两份都认, 一行 ×2
+        e.pcba = vec!["Main PCBA".into()];
+        let (rows, _) = build(&scan, &t, &e, &crate::parts_lib::Library::default());
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["plate", "@grp:Main PCBA", "screw"]);
+        assert_eq!(rows[1].cells[col("per_set")], "1", "老 board / board2 是不同 key, 套数取最小值 1");
         // 取消标记 → 回到逐个零件
         e.pcba.clear();
-        assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 3);
+        assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 4);
         // 排除组行
-        e.pcba.push("Main PCBA".into());
-        e.excluded.push(group_key("Main PCBA"));
-        assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 2);
+        e.pcba.push("7".into());
+        e.excluded.push(group_key("7"));
+        assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 3);
     }
 
     #[test]

@@ -751,7 +751,11 @@ pub fn asm_lines(lines: &Value, info: &dyn Fn(&str) -> RowInfo, group: Option<&s
                                 path[i].trim().to_string()
                             };
                             // 整组算一个零件的(PCBA)在 BOM 里有自己的行: 料号 / 名称从那一行来
-                            let r = info(&crate::bom_table::group_key(&path[i]));
+                            let gid = m["gpath"].get(i).and_then(|g| g.as_str()).unwrap_or(&path[i]);
+                            let mut r = info(&crate::bom_table::group_key(gid));
+                            if r.pn.is_empty() && r.name.is_empty() {
+                                r = info(&crate::bom_table::group_key(&path[i])); // 老标记按组名
+                            }
                             let name = if r.name.trim().is_empty() { stem } else { r.name.trim().to_string() };
                             out.push(AsmLine { key: format!("@sub:{prefix}"), pn: r.pn, name, note: "外购".into(), ..Default::default() });
                             subs.push((prefix, out.len() - 1, BTreeMap::new()));

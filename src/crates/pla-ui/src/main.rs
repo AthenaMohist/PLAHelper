@@ -6291,7 +6291,7 @@ impl PlaApp {
             let (rows, _) = pla_ui::bom_table::build(v, &self.bom_tpl, &self.bom_edits, &self.lib);
             let cols = &self.bom_tpl.columns;
             let whole_import = pla_ui::drawing::import_is_whole_model(&v["lines"]);
-            let bought_groups = pla_ui::doc_jobs::bought_groups(&self.draw_sheets.purchased, &self.bom_edits);
+            let bought_groups = pla_ui::doc_jobs::bought_groups(&self.draw_sheets.purchased, &self.bom_edits, v);
             for r in rows.iter().filter(|r| !r.manual) {
                 let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
                 if r.key.starts_with(pla_ui::bom_table::GROUP_KEY) {
@@ -7665,6 +7665,7 @@ impl PlaApp {
                 // ---- 本文档的字段默认值(如本项目套数) ----
                 let cols = self.bom_tpl.columns.clone();
                 let mut edits_changed = false;
+                let mut pending_rescan = false;
                 egui::CollapsingHeader::new(tr("本文档默认值(如套数)", "Document defaults (e.g. sets)")).id_salt("bom-defaults").show(ui, |ui| {
                     egui::Grid::new("bom-defaults-grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
                         for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none()) {
@@ -7730,34 +7731,77 @@ impl PlaApp {
                             }
                         });
                         // ---- PCBA 组: 整组算一个零件(一行, 有自己的料号), 组里的零件不单列; 出图当外购 ----
-                        let groups = pla_ui::drawing::all_groups(&v["lines"]);
-                        if !groups.is_empty() {
+                        // 用户 2026-12-16: 不在候选里勾(组太多找不到) → 在 Plasticity 里选组(可多选)再点按钮标记; 这里只列已标的; 按组 id 存, 组改名跟着走
+                        {
+                            let kits_now = pla_ui::bom_table::kit_counts(&v, &self.bom_edits.pcba);
+                            // 记住现在的组名(组不在当前范围时也能显示)
+                            for k in &kits_now {
+                                if self.bom_edits.pcba_names.get(&k.id) != Some(&k.name) {
+                                    self.bom_edits.pcba_names.insert(k.id.clone(), k.name.clone());
+                                    edits_changed = true;
+                                }
+                            }
+                            let sel_groups: Vec<(String, String)> = self.live_sel.iter().filter(|it| it.kind == "group").map(|it| (it.id.clone(), it.name.clone())).collect();
                             let mut kits = self.bom_edits.pcba.clone();
                             egui::CollapsingHeader::new(t!("PCBA 组(已标 {})", "PCBA groups ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "勾上的组整组算一个零件: BOM 里一行(名称 = 组名, 数量 = 套数, 类型 PCBA, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件, 装配图明细一行",
-                                        "A ticked group counts as one part: one BOM row (name = group name, qty = number of copies, type PCBA, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased (one parts-list line)",
+                                        "在 Plasticity 大纲里选组(可多选)后点「标记」: 整组算一个零件 —— BOM 里一行(名称 = 组名, 数量 = 套数, 类型 PCBA, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件。组改名后标记跟着走",
+                                        "Select groups in Plasticity's outliner (several at once is fine), then click Mark: each counts as one part - one BOM row (name = group name, qty = number of copies, type PCBA, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased. Renaming the group keeps the mark",
                                     ))
                                     .size(11.0)
                                     .color(COL_MUTED),
                                 );
-                                egui::ScrollArea::vertical().id_salt("bom-pcba-list").max_height(120.0).show(ui, |ui| {
-                                    for g in &groups {
-                                        let mut on = kits.contains(g);
-                                        let lbl = if pla_ui::parts_lib::looks_pcba(g) && !on { format!("{g}  ← {}", tr("像 PCBA", "looks like a PCBA")) } else { g.clone() };
-                                        if ui.checkbox(&mut on, lbl).changed() {
-                                            kits.retain(|x| x != g);
-                                            if on {
-                                                kits.push(g.clone());
-                                            }
+                                ui.horizontal(|ui| {
+                                    let new: Vec<&(String, String)> = sel_groups.iter().filter(|(id, _)| !kits.contains(id)).collect();
+                                    let lbl = t!("标记选中的组为 PCBA({})", "Mark selected groups as PCBA ({})", new.len());
+                                    let hover = if sel_groups.is_empty() {
+                                        tr("先在 Plasticity 里选中组(大纲里点组, Ctrl / Shift 多选)", "Select groups in Plasticity first (click groups in the outliner, Ctrl / Shift for several)").to_string()
+                                    } else {
+                                        sel_groups.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ")
+                                    };
+                                    if ui.add_enabled(!new.is_empty(), egui::Button::new(lbl)).on_hover_text(hover).on_disabled_hover_text(tr("Plasticity 里没有选中还没标记的组", "No unmarked group is selected in Plasticity")).clicked() {
+                                        for (id, _) in new {
+                                            kits.push(id.clone());
                                         }
                                     }
+                                    if kits.len() > 1 && ui.small_button(tr("全部清除", "Clear all")).clicked() {
+                                        kits.clear();
+                                    }
                                 });
+                                let mut drop: Option<String> = None;
+                                for id in &kits {
+                                    ui.horizontal(|ui| {
+                                        match kits_now.iter().find(|k| &k.id == id) {
+                                            Some(k) => {
+                                                ui.label(egui::RichText::new(&k.name).strong());
+                                                ui.label(egui::RichText::new(format!("×{}  {}", k.qty, k.path)).size(11.0).color(COL_MUTED));
+                                            }
+                                            None => {
+                                                let nm = self.bom_edits.pcba_names.get(id).cloned().unwrap_or_else(|| id.clone());
+                                                ui.label(nm);
+                                                ui.label(egui::RichText::new(tr("(不在当前范围)", "(not in the current scope)")).size(11.0).color(COL_MUTED));
+                                            }
+                                        }
+                                        if ui.small_button(tr("清除标记", "Unmark")).clicked() {
+                                            drop = Some(id.clone());
+                                        }
+                                    });
+                                }
+                                if let Some(d) = drop {
+                                    kits.retain(|x| *x != d);
+                                }
                             });
                             if kits != self.bom_edits.pcba {
+                                let added = kits.iter().any(|k| !self.bom_edits.pcba.contains(k));
+                                self.bom_edits.pcba_names.retain(|k, _| kits.contains(k));
                                 self.bom_edits.pcba = kits;
                                 edits_changed = true;
+                                // 旧的扫描结果没有组 id(gpath) → 重扫一次, 标记才认得出
+                                let has_gpath = v["lines"].as_array().into_iter().flatten().flat_map(|l| l["members"].as_array().into_iter().flatten()).any(|m| m["gpath"].is_array());
+                                if added && !has_gpath && !self.bom_busy {
+                                    pending_rescan = true;
+                                }
                             }
                         }
                         if let Some(sk) = v["skipped"].as_array().filter(|a| !a.is_empty()) {
@@ -8103,6 +8147,10 @@ impl PlaApp {
                     if let Err(e) = pla_ui::bom_table::save_edits(&self.doc_key, &self.bom_edits) {
                         self.set_notice((true, t!("BOM 编辑保存失败: {e}", "Saving BOM edits failed: {e}")));
                     }
+                }
+                if pending_rescan {
+                    let s = self.bom_scope.clone();
+                    self.bom_scan(s);
                 }
             },
         );
