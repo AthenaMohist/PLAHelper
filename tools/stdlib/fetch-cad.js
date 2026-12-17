@@ -285,6 +285,20 @@ async function run(jobsFile, only, limit) {
   }
   let n = 0;
   for (const j of jobs) {
+    // 没写 serial 的任务: 按 code 去搜索页查一次, 记进 manifest(下次不用再查)
+    if (!j.serial) {
+      man.serials = man.serials || {};
+      if (!man.serials[j.code]) {
+        const r = await jlcResolve(page, j.code);
+        if (!r.serial) {
+          log('MISS', j.item, 'series', j.code, r.error || 'no serial');
+          continue;
+        }
+        man.serials[j.code] = r.serial;
+        saveManifest(man);
+      }
+      j.serial = man.serials[j.code];
+    }
     for (const size of expandJob(j)) {
       const done = Object.values(man.parts).find((p) => p.item === j.item && p.size === size.label && p.status === 'ok');
       if (done) continue;

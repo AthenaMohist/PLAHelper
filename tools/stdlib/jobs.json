@@ -1,37 +1,1245 @@
 {
-  "_doc": "嘉立创 FA 下载任务(由 scope.json + 系列页型号模板整理; fetch-cad.js run 用)。pattern 可多个(格式拿不准时按序试); l 候选按序试, 取第一个有货的(螺钉统一 10, 没有 10 取最短)。",
-  "jobs": [
-    { "item": "shcs", "group": "screw", "name": "内六角圆柱头螺钉 GB/T 70.1", "serial": "2129403909149", "code": "EDLA-S1", "pattern": "EDLA-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
-    { "item": "csk_cross", "group": "screw", "name": "十字沉头螺钉 GB/T 819", "serial": "1386499185099", "code": "EDLW-S1", "pattern": "EDLW-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-    { "item": "csk_hex", "group": "screw", "name": "内六角沉头螺钉 GB/T 70.3", "serial": "1898991977522", "code": "EDLJ-S1", "pattern": "EDLJ-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
-    { "item": "pan_cross", "group": "screw", "name": "十字盘头螺钉 GB/T 818", "serial": "1243605958535", "code": "EDLU-S1-M", "pattern": "EDLU-S1-M-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-    { "item": "button_hex", "group": "screw", "name": "内六角半圆头螺钉 ISO 7380", "serial": "1211597773677", "code": "EDLG-S1", "pattern": "EDLG-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
-    { "item": "flat_cross", "group": "screw", "name": "十字扁平头螺钉 JIS B1111", "serial": "1305245268348", "code": "EDLV", "pattern": "EDLV-M{d}-L{l}", "d": [3, 4, 5, 6, 8], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-    { "item": "flat_hex", "group": "screw", "name": "内六角扁平头螺钉", "serial": "1750094518794", "code": "ELSW-S1W", "pattern": "ELSW-S1W-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-    { "item": "hex_bolt", "group": "screw", "name": "外六角螺栓 GB/T 5783", "serial": "1506113611277", "code": "ESLA-S1", "pattern": "ESLA-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
-    { "item": "pan_torx_pin", "group": "screw", "name": "梅花带柱盘头螺钉 GB/T 2672", "serial": "1301272141766", "code": "EDLN", "pattern": "EDLN-M{d}-L{l}", "d": [4, 5, 6], "l": [10, 12, 16], "label": "M{d}x{l}" },
-    { "item": "set_flat", "group": "screw", "name": "内六角紧定螺钉 平端 DIN 913", "serial": "1700279477884", "code": "EDLR-S1-X1", "pattern": "EDLR-S1-X1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-    { "item": "set_cone", "group": "screw", "name": "内六角紧定螺钉 锥端 DIN 914", "serial": "1700279477884", "code": "EDLR-S1-X2", "pattern": "EDLR-S1-X2-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-
-    { "item": "combo_shcs", "group": "combo", "name": "内六角圆柱头三组合螺钉", "serial": "2044960046483", "code": "EABA-W", "pattern": "EABA-W-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
-    { "item": "combo_pan", "group": "combo", "name": "十字盘头三组合螺钉 GB/T 9074.4", "serial": "1610054082609", "code": "EABB-S1W", "pattern": "EABB-S1W-M{d}-L{l}", "d": [3, 4, 5, 6, 8], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
-    { "item": "combo_hex", "group": "combo", "name": "外六角三组合螺钉 GB/T 9074.17", "serial": "1391547855910", "code": "EABC-S1W", "pattern": "EABC-S1W-M{d}-L{l}", "d": [4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
-
-    { "item": "hex_nut", "group": "nut", "name": "六角螺母 GB/T 6170", "serial": "1330948086637", "code": "LC-GB6170-S1", "pattern": "LC-GB6170-S1-M{d}", "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
-    { "item": "flange_nut", "group": "nut", "name": "六角法兰螺母 DIN 6923", "serial": "1598552934160", "code": "EMLB-S17", "pattern": "EMLB-S17-M{d}", "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
-    { "item": "nylon_nut", "group": "nut", "name": "尼龙锁紧螺母 DIN 985", "serial": "1668153340207", "code": "EMLC-S1-N", "pattern": ["EMLC-S1-N-M{d}", "EMLC-S1-N-M{d}A"], "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
-
-    { "item": "flat_washer", "group": "washer", "name": "平垫圈 DIN 125 / GB/T 97.1", "serial": "1876808811244", "code": "EPDA-S1W-B", "pattern": ["EPDA-S1W-B-{d}", "EPDA-S1W-B-M{d}"], "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
-    { "item": "spring_washer", "group": "washer", "name": "弹簧垫圈 GB/T 93", "serial": "1960662885560", "code": "EPDC-S1W", "pattern": ["EPDC-S1W-{d}", "EPDC-S1W-M{d}"], "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
-
-    { "item": "dowel", "group": "pin", "name": "圆柱销 GB/T 119 m6", "serial": "1587174402930", "code": "FDWX-J4-m6", "pattern": "FDWX-J4-m6-D{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": { "3": [10], "4": [10], "5": [10, 12], "6": [12, 16], "8": [16, 20], "10": [20, 25], "*": [10, 12, 16, 20] }, "label": "φ{d}x{l}" },
-    { "item": "spring_pin", "group": "pin", "name": "弹性圆柱销", "serial": "1853533411889", "code": "AKXE", "pattern": ["AKXE-D{d}-L{l}", "AKXE-{d}-{l}"], "d": [3, 4, 5, 6, 8, 10], "l": { "3": [10, 12], "4": [10, 12, 16], "5": [10, 12, 16], "6": [12, 16, 20], "8": [16, 20, 25], "10": [20, 25, 30], "*": [10, 12, 16, 20] }, "label": "φ{d}x{l}" },
-    { "item": "ball_plunger", "group": "pin", "name": "弹珠销(定位珠) 轻载", "serial": "2169892399387", "code": "FWMY-J2-H", "pattern": ["FWMY-J2-H-M{d}", "FWMY-J2-H-{d}"], "d": [5, 6, 8, 10, 12], "label": "M{d}" },
-
-    { "item": "circlip_ext", "group": "circlip", "name": "轴用卡簧 GB/T 894.1", "serial": "1317204676927", "code": "EQDB-E1-C", "pattern": "EQDB-E1-C-{d}", "d": [6, 8, 10, 12, 15, 16, 20, 25, 30], "label": "{d}" },
-    { "item": "circlip_int", "group": "circlip", "name": "孔用卡簧 GB/T 893.1", "serial": "1594539360525", "code": "EQDE-E1", "pattern": "EQDE-E1-{d}", "d": [10, 12, 16, 20, 22, 25, 30, 35, 40], "label": "{d}" },
-
-    { "item": "comp_spring", "group": "spring", "name": "压缩弹簧 外径基准", "serial": "1114832576698", "code": "ATJS", "pattern": "ATJS-D{d}-L{l}", "d": [4, 6, 8, 10, 13, 16], "l": [20, 25, 30], "label": "D{d}xL{l}" },
-    { "item": "ext_spring", "group": "spring", "name": "拉伸弹簧 轻载", "serial": "2027461695305", "code": "ATHP-E1-PG2", "pattern": "ATHP-E1-PG2-D{d}-L{l}", "d": [4, 6, 8, 10], "l": [20, 25, 30], "label": "D{d}xL{l}" }
-  ]
+    "_doc":  "嘉立创 FA 下载任务(由 scope.json + 系列页型号模板整理; fetch-cad.js run 用)。pattern 可多个(格式拿不准时按序试); l 候选按序试, 取第一个有货的(螺钉统一 10, 没有 10 取最短)。",
+    "jobs":  [
+                 {
+                     "item":  "shcs",
+                     "group":  "screw",
+                     "name":  "内六角圆柱头螺钉 GB/T 70.1",
+                     "serial":  "2129403909149",
+                     "code":  "EDLA-S1",
+                     "pattern":  "EDLA-S1-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               25
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "csk_cross",
+                     "group":  "screw",
+                     "name":  "十字沉头螺钉 GB/T 819",
+                     "serial":  "1386499185099",
+                     "code":  "EDLW-S1",
+                     "pattern":  "EDLW-S1-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "csk_hex",
+                     "group":  "screw",
+                     "name":  "内六角沉头螺钉 GB/T 70.3",
+                     "serial":  "1898991977522",
+                     "code":  "EDLJ-S1",
+                     "pattern":  "EDLJ-S1-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               25
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "pan_cross",
+                     "group":  "screw",
+                     "name":  "十字盘头螺钉 GB/T 818",
+                     "serial":  "1243605958535",
+                     "code":  "EDLU-S1-M",
+                     "pattern":  "EDLU-S1-M-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "button_hex",
+                     "group":  "screw",
+                     "name":  "内六角半圆头螺钉 ISO 7380",
+                     "serial":  "1211597773677",
+                     "code":  "EDLG-S1",
+                     "pattern":  "EDLG-S1-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               25
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "flat_cross",
+                     "group":  "screw",
+                     "name":  "十字扁平头螺钉 JIS B1111",
+                     "serial":  "1305245268348",
+                     "code":  "EDLV",
+                     "pattern":  "EDLV-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "flat_hex",
+                     "group":  "screw",
+                     "name":  "内六角扁平头螺钉",
+                     "serial":  "1750094518794",
+                     "code":  "ELSW-S1W",
+                     "pattern":  "ELSW-S1W-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "hex_bolt",
+                     "group":  "screw",
+                     "name":  "外六角螺栓 GB/T 5783",
+                     "serial":  "1506113611277",
+                     "code":  "ESLA-S1",
+                     "pattern":  "ESLA-S1-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               25
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "pan_torx_pin",
+                     "group":  "screw",
+                     "name":  "梅花带柱盘头螺钉 GB/T 2672",
+                     "serial":  "1301272141766",
+                     "code":  "EDLN",
+                     "pattern":  "EDLN-M{d}-L{l}",
+                     "d":  [
+                               4,
+                               5,
+                               6
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "set_flat",
+                     "group":  "screw",
+                     "name":  "内六角紧定螺钉 平端 DIN 913",
+                     "serial":  "1700279477884",
+                     "code":  "EDLR-S1-X1",
+                     "pattern":  "EDLR-S1-X1-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "set_cone",
+                     "group":  "screw",
+                     "name":  "内六角紧定螺钉 锥端 DIN 914",
+                     "serial":  "1700279477884",
+                     "code":  "EDLR-S1-X2",
+                     "pattern":  "EDLR-S1-X2-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "combo_shcs",
+                     "group":  "combo",
+                     "name":  "内六角圆柱头三组合螺钉",
+                     "serial":  "2044960046483",
+                     "code":  "EABA-W",
+                     "pattern":  "EABA-W-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               25
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "combo_pan",
+                     "group":  "combo",
+                     "name":  "十字盘头三组合螺钉 GB/T 9074.4",
+                     "serial":  "1610054082609",
+                     "code":  "EABB-S1W",
+                     "pattern":  "EABB-S1W-M{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "combo_hex",
+                     "group":  "combo",
+                     "name":  "外六角三组合螺钉 GB/T 9074.17",
+                     "serial":  "1391547855910",
+                     "code":  "EABC-S1W",
+                     "pattern":  "EABC-S1W-M{d}-L{l}",
+                     "d":  [
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "l":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               25
+                           ],
+                     "label":  "M{d}x{l}"
+                 },
+                 {
+                     "item":  "hex_nut",
+                     "group":  "nut",
+                     "name":  "六角螺母 GB/T 6170",
+                     "serial":  "1330948086637",
+                     "code":  "LC-GB6170-S1",
+                     "pattern":  "LC-GB6170-S1-M{d}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "flange_nut",
+                     "group":  "nut",
+                     "name":  "六角法兰螺母 DIN 6923",
+                     "serial":  "1598552934160",
+                     "code":  "EMLB-S17",
+                     "pattern":  "EMLB-S17-M{d}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "nylon_nut",
+                     "group":  "nut",
+                     "name":  "尼龙锁紧螺母 DIN 985",
+                     "serial":  "1668153340207",
+                     "code":  "EMLC-S1-N",
+                     "pattern":  [
+                                     "EMLC-S1-N-M{d}",
+                                     "EMLC-S1-N-M{d}A"
+                                 ],
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "flat_washer",
+                     "group":  "washer",
+                     "name":  "平垫圈 DIN 125 / GB/T 97.1",
+                     "serial":  "1876808811244",
+                     "code":  "EPDA-S1W-B",
+                     "pattern":  [
+                                     "EPDA-S1W-B-{d}",
+                                     "EPDA-S1W-B-M{d}"
+                                 ],
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "spring_washer",
+                     "group":  "washer",
+                     "name":  "弹簧垫圈 GB/T 93",
+                     "serial":  "1960662885560",
+                     "code":  "EPDC-S1W",
+                     "pattern":  [
+                                     "EPDC-S1W-{d}",
+                                     "EPDC-S1W-M{d}"
+                                 ],
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "dowel",
+                     "group":  "pin",
+                     "name":  "圆柱销 GB/T 119 m6",
+                     "serial":  "1587174402930",
+                     "code":  "FDWX-J4-m6",
+                     "pattern":  "FDWX-J4-m6-D{d}-L{l}",
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10
+                           ],
+                     "l":  {
+                               "3":  [
+                                         10
+                                     ],
+                               "4":  [
+                                         10
+                                     ],
+                               "5":  [
+                                         10,
+                                         12
+                                     ],
+                               "6":  [
+                                         12,
+                                         16
+                                     ],
+                               "8":  [
+                                         16,
+                                         20
+                                     ],
+                               "10":  [
+                                          20,
+                                          25
+                                      ],
+                               "*":  [
+                                         10,
+                                         12,
+                                         16,
+                                         20
+                                     ]
+                           },
+                     "label":  "φ{d}x{l}"
+                 },
+                 {
+                     "item":  "spring_pin",
+                     "group":  "pin",
+                     "name":  "弹性圆柱销",
+                     "serial":  "1853533411889",
+                     "code":  "AKXE",
+                     "pattern":  [
+                                     "AKXE-D{d}-L{l}",
+                                     "AKXE-{d}-{l}"
+                                 ],
+                     "d":  [
+                               3,
+                               4,
+                               5,
+                               6,
+                               8,
+                               10
+                           ],
+                     "l":  {
+                               "3":  [
+                                         10,
+                                         12
+                                     ],
+                               "4":  [
+                                         10,
+                                         12,
+                                         16
+                                     ],
+                               "5":  [
+                                         10,
+                                         12,
+                                         16
+                                     ],
+                               "6":  [
+                                         12,
+                                         16,
+                                         20
+                                     ],
+                               "8":  [
+                                         16,
+                                         20,
+                                         25
+                                     ],
+                               "10":  [
+                                          20,
+                                          25,
+                                          30
+                                      ],
+                               "*":  [
+                                         10,
+                                         12,
+                                         16,
+                                         20
+                                     ]
+                           },
+                     "label":  "φ{d}x{l}"
+                 },
+                 {
+                     "item":  "ball_plunger",
+                     "group":  "pin",
+                     "name":  "弹珠销(定位珠) 轻载",
+                     "serial":  "2169892399387",
+                     "code":  "FWMY-J2-H",
+                     "pattern":  [
+                                     "FWMY-J2-H-M{d}",
+                                     "FWMY-J2-H-{d}"
+                                 ],
+                     "d":  [
+                               5,
+                               6,
+                               8,
+                               10,
+                               12
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "circlip_ext",
+                     "group":  "circlip",
+                     "name":  "轴用卡簧 GB/T 894.1",
+                     "serial":  "1317204676927",
+                     "code":  "EQDB-E1-C",
+                     "pattern":  "EQDB-E1-C-{d}",
+                     "d":  [
+                               6,
+                               8,
+                               10,
+                               12,
+                               15,
+                               16,
+                               20,
+                               25,
+                               30
+                           ],
+                     "label":  "{d}"
+                 },
+                 {
+                     "item":  "circlip_int",
+                     "group":  "circlip",
+                     "name":  "孔用卡簧 GB/T 893.1",
+                     "serial":  "1594539360525",
+                     "code":  "EQDE-E1",
+                     "pattern":  "EQDE-E1-{d}",
+                     "d":  [
+                               10,
+                               12,
+                               16,
+                               20,
+                               22,
+                               25,
+                               30,
+                               35,
+                               40
+                           ],
+                     "label":  "{d}"
+                 },
+                 {
+                     "item":  "comp_spring",
+                     "group":  "spring",
+                     "name":  "压缩弹簧 外径基准",
+                     "serial":  "1114832576698",
+                     "code":  "ATJS",
+                     "pattern":  "ATJS-D{d}-L{l}",
+                     "d":  [
+                               4,
+                               6,
+                               8,
+                               10,
+                               13,
+                               16
+                           ],
+                     "l":  [
+                               20,
+                               25,
+                               30
+                           ],
+                     "label":  "D{d}xL{l}"
+                 },
+                 {
+                     "item":  "ext_spring",
+                     "group":  "spring",
+                     "name":  "拉伸弹簧 轻载",
+                     "serial":  "2027461695305",
+                     "code":  "ATHP-E1-PG2",
+                     "pattern":  "ATHP-E1-PG2-D{d}-L{l}",
+                     "d":  [
+                               4,
+                               6,
+                               8,
+                               10
+                           ],
+                     "l":  [
+                               20,
+                               25,
+                               30
+                           ],
+                     "label":  "D{d}xL{l}"
+                 },
+                 {
+                     "item":  "gb3030_light",
+                     "group":  "profile",
+                     "name":  "国标30 3030 轻型 壁厚1.5",
+                     "serial":  "1827636855164",
+                     "code":  "TXCP-3030C",
+                     "pattern":  "TXCP-3030C-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "gb3030_heavy",
+                     "group":  "profile",
+                     "name":  "国标30 3030 重型 壁厚2.0",
+                     "serial":  "1827636855164",
+                     "code":  "TXCP-3030",
+                     "pattern":  "TXCP-3030-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "gb3060",
+                     "group":  "profile",
+                     "name":  "国标30 3060 壁厚1.9",
+                     "serial":  "1827636855164",
+                     "code":  "TXCP-3060Y",
+                     "pattern":  "TXCP-3060Y-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "gb4040_light",
+                     "group":  "profile",
+                     "name":  "国标40 4040 轻型 壁厚1.5",
+                     "serial":  "1267115593204",
+                     "code":  "TXCQ-4040C",
+                     "pattern":  "TXCQ-4040C-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "gb4040_heavy",
+                     "group":  "profile",
+                     "name":  "国标40 4040 重型 壁厚2.6",
+                     "serial":  "1267115593204",
+                     "code":  "TXCQ-4040Y",
+                     "pattern":  "TXCQ-4040Y-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "gb4080_light",
+                     "group":  "profile",
+                     "name":  "国标40 4080 轻型 壁厚1.5",
+                     "serial":  "1267115593204",
+                     "code":  "TXCQ-4080C",
+                     "pattern":  "TXCQ-4080C-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "gb4080_heavy",
+                     "group":  "profile",
+                     "name":  "国标40 4080 重型 壁厚2.6",
+                     "serial":  "1267115593204",
+                     "code":  "TXCQ-4080Y",
+                     "pattern":  "TXCQ-4080Y-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu2020_light",
+                     "group":  "profile",
+                     "name":  "欧标20 2020 轻型 壁厚0.9",
+                     "serial":  "2021388190883",
+                     "code":  "TXCJ-H6-2020E",
+                     "pattern":  "TXCJ-H6-2020E-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu2020",
+                     "group":  "profile",
+                     "name":  "欧标20 2020 标准 壁厚1.4",
+                     "serial":  "2021388190883",
+                     "code":  "TXCJ-H6-2020",
+                     "pattern":  "TXCJ-H6-2020-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu2040",
+                     "group":  "profile",
+                     "name":  "欧标20 2040 壁厚1.4",
+                     "serial":  "2021388190883",
+                     "code":  "TXCJ-H6-2040",
+                     "pattern":  "TXCJ-H6-2040-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu3030_light",
+                     "group":  "profile",
+                     "name":  "欧标30 3030 轻型 壁厚1.4",
+                     "serial":  "1874267829433",
+                     "code":  "TXCK-H6-3030C",
+                     "pattern":  "TXCK-H6-3030C-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu3030_heavy",
+                     "group":  "profile",
+                     "name":  "欧标30 3030 重型 壁厚2.0",
+                     "serial":  "1874267829433",
+                     "code":  "TXCK-H6-3030",
+                     "pattern":  "TXCK-H6-3030-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu3060",
+                     "group":  "profile",
+                     "name":  "欧标30 3060 壁厚2.0",
+                     "serial":  "1874267829433",
+                     "code":  "TXCK-H6-3060",
+                     "pattern":  "TXCK-H6-3060-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4040_light",
+                     "group":  "profile",
+                     "name":  "欧标40 4040 轻型 壁厚1.8",
+                     "serial":  "1186401645868",
+                     "code":  "TXCL-H6-4040C",
+                     "pattern":  "TXCL-H6-4040C-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4040",
+                     "group":  "profile",
+                     "name":  "欧标40 4040 标准 壁厚2.4",
+                     "serial":  "1186401645868",
+                     "code":  "TXCL-H6-4040",
+                     "pattern":  "TXCL-H6-4040-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4040_heavy",
+                     "group":  "profile",
+                     "name":  "欧标40 4040 重型 壁厚3.0",
+                     "serial":  "1186401645868",
+                     "code":  "TXCL-H6-4040J",
+                     "pattern":  "TXCL-H6-4040J-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4080_light",
+                     "group":  "profile",
+                     "name":  "欧标40 4080 轻型 壁厚1.8",
+                     "serial":  "1186401645868",
+                     "code":  "TXCL-H6-4080C",
+                     "pattern":  "TXCL-H6-4080C-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4080",
+                     "group":  "profile",
+                     "name":  "欧标40 4080 标准 壁厚2.4",
+                     "serial":  "1186401645868",
+                     "code":  "TXCL-H6-4080",
+                     "pattern":  "TXCL-H6-4080-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4080_heavy",
+                     "group":  "profile",
+                     "name":  "欧标40 4080 重型 壁厚3.0",
+                     "serial":  "1186401645868",
+                     "code":  "TXCL-H6-4080J",
+                     "pattern":  "TXCL-H6-4080J-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4545_light",
+                     "group":  "profile",
+                     "name":  "欧标45 4545 轻型 壁厚2.0",
+                     "serial":  "2166393999662",
+                     "code":  "TXCN-H6-4545E",
+                     "pattern":  "TXCN-H6-4545E-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4545",
+                     "group":  "profile",
+                     "name":  "欧标45 4545 标准 壁厚2.3",
+                     "serial":  "2166393999662",
+                     "code":  "TXCN-H6-4545",
+                     "pattern":  "TXCN-H6-4545-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4545_heavy",
+                     "group":  "profile",
+                     "name":  "欧标45 4545 重型 壁厚3.0",
+                     "serial":  "2166393999662",
+                     "code":  "TXCN-H6-4545R",
+                     "pattern":  "TXCN-H6-4545R-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "eu4590",
+                     "group":  "profile",
+                     "name":  "欧标45 4590 壁厚2.0",
+                     "serial":  "2166393999662",
+                     "code":  "TXCN-H6-4590",
+                     "pattern":  "TXCN-H6-4590-L{l}",
+                     "l":  [
+                               100,
+                               50
+                           ],
+                     "label":  "L{l}"
+                 },
+                 {
+                     "item":  "tnut_eu20",
+                     "group":  "profile_acc",
+                     "name":  "T型螺母 欧标20 槽6",
+                     "code":  "TPAA-N",
+                     "pattern":  "TPAA-N-6-M{d}",
+                     "d":  [
+                               3,
+                               4,
+                               5
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "tnut_eu30",
+                     "group":  "profile_acc",
+                     "name":  "T型螺母 欧标30 槽8",
+                     "code":  "TPAH-N",
+                     "pattern":  "TPAH-N-8-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "tnut_eu40",
+                     "group":  "profile_acc",
+                     "name":  "T型螺母 欧标40 槽8",
+                     "code":  "TPAS-N",
+                     "pattern":  "TPAS-N-8-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6,
+                               8
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "tnut_eu45",
+                     "group":  "profile_acc",
+                     "name":  "T型螺母 欧标40/45 槽10",
+                     "code":  "TPBB-N",
+                     "pattern":  "TPBB-N-10-M{d}",
+                     "d":  [
+                               5,
+                               6,
+                               8
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "tnut_gb30",
+                     "group":  "profile_acc",
+                     "name":  "T型螺母 国标30 槽6",
+                     "code":  "TPBK-D",
+                     "pattern":  "TPBK-D-6-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "tnut_gb40",
+                     "group":  "profile_acc",
+                     "name":  "T型螺母 国标40 槽8",
+                     "code":  "TPBR-D",
+                     "pattern":  "TPBR-D-8-M{d}",
+                     "d":  [
+                               5,
+                               6,
+                               8
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "snut_eu20",
+                     "group":  "profile_acc",
+                     "name":  "弹珠螺母 欧标20 槽6",
+                     "code":  "TPAB-N",
+                     "pattern":  "TPAB-N-6-M{d}",
+                     "d":  [
+                               3,
+                               4,
+                               5
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "snut_eu30",
+                     "group":  "profile_acc",
+                     "name":  "弹片螺母 欧标30 槽8",
+                     "code":  "TPAM-N",
+                     "pattern":  "TPAM-N-8-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "snut_eu40",
+                     "group":  "profile_acc",
+                     "name":  "弹片螺母 欧标40 槽8",
+                     "code":  "TPAW-N",
+                     "pattern":  "TPAW-N-8-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6,
+                               8
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "snut_eu45",
+                     "group":  "profile_acc",
+                     "name":  "弹片螺母 欧标40/45 槽10",
+                     "code":  "TPBE-N",
+                     "pattern":  "TPBE-N-10-M{d}",
+                     "d":  [
+                               5,
+                               6,
+                               8
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "snut_gb30",
+                     "group":  "profile_acc",
+                     "name":  "弹片螺母 国标30 槽6",
+                     "code":  "TPBN-N",
+                     "pattern":  "TPBN-N-6-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "snut_gb40",
+                     "group":  "profile_acc",
+                     "name":  "弹片螺母 国标40 槽8",
+                     "code":  "TPCE-N",
+                     "pattern":  "TPCE-N-8-M{d}",
+                     "d":  [
+                               4,
+                               5,
+                               6,
+                               8
+                           ],
+                     "label":  "M{d}"
+                 },
+                 {
+                     "item":  "corner_eu20",
+                     "group":  "profile_acc",
+                     "name":  "压铸角码 欧标20",
+                     "code":  "TPDB",
+                     "pattern":  "TPDB-206-2020",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "2020"
+                 },
+                 {
+                     "item":  "corner_eu30",
+                     "group":  "profile_acc",
+                     "name":  "压铸角码 欧标30",
+                     "code":  "TPEA",
+                     "pattern":  "TPEA-308-3030",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "3030"
+                 },
+                 {
+                     "item":  "corner_408",
+                     "group":  "profile_acc",
+                     "name":  "压铸角码 欧标/国标40 槽8",
+                     "code":  "TPFE",
+                     "pattern":  "TPFE-408-4040",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "4040"
+                 },
+                 {
+                     "item":  "corner_eu45",
+                     "group":  "profile_acc",
+                     "name":  "压铸角码 欧标45",
+                     "code":  "TPGY",
+                     "pattern":  "TPGY-4510-4545",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "4545"
+                 },
+                 {
+                     "item":  "corner_gb30",
+                     "group":  "profile_acc",
+                     "name":  "压铸角码 国标30",
+                     "code":  "TPPC",
+                     "pattern":  "TPPC-306-3030",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "3030"
+                 },
+                 {
+                     "item":  "inner_eu30",
+                     "group":  "profile_acc",
+                     "name":  "内置连接件 欧标30",
+                     "code":  "TPEH",
+                     "pattern":  "TPEH-308-D6.5",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "D6.5"
+                 },
+                 {
+                     "item":  "inner_408",
+                     "group":  "profile_acc",
+                     "name":  "内置连接件 欧标/国标40 槽8",
+                     "code":  "TPFN",
+                     "pattern":  "TPFN-408-D9",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "D9"
+                 },
+                 {
+                     "item":  "inner_4010",
+                     "group":  "profile_acc",
+                     "name":  "内置连接件 欧标40/45 槽10",
+                     "code":  "TPGR",
+                     "pattern":  "TPGR-4010-D9",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "D9"
+                 },
+                 {
+                     "item":  "cap_eu20",
+                     "group":  "profile_acc",
+                     "name":  "塑胶端盖 欧标20",
+                     "code":  "TPDP-G1",
+                     "pattern":  "TPDP-G1-206-2020",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "2020"
+                 },
+                 {
+                     "item":  "cap_eu30",
+                     "group":  "profile_acc",
+                     "name":  "塑胶端盖 欧标30",
+                     "code":  "TPFB-G1",
+                     "pattern":  [
+                                     "TPFB-G1-308-3030",
+                                     "TPFB-G1-308-3030R"
+                                 ],
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "3030"
+                 },
+                 {
+                     "item":  "cap_eu40",
+                     "group":  "profile_acc",
+                     "name":  "塑胶端盖 欧标40 槽8",
+                     "code":  "TPGG-G1",
+                     "pattern":  "TPGG-G1-408-4040",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "4040"
+                 },
+                 {
+                     "item":  "cap_gb30",
+                     "group":  "profile_acc",
+                     "name":  "塑胶端盖 国标30",
+                     "code":  "TPJW-H",
+                     "pattern":  [
+                                     "TPJW-H-306-3030",
+                                     "TPJW-H-306-3030R"
+                                 ],
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "3030"
+                 },
+                 {
+                     "item":  "cap_gb40",
+                     "group":  "profile_acc",
+                     "name":  "塑胶端盖 国标40",
+                     "code":  "TPKX-G1",
+                     "pattern":  "TPKX-G1-N408-4040",
+                     "d":  [
+                               ""
+                           ],
+                     "label":  "4040"
+                 }
+             ]
 }
