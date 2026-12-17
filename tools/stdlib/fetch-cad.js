@@ -12,6 +12,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const { spawn } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..', '..');
@@ -144,7 +145,9 @@ class Page {
   }
 }
 
-async function connect() {
+// withDownloads: 只有真要下载的命令才设下载目录。setDownloadBehavior 跟着设它的连接走 ——
+// 调试命令连上设一次、断开时 Chrome 会把下载行为复位(文件落回默认的"下载"文件夹), 正在跑的 run 就找不到文件了
+async function connect(withDownloads = false) {
   const v = await ensureChrome();
   const cdp = await Cdp.open(v.webSocketDebuggerUrl);
   const { targetInfos } = await cdp.send('Target.getTargets');
@@ -156,7 +159,7 @@ async function connect() {
   await page.send('Runtime.enable');
   // 下载: 存 _incoming/<guid>, 完成后改名搬走
   fs.mkdirSync(INCOMING, { recursive: true });
-  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: INCOMING, eventsEnabled: true });
+  if (withDownloads) await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: INCOMING, eventsEnabled: true });
   const downloads = new Map();
   cdp.on((m) => {
     if (m.method === 'Browser.downloadWillBegin') downloads.set(m.params.guid, { name: m.params.suggestedFilename, state: 'inProgress' });
@@ -271,7 +274,7 @@ function expandJob(j) {
 async function run(jobsFile, only, limit) {
   const jobs = JSON.parse(fs.readFileSync(jobsFile, 'utf8')).jobs.filter((j) => !only || only.includes(j.item));
   const man = loadManifest();
-  const { cdp, page, downloads } = await connect();
+  const { cdp, page, downloads } = await connect(true);
   // 下载要登录(没登录点"下载模型"只会弹登录): 先确认页头有"客编"
   await page.goto('https://www.jlcfa.com/');
   let signed = false;
@@ -321,7 +324,14 @@ async function run(jobsFile, only, limit) {
         fs.mkdirSync(dir, { recursive: true });
         const ext = (path.extname(d.name) || '.step').toLowerCase();
         const file = path.join(dir, cand.model + ext);
-        fs.renameSync(d.file, file);
+        // 下载行为被别的连接复位过 → 文件在默认"下载"文件夹, 用原文件名找回来
+        const src = fs.existsSync(d.file) ? d.file : path.join(os.homedir(), 'Downloads', d.name);
+        if (!fs.existsSync(src)) {
+          log('  !', cand.model, 'download finished but file not found');
+          failed = cand.model;
+          break;
+        }
+        fs.renameSync(src, file);
         got = { item: j.item, group: j.group, size: size.label, label: cand.label, name: `${j.name} ${cand.label}`.trim(), supplier: JLC, sku: cand.model, url: jlcUrl(j.serial, j.code, cand.model), file: path.relative(ROOT, file), bytes: fs.statSync(file).size, status: 'ok', date: new Date().toISOString().slice(0, 10) };
         break;
       }
@@ -400,7 +410,7 @@ function importLib(libFile) {
     cdp.close();
   } else if (cmd === 'click') {
     // 调试: 在当前页 (x, y) 发一次真实鼠标点击, 报告点到的元素和 8 s 内的下载
-    const { cdp, page, downloads } = await connect();
+    const { cdp, page, downloads } = await connect(true);
     const pt = { x: +args[0], y: +args[1] };
     console.log('hit', await page.eval(`(() => { const e = document.elementFromPoint(${pt.x}, ${pt.y}); return e ? e.tagName + ' ' + e.textContent.trim().slice(0, 30) : null; })()`));
     await page.click(pt);
