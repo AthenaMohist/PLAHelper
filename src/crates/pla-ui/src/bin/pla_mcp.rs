@@ -161,7 +161,8 @@ bool: union | subtract | intersect with targets [solid refs]. Give a step id: \"
         {"name": "model_asset_library", "annotations": {"destructiveHint": true},
          "description": "PLAhelper's GB fastener asset library (one Plasticity asset pack per standard, shipped with PLAhelper). action=series: list buildable series and which packs exist. action=build (series, sizes?): build every size (or the given ones) per the GB tables - screws at 10 mm, pivot on the bearing face, +Z tip->head - mark them as assets, export the pack into the library folder, then roll the document back (the document must hold no other assets; needs the Plasticity window visible) and register the pack. action=install: copy the bundled packs to the user's data folder and register them in Plasticity's Assets panel.",
          "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["series", "build", "install"]}, "series": {"type": "string", "description": "e.g. gb70.1, gb818, gb97.1, gb6170"},
+            "action": {"type": "string", "enum": ["series", "build", "install", "build_stdlib"], "description": "build_stdlib (instance background only): import the standard parts downloaded from JLC FA (<PLAHelper>/stdlib/manifest.json, tools/stdlib/fetch-cad.js) as assets, one pack per series in stdlib/packs, then install + register. Pivot / orientation follow the same conventions as the built packs; combination screws get the spring washer rebuilt flattened (GB/T 93) under the head."},
+            "series": {"description": "build: one catalog id, e.g. gb70.1, gb818, gb97.1, gb6170. build_stdlib: optional array of stdlib series ids (jobs.json item, e.g. [\"shcs\", \"eu4040\"]); default all"},
             "sizes": {"type": "array", "description": "e.g. [\"M3\", \"M4\"] (default: all)"}},
           "required": ["action"]}},
         {"name": "model_part", "annotations": {"destructiveHint": true},
@@ -663,7 +664,40 @@ fn call_model_tool_inner(name: &str, a: &Value) -> Option<Value> {
                         Err(e) => cdp_err(e),
                     }
                 }
-                x => err(format!("unknown action {x} (series / build / install)")),
+                // S1: 嘉立创标准件(stdlib/manifest.json)→ 每系列一个 pack(stdlib/packs, 不进仓库)→ 装进 asset-packs 并登记。只在后台实例。
+                "build_stdlib" => {
+                    if port() != BG_PORT {
+                        return Some(err("build_stdlib imports STEP files and runs in the background instance only (instance: \"background\")"));
+                    }
+                    let Some(root) = pla_ui::stdlib_assets::root() else {
+                        return Some(err("stdlib folder not found (<PLAHelper>/stdlib/manifest.json, or set STDLIB_DIR)"));
+                    };
+                    let only: Vec<String> = a["series"].as_array().map(|s| s.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let packs = match pla_ui::stdlib_assets::packs_from_manifest(&root, &only) {
+                        Ok(p) if p.is_empty() => return Some(err("no downloaded parts match")),
+                        Ok(p) => p,
+                        Err(e) => return Some(err(e)),
+                    };
+                    let dir = pla_ui::stdlib_assets::pack_dir(&root);
+                    let plan: &pla_bridge::cdp::ImportPlan = &pla_ui::stdlib_assets::plan;
+                    let mut done = Vec::new();
+                    let mut failed = Vec::new();
+                    for (series, file, items) in &packs {
+                        let path = dir.join(file).display().to_string();
+                        match rt().block_on(pla_bridge::query::build_pack_import_once(port(), h, items, &path, plan)) {
+                            Ok(v) => done.push(json!({ "series": series, "pack": path, "assets": v["assets"] })),
+                            Err(e) => failed.push(json!({ "series": series, "error": format!("{e:#}") })),
+                        }
+                    }
+                    let inst = pla_ui::asset_lib::installed_dir();
+                    let reg: Result<Value, String> = pla_ui::asset_lib::install_from(&dir, &inst).and_then(|ps| register(ps.iter().map(|p| p.display().to_string()).collect()).map_err(|e| e.to_string()));
+                    let mut r = json_text(&json!({ "built": done, "failed": failed, "dir": dir.display().to_string(), "registered": reg.is_ok(), "registerError": reg.err() }));
+                    if !failed.is_empty() {
+                        r["isError"] = json!(done.is_empty());
+                    }
+                    r
+                }
+                x => err(format!("unknown action {x} (series / build / install / build_stdlib)")),
             }
         }
         "model_build" => match build_spec(h, a) {

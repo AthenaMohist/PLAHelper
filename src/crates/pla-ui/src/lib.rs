@@ -40,4 +40,5 @@ pub mod window_drag;
 pub mod window_finder;
 pub mod screw_kit;
 pub mod asset_lib;
+pub mod stdlib_assets;
 pub mod doc_jobs;

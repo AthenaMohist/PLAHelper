@@ -1242,6 +1242,61 @@ pub(crate) async fn export_step(
 /// 等文件写完 → 撤掉临时文件的登记(导出会自动登记)→ 回滚事务(文档恢复原样)→ 临时文件换上目标文件。
 /// items = [{ ops, name, pivot, units? }]; path = 目标 .plasticitypack(绝对路径; 已有就替换)。→ { path, bytes, assets, names }
 pub(crate) async fn build_pack(ws: &mut WsStream, mid: &mut u64, hwnd: isize, items: &[Value], path: &str, inspect: u16) -> Result<Value, String> {
+    build_pack_with(ws, mid, hwnd, items, path, inspect, None).await
+}
+
+/// S1 导入件的规划: (件, 导入结果 {items}, 这些实体的面 geo.query) → { ops?: cmd.exec 步骤, solid?: 不改几何时标哪个, pivot: [x,y,z] mm,
+/// orientation?: [x,y,z,w] }。几何规则在 pla-ui(pla_ui::stdlib_assets), 这里只管流程。
+pub type ImportPlan = dyn Fn(&Value, &Value, &Value) -> Result<Value, String> + Send + Sync;
+
+/// 一件导入件: 预置打开对话框 → file.import → 查面 → plan → (ops) → 返回要标的实体与 pivot。
+async fn import_item(ws: &mut WsStream, mid: &mut u64, it: &Value, inspect: u16, plan: &ImportPlan) -> Result<(Value, Value), String> {
+    use crate::export as ex;
+    let file = it["import"].as_str().unwrap_or("");
+    if !std::path::Path::new(file).is_file() {
+        return Err(format!("no such file: {file}"));
+    }
+    match ex::main_eval_once(inspect, &ex::bg_open_paths_js(Some(file))).await {
+        Ok(v) if v.as_str() == Some("armed") => {}
+        Ok(v) => return Err(format!("import works in the background instance only (open dialog: {v})")),
+        Err(e) => return Err(format!("arm open dialog: {e}")),
+    }
+    let imp = tokio::time::timeout(Duration::from_secs(120), shim_call(ws, mid, shim::api::FILE_IMPORT, serde_json::json!({ "units": "millimeter", "expect": it["expect"].as_u64().unwrap_or(1) }))).await;
+    let _ = ex::main_eval_once(inspect, &ex::bg_open_paths_js(None)).await;
+    let imp = match imp {
+        Ok(r) => r.map_err(|e| format!("import: {e}"))?,
+        Err(_) => return Err("import timed out".into()),
+    };
+    let ids: Vec<Value> = imp["items"].as_array().into_iter().flatten().filter(|x| x["id"].is_number()).map(|x| x["id"].clone()).collect();
+    if ids.is_empty() {
+        return Err("import produced no solid".into());
+    }
+    let faces = shim_call(ws, mid, shim::api::GEO_QUERY, serde_json::json!({ "detail": "faces", "of": ids, "units": "millimeter", "limit": 5000 })).await.map_err(|e| format!("query faces: {e}"))?;
+    let p = plan(it, &imp, &faces)?;
+    let solid = if p["ops"].as_array().is_some_and(|o| !o.is_empty()) {
+        let r = tokio::time::timeout(Duration::from_secs(60), shim_call(ws, mid, shim::api::CMD_EXEC, serde_json::json!({ "atomic": true, "ops": p["ops"], "units": "millimeter" })))
+            .await
+            .map_err(|_| "rework timed out".to_string())?
+            .map_err(|e| format!("rework: {e}"))?;
+        if !r["failed"].is_null() {
+            return Err(format!("rework step {} {}", r["failed"]["op"], r["failed"]["err"]));
+        }
+        r["results"].as_array().and_then(|a| a.last()).and_then(|x| x["items"].as_array()).and_then(|a| a.first()).map(|x| x["id"].clone()).ok_or("rework returned no solid")?
+    } else {
+        p["solid"].clone()
+    };
+    if solid.is_null() {
+        return Err("plan named no solid".into());
+    }
+    let mut mark = serde_json::json!({ "solid": solid, "name": it["name"], "pivot": p["pivot"], "units": "millimeter" });
+    if p["orientation"].is_array() {
+        mark["orientation"] = p["orientation"].clone();
+    }
+    Ok((solid, mark))
+}
+
+/// build_pack + 导入件(item 有 `import`: STEP 路径 → 交给 plan 定 pivot / 改几何)。plan 为 None 时导入件报错。
+pub(crate) async fn build_pack_with(ws: &mut WsStream, mid: &mut u64, hwnd: isize, items: &[Value], path: &str, inspect: u16, plan: Option<&ImportPlan>) -> Result<Value, String> {
     use crate::export as ex;
     let p = std::path::Path::new(path);
     if !path.to_lowercase().ends_with(".plasticitypack") || !p.is_absolute() {
@@ -1261,6 +1316,26 @@ pub(crate) async fn build_pack(ws: &mut WsStream, mid: &mut u64, hwnd: isize, it
     let mut names: Vec<String> = Vec::new();
     let mut err: Option<String> = None;
     for it in items {
+        if it["import"].is_string() {
+            let Some(plan) = plan else {
+                err = Some(format!("{}: import items need a planner", it["name"]));
+                break;
+            };
+            match import_item(ws, mid, it, inspect, plan).await {
+                Ok((_, mark)) => {
+                    if let Err(e) = shim_call(ws, mid, shim::api::ASSET_MARK, mark).await {
+                        err = Some(format!("{}: mark as asset: {e}", it["name"]));
+                        break;
+                    }
+                    names.push(it["name"].as_str().unwrap_or("").to_string());
+                }
+                Err(e) => {
+                    err = Some(format!("{}: {e}", it["name"]));
+                    break;
+                }
+            }
+            continue;
+        }
         let mut exec = serde_json::json!({ "atomic": true, "ops": it["ops"] });
         if !it["units"].is_null() {
             exec["units"] = it["units"].clone();

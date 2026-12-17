@@ -79,6 +79,15 @@ pub async fn build_pack_once(cdp_port: u16, hwnd: isize, items: &[Value], path: 
     eval_roundtrip(&mut ws, &mut mid, &shim::install_expr()).await?;
     crate::cdp::build_pack(&mut ws, &mut mid, hwnd, items, path, crate::export::inspect_port_for(cdp_port)).await.map_err(|e| anyhow::anyhow!(e))
 }
+/// S1 MCP 用: 建 pack, 件可以是导入的 STEP(item.import; plan 定 pivot / 改几何, 见 cdp::ImportPlan)。只在后台实例可用。
+pub async fn build_pack_import_once(cdp_port: u16, hwnd: isize, items: &[Value], path: &str, plan: &crate::cdp::ImportPlan) -> anyhow::Result<Value> {
+    let mut ws = tokio::time::timeout(Duration::from_secs(8), connect_page(cdp_port, hwnd))
+        .await
+        .map_err(|_| anyhow::anyhow!("connect timeout (8s)"))??;
+    let mut mid: u64 = 100;
+    eval_roundtrip(&mut ws, &mut mid, &shim::install_expr()).await?;
+    crate::cdp::build_pack_with(&mut ws, &mut mid, hwnd, items, path, crate::export::inspect_port_for(cdp_port), Some(plan)).await.map_err(|e| anyhow::anyhow!(e))
+}
 /// A5 CLI 用: 指定视角截图 → (PNG 字节, 回包去掉 data 后的其余字段)。
 /// 分三步(实测 2026-11-17, 窗口可见时): 摆相机(cam.view shot:false)→ 隔几帧再单独截(cam.thumbnail)→ 还原(cam.viewRestore)。
 /// 同一个同步调用里摆完立刻截, 画面还是旧相机。还原一定做(截图失败也还原)。

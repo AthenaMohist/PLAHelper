@@ -145,6 +145,8 @@ pub mod api {
     pub const ASSET_UNREGISTER: &str = "asset.unregister";
     /// N5b: pla-bridge 的建库全流程(不是垫片接口; 只作 CallResult 的名字)。
     pub const ASSET_BUILD_PACK: &str = "asset.buildPack";
+    /// S1: File ▸ Import 一个外部文件(STEP)进当前文档; 打开对话框的应答由调用方先在主进程预置。
+    pub const FILE_IMPORT: &str = "file.import";
     /// C0: 配置 = 可见性 + 材质指派(抓取 / 恢复; 抓取时附可见实体清单供 BOM)。
     pub const CFG_SAVE: &str = "cfg.save";
     pub const CFG_RESTORE: &str = "cfg.restore";
@@ -168,7 +170,7 @@ pub mod api {
         CAM_SET_ORBIT_STEP, CAM_ROLL, KEYMAP_SET_BINDINGS, VP_SAVE, VP_RESTORE, MAT_SAVE, MAT_RESTORE, CMD_EXEC, CMD_FACTORIES,
         GEO_QUERY, HIST_BEGIN, HIST_ROLLBACK, HIST_COMMIT, HIST_UNDO, GEO_SNAPS, GEO_MEASURE, CAM_VIEW, CAM_VIEW_RESTORE, DIM_FACE, VIEW_HIGHLIGHT, DIM_DISTANCE, DIM_SIGNATURE, GEO_RESOLVE,
         DIM_RECORD, DIM_MEASURE, DIM_FACES, UI_RCLICK, HOLE_MAKE, ASSET_LIST, ASSET_PLACE, PART_STRETCH, OUTLINE_READ, RENAME_PLAN, CMD_LAST_RESULT, DOC_FILE, VIEW_ISOLATE, VIEW_UNISOLATE, ASSET_MARK, ASSET_EXPORT_PACK, ASSET_REGISTER, ASSET_UNREGISTER, CFG_SAVE, CFG_RESTORE, BOM_SCAN, FILE_EXPORT_STEP, FILE_EXPORT_RESTORE,
-        ASM_SHOW, ASM_RESET, ASM_STATE, ASM_EDIT, ASM_POLL, ASM_GEOM,
+        ASM_SHOW, ASM_RESET, ASM_STATE, ASM_EDIT, ASM_POLL, ASM_GEOM, FILE_IMPORT,
     ];
 }
 
@@ -217,12 +219,14 @@ pub mod cap {
     pub const ASSET_LIB: &str = "asset.lib";
     /// A1: 爆炸 / 装配显示(临时物体场景 + 辅助场景 + 稳定 id)。
     pub const ASM_VIEW: &str = "asm.view";
+    /// S1: File ▸ Import(后台实例导入 STEP 建标准件库)。
+    pub const FILE_IMPORT: &str = "file.import";
 
     /// 全部能力名（契约测试用）。
     pub const ALL: &[&str] = &[
         EDITOR, SEL_READ, SEL_WRITE, HIST_READ, CAM_READ, CAM_WRITE, CAM_NAV, CAM_STEP, CAM_ROLL, SEL_APPLY,
         VP_STATE, KEYMAP, CMD_DISPATCH, ERR_HOOK, TREE, MAT_STATE, MAT_SET, CMD_EXEC, GEO_READ, HIST_WRITE, SNAP_READ, VIEW_HIGHLIGHT, MEASURE_WRITE, OUTLINE_READ, CFG_STATE, BOM_READ, FILE_EXPORT, BOOL_RUN, ASSET_PLACE, ASSET_LIB,
-        ASM_VIEW,
+        ASM_VIEW, FILE_IMPORT,
     ];
 }
 

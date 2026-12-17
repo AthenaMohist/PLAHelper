@@ -68,6 +68,7 @@ pub fn cap_label(c: &str) -> &'static str {
         cap::ASSET_PLACE => tr("放置常用件", "Place common parts"),
         cap::ASSET_LIB => tr("紧固件资产库(建库 / 导出 / 登记 pack)", "Fastener asset library (build / export / register packs)"),
         cap::ASM_VIEW => tr("装配 / 爆炸显示(只动显示)", "Assembly / explode display (display only)"),
+        cap::FILE_IMPORT => tr("导入 STEP(建标准件库, 后台实例)", "Import STEP (standard-parts library, background instance)"),
         _ => "",
     }
 }

@@ -532,6 +532,10 @@
       // 建库 setPivot 要真的 Vector3 / Quaternion(给数组时导出静默失败, 实测 2026-11-18); 类从视图的这两个字段取
       pivotCtors: { vec: 'position', quat: 'quaternion' }
     },
+    // S1 标准件库(实测 2026-12-17, 后台实例): File ▸ Import = 命令名 file:import → 主进程打开文件对话框(调用方先预置应答)→
+    // ImportCommand(filePaths)弹修复选项框(Heal orientations / General healing / Sewing tolerance …), 等 promises 里的 CancellablePromise
+    // finish() 才真正导入; 导入完 Plasticity 自动起一个 MoveItemCommand(agent automatic), 取消。STEP 的每个实体一个视图, 单位按文件(毫米)。
+    fileImport: { cmd: 'file:import', importCmd: 'ImportCommand', promises: 'promises', finish: 'finish', startWaitMs: 8000, doneWaitMs: 90000 },
     sketchFields: {
       polygon: { center: 'center', point: 'point', orientation: 'orientation', sides: 'vertexCount', radius: 'radius', baseNormal: [0, 0, 1] },
       curve: { type: 'type', polyline: 0, push: 'push', closed: 'closed' },
@@ -622,6 +626,8 @@
     'bool.run':    { todo: 'N4' },
     'asset.lib': { needs: ['ed.assets', 'assets.add', 'assets.remove', 'nodes.setName', 'nodes.setPivot', 'nodes.isAsset', 'nodes.findAllAssets', 'cmd.toggleAsset', 'cmd.exportAssetPack', 'ed.enqueue', 'ed.executor', 'nodes.item2key'] },
     'asset.place': { needs: ['ed.assets', 'assets.packs', 'assets.load', 'ed.executor', 'exec.last', 'geo.items', 'ed.undoStack', 'ed.nodes', 'nodes.item2key', 'nodes.getName'] },
+    // S1: File ▸ Import(打开文件对话框的应答由调用方在主进程预置)
+    'file.import': { needs: ['reg.add', 'reg.listeners', 'exec.cancel', 'geo.items', 'ed.undoStack'], optional: ['exec.activeCmd'] },  // 空闲时没有活动命令 = null
     // A1 爆炸 / 装配显示: 临时物体场景 + 辅助场景 + 稳定 id + 相机(拾取 / 拖动)。只动显示, 不进文档。
     'asm.view': { needs: ['geo.items', 'nodes.state', 'nodes.item2key', 'nodes.getName', 'ed.temps', 'ed.helpers', 'helpers.add', 'helpers.remove', 'vp.camera', 'vp.render', 'ed.docUnit'],
                   optional: ['ed.groupsDb', 'groups.getParent', 'groups.byId', 'vp.canvas', 'exec.activeCmd', 'sel.selected', 'geo.lookupItem', 'sel.ids.solid', 'sel.ids.group'] }
@@ -3191,6 +3197,55 @@
     }, function (e) {
       if (overridden) { try { delete Place.prototype[NAMES.facCommit]; } catch (x) {} }
       // 半途失败: 撤到放之前(导入还在等放置时先取消命令)
+      try { invokeOn('exec.cancel'); } catch (x) {}
+      return rollbackTo(mark).then(function () { throw e; }, function () { throw e; });
+    });
+  }, { async: true });
+
+  // S1 导入一个外部文件(STEP 等)到当前文档。调用方**先**在主进程预置打开对话框的应答(后台实例 __PLA_BG__.openPaths /
+  // 前台一次性应答), 这里只派发 file:import、确认修复选项框、等新实体出现、取消随后的自动移动。
+  // args = { expect?: 至少几个新实体(默认 1), units? } → { items: [{ id, name, bbox }], undoSteps }
+  def('file.import', 'file.import', function (a) {
+    a = a || {};
+    var D = NAMES.fileImport, U = unitOf(a), k = U.k;
+    var el = viewportElement();
+    if (!el) throw new Error('viewport not found');
+    var mark = markNow();
+    var before = new Set(Array.from(need('geo.items') || []).map(function (it) { return it[NAMES.lookupViewKey]; }));
+    var fresh = function () { return Array.from(need('geo.items') || []).map(function (it) { return it[NAMES.lookupViewKey]; }).filter(function (v) { return v && !before.has(v); }); };
+    var wait = function (cond, ms, what) {
+      return new Promise(function (res, rej) {
+        var t0 = Date.now();
+        (function poll() {
+          var v;
+          try { v = cond(); } catch (e) { return rej(e); }
+          if (v) return res(v);
+          if (Date.now() - t0 > ms) return rej(new Error((what || 'wait') + ' timed out'));
+          setTimeout(poll, 50);
+        })();
+      });
+    };
+    try { invokeOn('exec.cancel'); } catch (e) {}
+    var prev = get('exec.activeCmd');
+    dispatchOn(el, D.cmd);
+    var expect = Math.max(1, Math.floor(Number(a.expect) || 1));
+    // 命令对象是 thenable: 包一层再 resolve(同 asset.place)
+    return wait(function () {
+      var c = get('exec.activeCmd');
+      return c && c !== prev && c.constructor && c.constructor.name === D.importCmd && (c[D.promises] || []).length ? { cmd: c } : null;
+    }, D.startWaitMs, 'import command (was the open dialog answered?)').then(function (box) {
+      box.cmd[D.promises].slice().forEach(function (p) { if (typeof p[D.finish] === 'function') { try { p[D.finish](); } catch (e) {} } });
+      return wait(function () {
+        var c = get('exec.activeCmd');
+        return (c !== box.cmd && fresh().length >= expect) ? true : null;
+      }, D.doneWaitMs, 'import');
+    }).then(function () {
+      return new Promise(function (r2) { setTimeout(r2, 200); });
+    }).then(function () {
+      var AM = NAMES.exportStep.autoMove, act = get('exec.activeCmd');
+      if (act && act.constructor && act.constructor.name === AM.cmd && act[AM.agentKey] === AM.agent) { try { invokeOn('exec.cancel'); } catch (e) {} }
+      return { items: fresh().map(function (v) { return describeMade(v, k); }), undoSteps: undoStack().length - mark.depth };
+    }, function (e) {
       try { invokeOn('exec.cancel'); } catch (x) {}
       return rollbackTo(mark).then(function () { throw e; }, function () { throw e; });
     });

@@ -860,7 +860,12 @@
         jobs.json 74 项（26 紧固件系列 + 23 型材 + 25 配件）；型材壁厚是逐个代码打开系列页读的。
   - [ ] 跑完全部、补失败项；嘉立创没有的（国标 2020 型材、带孔销、带槽销、欧标 45 端盖）去怡合达（CADENAS iframe，下载 zip 里的 .stp）。
   - [ ] import 进零件库（无料号、供应商料号 = 型号、留 URL），重编 pla-ui。
-  - [ ] 做成 Plasticity 资产包（按 asset_lib 的支点 / 朝向约定；三组合螺钉的弹垫按压平厚度）—— 要导入 Plasticity，遵守实验安全规则。
+  - [~] 做成 Plasticity 资产包（按 asset_lib 的支点 / 朝向约定；三组合螺钉的弹垫按压平厚度）：
+      垫片 `file.import`（后台实例; 打开对话框由 `__PLA_BG__.openPaths` 应答）+ pla-bridge `build_pack_with`(导入件)+ pla-ui `stdlib_assets`
+      （按面数据定轴 / 头端 / pivot / 朝向四元数; 三组合删 JLC 弹垫、按 GB/T 93 压平尺寸在头下重建、平垫挪下、合并）；
+      pla-mcp `model_asset_library {action: build_stdlib, instance: background, series?}` → `<PLAHelper>/stdlib/packs`(不进仓库)→ 装 + 登记。
+      试建 shcs / combo_pan / hex_nut / eu4040 通过。
+  - [ ] 全部系列建完后在前台放几个看朝向 / pivot（用户点测）。
 - [x] **D9b 形位公差进图纸设置**（2026-11-20，另一会话实际出编码器轴 / 磁环座时暴露：基准 / 形位 / 粗糙度只能手改 spec.json，PLAhelper 一重新出图就丢）：
       Sheet 加 datums / gdt / roughness（编译器格式原样存进 sheets.json，出图方案原样带上）；补丁（MCP apply_drawing_changes 与面板出图助手共用）加这三项，
       各自整体替换、空列表清掉；Rust 侧先粗查（符号名、数值、选择器只有一种且参数齐、near 三个数），坏条目整个补丁不生效；细查（找不找得到面、基准关系）仍在编译器。

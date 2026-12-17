@@ -57,6 +57,13 @@ pub fn arm_save_dialog_js(hwnd: isize, path: &str, timeout_ms: u64) -> String {
     )
 }
 
+/// S1 导入: 预置后台实例"打开文件"对话框的应答(钩子 pla-bg-hook.js 的 `__PLA_BG__.openPaths`; null = 撤掉)。
+/// 只给后台实例用 —— 前台没有这个全局, 返回 "no-bg"(不去碰用户自己的对话框)。
+pub fn bg_open_paths_js(path: Option<&str>) -> String {
+    let v = path.map(|p| serde_json::to_string(&[p]).unwrap()).unwrap_or_else(|| "null".into());
+    format!("(() => {{ const G = globalThis.__PLA_BG__; if (!G) return 'no-bg'; G.openPaths = {v}; return 'armed'; }})()")
+}
+
 /// 撤销武装(导出失败时调用, 免得之后用户自己的"另存为"被吞掉)。
 pub const DISARM_JS: &str = "(() => { const G = global.__PLA_SAVE__; if (G && typeof G.restore === 'function') { G.restore(); return 'disarmed'; } return 'idle'; })()";
 
