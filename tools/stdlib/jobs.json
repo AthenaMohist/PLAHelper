@@ -1,0 +1,37 @@
+{
+  "_doc": "嘉立创 FA 下载任务(由 scope.json + 系列页型号模板整理; fetch-cad.js run 用)。pattern 可多个(格式拿不准时按序试); l 候选按序试, 取第一个有货的(螺钉统一 10, 没有 10 取最短)。",
+  "jobs": [
+    { "item": "shcs", "group": "screw", "name": "内六角圆柱头螺钉 GB/T 70.1", "serial": "2129403909149", "code": "EDLA-S1", "pattern": "EDLA-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
+    { "item": "csk_cross", "group": "screw", "name": "十字沉头螺钉 GB/T 819", "serial": "1386499185099", "code": "EDLW-S1", "pattern": "EDLW-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+    { "item": "csk_hex", "group": "screw", "name": "内六角沉头螺钉 GB/T 70.3", "serial": "1898991977522", "code": "EDLJ-S1", "pattern": "EDLJ-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
+    { "item": "pan_cross", "group": "screw", "name": "十字盘头螺钉 GB/T 818", "serial": "1243605958535", "code": "EDLU-S1-M", "pattern": "EDLU-S1-M-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+    { "item": "button_hex", "group": "screw", "name": "内六角半圆头螺钉 ISO 7380", "serial": "1211597773677", "code": "EDLG-S1", "pattern": "EDLG-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
+    { "item": "flat_cross", "group": "screw", "name": "十字扁平头螺钉 JIS B1111", "serial": "1305245268348", "code": "EDLV", "pattern": "EDLV-M{d}-L{l}", "d": [3, 4, 5, 6, 8], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+    { "item": "flat_hex", "group": "screw", "name": "内六角扁平头螺钉", "serial": "1750094518794", "code": "ELSW-S1W", "pattern": "ELSW-S1W-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+    { "item": "hex_bolt", "group": "screw", "name": "外六角螺栓 GB/T 5783", "serial": "1506113611277", "code": "ESLA-S1", "pattern": "ESLA-S1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
+    { "item": "pan_torx_pin", "group": "screw", "name": "梅花带柱盘头螺钉 GB/T 2672", "serial": "1301272141766", "code": "EDLN", "pattern": "EDLN-M{d}-L{l}", "d": [4, 5, 6], "l": [10, 12, 16], "label": "M{d}x{l}" },
+    { "item": "set_flat", "group": "screw", "name": "内六角紧定螺钉 平端 DIN 913", "serial": "1700279477884", "code": "EDLR-S1-X1", "pattern": "EDLR-S1-X1-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+    { "item": "set_cone", "group": "screw", "name": "内六角紧定螺钉 锥端 DIN 914", "serial": "1700279477884", "code": "EDLR-S1-X2", "pattern": "EDLR-S1-X2-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+
+    { "item": "combo_shcs", "group": "combo", "name": "内六角圆柱头三组合螺钉", "serial": "2044960046483", "code": "EABA-W", "pattern": "EABA-W-M{d}-L{l}", "d": [3, 4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
+    { "item": "combo_pan", "group": "combo", "name": "十字盘头三组合螺钉 GB/T 9074.4", "serial": "1610054082609", "code": "EABB-S1W", "pattern": "EABB-S1W-M{d}-L{l}", "d": [3, 4, 5, 6, 8], "l": [10, 12, 16, 20], "label": "M{d}x{l}" },
+    { "item": "combo_hex", "group": "combo", "name": "外六角三组合螺钉 GB/T 9074.17", "serial": "1391547855910", "code": "EABC-S1W", "pattern": "EABC-S1W-M{d}-L{l}", "d": [4, 5, 6, 8, 10, 12], "l": [10, 12, 16, 20, 25], "label": "M{d}x{l}" },
+
+    { "item": "hex_nut", "group": "nut", "name": "六角螺母 GB/T 6170", "serial": "1330948086637", "code": "LC-GB6170-S1", "pattern": "LC-GB6170-S1-M{d}", "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
+    { "item": "flange_nut", "group": "nut", "name": "六角法兰螺母 DIN 6923", "serial": "1598552934160", "code": "EMLB-S17", "pattern": "EMLB-S17-M{d}", "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
+    { "item": "nylon_nut", "group": "nut", "name": "尼龙锁紧螺母 DIN 985", "serial": "1668153340207", "code": "EMLC-S1-N", "pattern": ["EMLC-S1-N-M{d}", "EMLC-S1-N-M{d}A"], "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
+
+    { "item": "flat_washer", "group": "washer", "name": "平垫圈 DIN 125 / GB/T 97.1", "serial": "1876808811244", "code": "EPDA-S1W-B", "pattern": ["EPDA-S1W-B-{d}", "EPDA-S1W-B-M{d}"], "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
+    { "item": "spring_washer", "group": "washer", "name": "弹簧垫圈 GB/T 93", "serial": "1960662885560", "code": "EPDC-S1W", "pattern": ["EPDC-S1W-{d}", "EPDC-S1W-M{d}"], "d": [3, 4, 5, 6, 8, 10, 12], "label": "M{d}" },
+
+    { "item": "dowel", "group": "pin", "name": "圆柱销 GB/T 119 m6", "serial": "1587174402930", "code": "FDWX-J4-m6", "pattern": "FDWX-J4-m6-D{d}-L{l}", "d": [3, 4, 5, 6, 8, 10], "l": { "3": [10], "4": [10], "5": [10, 12], "6": [12, 16], "8": [16, 20], "10": [20, 25], "*": [10, 12, 16, 20] }, "label": "φ{d}x{l}" },
+    { "item": "spring_pin", "group": "pin", "name": "弹性圆柱销", "serial": "1853533411889", "code": "AKXE", "pattern": ["AKXE-D{d}-L{l}", "AKXE-{d}-{l}"], "d": [3, 4, 5, 6, 8, 10], "l": { "3": [10, 12], "4": [10, 12, 16], "5": [10, 12, 16], "6": [12, 16, 20], "8": [16, 20, 25], "10": [20, 25, 30], "*": [10, 12, 16, 20] }, "label": "φ{d}x{l}" },
+    { "item": "ball_plunger", "group": "pin", "name": "弹珠销(定位珠) 轻载", "serial": "2169892399387", "code": "FWMY-J2-H", "pattern": ["FWMY-J2-H-M{d}", "FWMY-J2-H-{d}"], "d": [5, 6, 8, 10, 12], "label": "M{d}" },
+
+    { "item": "circlip_ext", "group": "circlip", "name": "轴用卡簧 GB/T 894.1", "serial": "1317204676927", "code": "EQDB-E1-C", "pattern": "EQDB-E1-C-{d}", "d": [6, 8, 10, 12, 15, 16, 20, 25, 30], "label": "{d}" },
+    { "item": "circlip_int", "group": "circlip", "name": "孔用卡簧 GB/T 893.1", "serial": "1594539360525", "code": "EQDE-E1", "pattern": "EQDE-E1-{d}", "d": [10, 12, 16, 20, 22, 25, 30, 35, 40], "label": "{d}" },
+
+    { "item": "comp_spring", "group": "spring", "name": "压缩弹簧 外径基准", "serial": "1114832576698", "code": "ATJS", "pattern": "ATJS-D{d}-L{l}", "d": [4, 6, 8, 10, 13, 16], "l": [20, 25, 30], "label": "D{d}xL{l}" },
+    { "item": "ext_spring", "group": "spring", "name": "拉伸弹簧 轻载", "serial": "2027461695305", "code": "ATHP-E1-PG2", "pattern": "ATHP-E1-PG2-D{d}-L{l}", "d": [4, 6, 8, 10], "l": [20, 25, 30], "label": "D{d}xL{l}" }
+  ]
+}
