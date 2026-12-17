@@ -153,6 +153,13 @@ pub mod api {
     /// D: 导出 STEP(走 Plasticity 自己的导出; 主进程"另存为"由 export.rs 事先武装)/ 导完还原用户选择。
     pub const FILE_EXPORT_STEP: &str = "file.exportStep";
     pub const FILE_EXPORT_RESTORE: &str = "file.exportRestore";
+    /// A1 爆炸 / 装配显示(只动显示): 摆件(偏移 + 虚线 + 隐藏 + 着色, 可补间)/ 全部复原 / 状态 / 拖动编辑组 / 取事件 / 规划用几何。
+    pub const ASM_SHOW: &str = "asm.show";
+    pub const ASM_RESET: &str = "asm.reset";
+    pub const ASM_STATE: &str = "asm.state";
+    pub const ASM_EDIT: &str = "asm.edit";
+    pub const ASM_POLL: &str = "asm.poll";
+    pub const ASM_GEOM: &str = "asm.geom";
 
     /// 全部接口名（契约测试用）。
     pub const ALL: &[&str] = &[
@@ -161,6 +168,7 @@ pub mod api {
         CAM_SET_ORBIT_STEP, CAM_ROLL, KEYMAP_SET_BINDINGS, VP_SAVE, VP_RESTORE, MAT_SAVE, MAT_RESTORE, CMD_EXEC, CMD_FACTORIES,
         GEO_QUERY, HIST_BEGIN, HIST_ROLLBACK, HIST_COMMIT, HIST_UNDO, GEO_SNAPS, GEO_MEASURE, CAM_VIEW, CAM_VIEW_RESTORE, DIM_FACE, VIEW_HIGHLIGHT, DIM_DISTANCE, DIM_SIGNATURE, GEO_RESOLVE,
         DIM_RECORD, DIM_MEASURE, DIM_FACES, UI_RCLICK, HOLE_MAKE, ASSET_LIST, ASSET_PLACE, PART_STRETCH, OUTLINE_READ, RENAME_PLAN, CMD_LAST_RESULT, DOC_FILE, VIEW_ISOLATE, VIEW_UNISOLATE, ASSET_MARK, ASSET_EXPORT_PACK, ASSET_REGISTER, ASSET_UNREGISTER, CFG_SAVE, CFG_RESTORE, BOM_SCAN, FILE_EXPORT_STEP, FILE_EXPORT_RESTORE,
+        ASM_SHOW, ASM_RESET, ASM_STATE, ASM_EDIT, ASM_POLL, ASM_GEOM,
     ];
 }
 
@@ -207,11 +215,14 @@ pub mod cap {
     pub const ASSET_PLACE: &str = "asset.place";
     /// N5b: 建库(标资产 / 导出 pack / 登记)。
     pub const ASSET_LIB: &str = "asset.lib";
+    /// A1: 爆炸 / 装配显示(临时物体场景 + 辅助场景 + 稳定 id)。
+    pub const ASM_VIEW: &str = "asm.view";
 
     /// 全部能力名（契约测试用）。
     pub const ALL: &[&str] = &[
         EDITOR, SEL_READ, SEL_WRITE, HIST_READ, CAM_READ, CAM_WRITE, CAM_NAV, CAM_STEP, CAM_ROLL, SEL_APPLY,
         VP_STATE, KEYMAP, CMD_DISPATCH, ERR_HOOK, TREE, MAT_STATE, MAT_SET, CMD_EXEC, GEO_READ, HIST_WRITE, SNAP_READ, VIEW_HIGHLIGHT, MEASURE_WRITE, OUTLINE_READ, CFG_STATE, BOM_READ, FILE_EXPORT, BOOL_RUN, ASSET_PLACE, ASSET_LIB,
+        ASM_VIEW,
     ];
 }
 

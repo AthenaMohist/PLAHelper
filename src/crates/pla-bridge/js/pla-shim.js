@@ -206,7 +206,14 @@
     'nodes.isLocked':          ['nodes', 'isLocked'],
     // 改完隐藏 / 组成员后要重算场景可见性(SceneVisibilityManager.update; 实测: 不调则视口照旧显示, 命令结束也不会自动重算)
     'ed.scene':                ['ed', 'scene'],
-    'scene.update':            ['scene', 'update']
+    'scene.update':            ['scene', 'update'],
+    // ---- A1 爆炸 / 装配显示(P0 实测 2026-12-16, DESIGN-assembly-explode.md §1 A′) ----
+    // 临时物体场景(主渲染里, 命令预览也用; 和真实零件正确遮挡)。实体视图的 LOD 列表 → lod0 的面网格 / 边线(克隆它们显示偏移后的件)。
+    // solid.lods / lod.* 的根是调用时显式给的视图 / LOD 对象。
+    'ed.temps':                ['ed', 'temps.temporaryObjects'],
+    'solid.lods':              ['view', '_lods'],
+    'lod.faces':               ['lod', 'faces.mesh'],
+    'lod.edges':               ['lod', 'edges.line']
   };
 
   // 选择集里的各类 id 集合：[对外的 kind, Selection 上的集合名]。sel.ids.<kind> 表键由此生成。
@@ -551,7 +558,18 @@
     // 测量记录列表 = snapshot().<list>; 名字: nodes.getName / setName(nodes.item2key(测量记录))。
     measure: { list: 'repo.measurements', p1: 'p1', p2: 'p2', orientation: 'orientation', axis: [1, 0, 0],
                faceSnapClass: 'FaceCenterPointSnap', snapLookup: 'lookup', snapPos: 'position', lookupMax: 4000,
-               snapTolM: 1e-5 }
+               snapTolM: 1e-5 },
+    // ---- A1 爆炸 / 装配显示 ----
+    // 命令进行中 <body> 上的属性(有值 = 有命令); 选上实体时 Plasticity 自动起的移动命令(exportStep.autoMove)不算编辑, 其余命令一开始就全部复原。
+    // 虚线: 颜色 / 线宽(像素) / 虚线段长 = 路径长 × dashRel(限制在 dashMin..dashMax 文档单位之间, 再按单位换算)。
+    // 手柄: X / Y / Z 颜色, 悬停色, 长度 = 组包围盒最大边 × handleRel(至少 handleMin 文档单位), 拾取半径(像素)。
+    // 拖动吸附 snap(文档单位, Shift = 1/10); 看门狗间隔(ms); 事件队列上限。
+    asm: { cmdAttr: 'command', trailColor: 0xd04010, trailWidth: 2, dashRel: 1 / 40, dashMin: 1, dashMax: 20,
+           trailOrder: 997, topOrder: 1000,
+           axisColors: [0xe53935, 0x43a047, 0x1e88e5], hoverColor: 0xffc107, handleWidth: 4, handleRel: 0.6, handleMin: 15,
+           pickPx: 9, clickPx: 4, snap: 1, watchMs: 250, maxEvents: 200, animMs: 400,
+           pointerEvents: ['pointerdown', 'pointermove', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick'],
+           labelCss: 'position:fixed;z-index:99999;pointer-events:none;padding:2px 6px;border-radius:4px;background:rgba(20,20,20,.85);color:#fff;font:12px sans-serif' }
   };
 
   // =====================================================================
@@ -603,7 +621,10 @@
                                'geo.items', 'geo.lookupTopo', 'geo.lookupItem', 'ed.docUnit'] },
     'bool.run':    { todo: 'N4' },
     'asset.lib': { needs: ['ed.assets', 'assets.add', 'assets.remove', 'nodes.setName', 'nodes.setPivot', 'nodes.isAsset', 'nodes.findAllAssets', 'cmd.toggleAsset', 'cmd.exportAssetPack', 'ed.enqueue', 'ed.executor', 'nodes.item2key'] },
-    'asset.place': { needs: ['ed.assets', 'assets.packs', 'assets.load', 'ed.executor', 'exec.last', 'geo.items', 'ed.undoStack', 'ed.nodes', 'nodes.item2key', 'nodes.getName'] }
+    'asset.place': { needs: ['ed.assets', 'assets.packs', 'assets.load', 'ed.executor', 'exec.last', 'geo.items', 'ed.undoStack', 'ed.nodes', 'nodes.item2key', 'nodes.getName'] },
+    // A1 爆炸 / 装配显示: 临时物体场景 + 辅助场景 + 稳定 id + 相机(拾取 / 拖动)。只动显示, 不进文档。
+    'asm.view': { needs: ['geo.items', 'nodes.state', 'nodes.item2key', 'nodes.getName', 'ed.temps', 'ed.helpers', 'helpers.add', 'helpers.remove', 'vp.camera', 'vp.render', 'ed.docUnit'],
+                  optional: ['ed.groupsDb', 'groups.getParent', 'vp.canvas', 'exec.activeCmd'] }
   };
 
   // =====================================================================
@@ -4674,6 +4695,532 @@
   });
 
   // ---------------------------------------------------------------------
+  // A1 爆炸 / 装配显示(DESIGN-assembly-explode.md §1 A′ / §3a / §3b / §4)。只动显示, 文档 / 撤销栈 / 未保存标记都不变。
+  //   件 = 原件视图 visible=false(立刻退出合批) + lod0 面网格 / 边线的克隆(共用几何材质)放进临时物体场景, position = 偏移。
+  //   路径虚线 = 边线同款类(LineSegments2 + 虚线 LineMaterial, 关视锥裁剪), 点 = 件(组)原中心 + 各偏移点 → 中心到中心。
+  //   手柄 = 三根轴箭头(辅助场景, 永远在最前); 拖手柄 = 沿该轴移动(吸附), 点克隆 = 选中该件; 结果进事件队列(asm.poll 取)。
+  //   复原: 任何(非自动移动的)命令一开始 / 垫片卸载 → 全部复原; 某件被重画(视图换了)→ 那件退出; 临时场景被清 → 重新挂上。
+  // 偏移 / 路径点一律文档单位(args.units 可改), 内部按 unitScale 换算。
+  // ---------------------------------------------------------------------
+  function asmSt() {
+    if (!state.asm) state.asm = { parts: new Map(), trails: [], handles: [], onTop: false, edit: null, events: [], timer: null, cap: null, drag: null, hover: -1, label: null, k: 0.001, lineSrc: null, items: [], anim: null };
+    return state.asm;
+  }
+  function asmEvent(e) { var A = asmSt(); e.ts = Date.now(); A.events.push(e); if (A.events.length > NAMES.asm.maxEvents) A.events.shift(); }
+  function asmZero(o) { return !o || (Math.abs(o[0]) < 1e-12 && Math.abs(o[1]) < 1e-12 && Math.abs(o[2]) < 1e-12); }
+  function asmVec(v, k) {
+    if (!Array.isArray(v) || v.length !== 3) return [0, 0, 0];
+    return [Number(v[0]) * k || 0, Number(v[1]) * k || 0, Number(v[2]) * k || 0];
+  }
+  // 稳定 id(字符串)→ 实体视图
+  function asmIndex() {
+    var n2i = need('nodes.state')[NAMES.node2id], out = new Map();
+    solidViews().forEach(function (v) { var sid; try { sid = n2i.get(invokeOn('nodes.item2key', [v])); } catch (e) {} if (sid !== undefined && sid !== null) out.set(String(sid), v); });
+    return out;
+  }
+  // 引用 → 稳定 id 列表: '<稳定 id>' / 'g:<组 id>'(组里全部实体, 含子组)
+  function asmExpand(ref, idx) {
+    ref = String(ref);
+    if (ref.indexOf('g:') === 0) {
+      var gid = ref.slice(2), out = [];
+      idx.forEach(function (v, sid) { var ids = []; try { groupPath(invokeOn('nodes.item2key', [v]), ids); } catch (e) {} if (ids.indexOf(gid) >= 0) out.push(sid); });
+      return out;
+    }
+    return idx.has(ref) ? [ref] : [];
+  }
+  // 一组视图在原位的包围盒(内部单位)
+  function asmBox(views) {
+    var mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    views.forEach(function (v) { var b = bboxOf(v, 1); if (!b) return; for (var j = 0; j < 3; j++) { mn[j] = Math.min(mn[j], b[0][j]); mx[j] = Math.max(mx[j], b[1][j]); } });
+    return isFinite(mn[0]) ? [mn, mx] : null;
+  }
+  function asmCenter(b) { return b ? [(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2, (b[0][2] + b[1][2]) / 2] : [0, 0, 0]; }
+  function asmLod(view) {
+    var lods = need('solid.lods', view), lod = lods && lods[0];
+    return { faces: lod ? get('lod.faces', lod) : null, edges: lod ? get('lod.edges', lod) : null };
+  }
+  function asmMask(o) { var cam = need('vp.camera'); if (cam.layers && o.layers) o.layers.mask = cam.layers.mask; }
+  function asmSetPos(e, off) {
+    e.cur = off.slice();
+    e.clones.forEach(function (c) { c.position.set(off[0], off[1], off[2]); if (c.updateMatrixWorld) c.updateMatrixWorld(true); });
+  }
+  function asmDetach(o) { try { if (o.parent) o.parent.remove(o); } catch (e) {} }
+  function asmAddPart(sid, w) {
+    var A = asmSt(), T = need('ed.temps'), e = { view: w.view, clones: [], hide: w.hide, tint: w.tint, cur: [0, 0, 0] };
+    if (!w.hide) {
+      var L = asmLod(w.view);
+      if (!L.faces) throw new Error('no display mesh for solid ' + sid);
+      [L.faces, L.edges].forEach(function (p, i) {
+        if (!p) return;
+        var c = p.clone();
+        asmMask(c);
+        if (i === 0 && w.tint !== undefined && w.tint !== null && p.material && p.material.clone) {
+          c.material = p.material.clone();
+          if (c.material.color) c.material.color.set(w.tint);
+          c.__plaOwnMat = true;
+        }
+        c.__plaAsm = sid;
+        e.clones.push(c);
+        T.add(c);
+      });
+      if (L.edges && !A.lineSrc) A.lineSrc = L.edges;
+    }
+    w.view.visible = false;
+    A.parts.set(sid, e);
+    return e;
+  }
+  function asmRestorePart(sid) {
+    var A = asmSt(), e = A.parts.get(sid);
+    if (!e) return;
+    e.clones.forEach(function (c) { asmDetach(c); if (c.__plaOwnMat) { try { c.material.dispose(); } catch (x) {} } });
+    try { e.view.visible = true; } catch (x) {}
+    A.parts.delete(sid);
+  }
+  function asmDisposeLines(list) {
+    list.forEach(function (l) {
+      asmDetach(l);
+      try { invokeOn('helpers.remove', [l]); } catch (x) {}
+      try { l.geometry.dispose(); l.material.dispose(); } catch (x) {}
+    });
+    return [];
+  }
+  // 粗线(边线同款类): pts = [[x,y,z]…](内部单位)折线; onTop = 放辅助场景(永远在最前), 否则放临时场景(被零件挡)
+  function asmLine(pts, color, width, dash, onTop) {
+    var A = asmSt(), src = A.lineSrc;
+    if (!src) { var any = solidViews()[0]; if (any) src = A.lineSrc = asmLod(any).edges; }
+    if (!src || pts.length < 2) return null;
+    var arr = [];
+    for (var i = 0; i + 1 < pts.length; i++) arr.push(pts[i][0], pts[i][1], pts[i][2], pts[i + 1][0], pts[i + 1][1], pts[i + 1][2]);
+    var geo = new src.geometry.constructor();
+    geo.setPositions(arr);
+    var mat = src.material.clone();
+    if (mat.color) mat.color.set(color);
+    mat.linewidth = width;
+    mat.dashed = !!dash;
+    if (dash) { mat.dashSize = dash; mat.gapSize = dash * 0.6; mat.dashScale = 1; }
+    if (mat.resolution && src.material.resolution) mat.resolution.copy(src.material.resolution);
+    mat.depthTest = !onTop; mat.depthWrite = !onTop; mat.transparent = false; mat.needsUpdate = true;
+    var line = new src.constructor(geo, mat);
+    if (line.computeLineDistances) line.computeLineDistances();
+    asmMask(line);
+    line.frustumCulled = false; // FastLineSegmentsGeometry 的包围球算不对(P0), 不关会被裁掉
+    line.renderOrder = onTop ? NAMES.asm.topOrder : NAMES.asm.trailOrder;
+    if (onTop) invokeOn('helpers.add', [line]); else need('ed.temps').add(line);
+    return line;
+  }
+  function asmDrawTrails() {
+    var A = asmSt(), N = NAMES.asm, k = A.k;
+    A.trails = asmDisposeLines(A.trails);
+    A.items.forEach(function (it) {
+      if (!it.trail || it.trail.length < 2) return;
+      var pts = it.trail.map(function (o) { return [it.center[0] + o[0], it.center[1] + o[1], it.center[2] + o[2]]; });
+      var len = 0;
+      for (var i = 0; i + 1 < pts.length; i++) len += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1], pts[i + 1][2] - pts[i][2]);
+      if (len < 1e-9) return;
+      var dash = Math.min(N.dashMax * k, Math.max(N.dashMin * k, len * N.dashRel));
+      var l = asmLine(pts, it.color !== undefined ? it.color : N.trailColor, N.trailWidth, dash, A.onTop);
+      if (l) A.trails.push(l);
+    });
+  }
+  // ---- 手柄 ----
+  function asmEditCenter() {
+    var A = asmSt(), E = A.edit;
+    if (!E || !E.sids.length) return null;
+    var e = A.parts.get(E.sids[0]), off = e ? e.cur : [0, 0, 0];
+    return [E.center[0] + off[0], E.center[1] + off[1], E.center[2] + off[2]];
+  }
+  function asmDrawHandles() {
+    var A = asmSt(), N = NAMES.asm;
+    A.handles = asmDisposeLines(A.handles);
+    var c = asmEditCenter();
+    if (!c || !A.edit.on) return;
+    var L = A.edit.len;
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]].forEach(function (d, i) {
+      var tip = [c[0] + d[0] * L, c[1] + d[1] * L, c[2] + d[2] * L];
+      // 箭头: 杆 + 尖端四根斜线(从各方向看都像箭头)
+      var u = i === 2 ? [1, 0, 0] : [0, 0, 1], w = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+      var h = L * 0.14, back = [tip[0] - d[0] * h * 1.6, tip[1] - d[1] * h * 1.6, tip[2] - d[2] * h * 1.6];
+      var segs = [[c, tip]];
+      [[u, 1], [u, -1], [w, 1], [w, -1]].forEach(function (q) { segs.push([tip, [back[0] + q[0][0] * h * q[1], back[1] + q[0][1] * h * q[1], back[2] + q[0][2] * h * q[1]]]); });
+      var flat = [];
+      segs.forEach(function (s) { flat.push(s[0], s[1]); });
+      var line = asmLineSegs(flat, A.hover === i ? N.hoverColor : N.axisColors[i], N.handleWidth);
+      if (line) { line.__plaAxis = i; A.handles.push(line); }
+    });
+  }
+  // 成对的线段(不连成折线), 放辅助场景
+  function asmLineSegs(pairs, color, width) {
+    var A = asmSt(), src = A.lineSrc;
+    if (!src || pairs.length < 2) return null;
+    var arr = [];
+    pairs.forEach(function (p) { arr.push(p[0], p[1], p[2]); });
+    var geo = new src.geometry.constructor();
+    geo.setPositions(arr);
+    var mat = src.material.clone();
+    if (mat.color) mat.color.set(color);
+    mat.linewidth = width; mat.dashed = false;
+    if (mat.resolution && src.material.resolution) mat.resolution.copy(src.material.resolution);
+    mat.depthTest = false; mat.depthWrite = false; mat.transparent = false; mat.needsUpdate = true;
+    var line = new src.constructor(geo, mat);
+    asmMask(line);
+    line.frustumCulled = false;
+    line.renderOrder = NAMES.asm.topOrder + 1;
+    invokeOn('helpers.add', [line]);
+    return line;
+  }
+  // ---- 屏幕投影 / 拾取 ----
+  function asmCanvas() { var c = get('vp.canvas'); return c && c.getBoundingClientRect ? c : null; }
+  function asmProject(p) {
+    var cam = need('vp.camera'), cv = asmCanvas();
+    if (!cv) return null;
+    var V = cam.position.constructor, v = new V(p[0], p[1], p[2]).project(cam), r = cv.getBoundingClientRect();
+    return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height, v.z];
+  }
+  function asmSegDist(px, py, a, b) {
+    var dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+    var t = l2 > 0 ? Math.max(0, Math.min(1, ((px - a[0]) * dx + (py - a[1]) * dy) / l2)) : 0;
+    return Math.hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+  }
+  function asmPickAxis(x, y) {
+    var A = asmSt(), c = asmEditCenter();
+    if (!c || !A.edit || !A.edit.on) return -1;
+    var best = -1, bd = NAMES.asm.pickPx, p0 = asmProject(c);
+    if (!p0) return -1;
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]].forEach(function (d, i) {
+      var p1 = asmProject([c[0] + d[0] * A.edit.len, c[1] + d[1] * A.edit.len, c[2] + d[2] * A.edit.len]);
+      var dd = p1 ? asmSegDist(x, y, p0, p1) : Infinity;
+      if (dd < bd) { bd = dd; best = i; }
+    });
+    return best;
+  }
+  // 屏幕点 → 世界射线(正交 / 透视都行: 近平面点 → 远平面点)
+  function asmRay(x, y) {
+    var cam = need('vp.camera'), cv = asmCanvas();
+    if (!cv) return null;
+    var r = cv.getBoundingClientRect(), V = cam.position.constructor;
+    var nx = (x - r.left) / r.width * 2 - 1, ny = -((y - r.top) / r.height * 2 - 1);
+    var a = new V(nx, ny, -1).unproject(cam), b = new V(nx, ny, 1).unproject(cam);
+    var d = [b.x - a.x, b.y - a.y, b.z - a.z], l = Math.hypot(d[0], d[1], d[2]) || 1;
+    return { o: [a.x, a.y, a.z], d: [d[0] / l, d[1] / l, d[2] / l] };
+  }
+  // 射线打克隆的三角形(Möller–Trumbore); → { sid, t } 最近一个
+  function asmPickClone(x, y) {
+    var A = asmSt(), ray = asmRay(x, y), best = null;
+    if (!ray) return null;
+    var o = ray.o, d = ray.d;
+    A.parts.forEach(function (e, sid) {
+      var m = e.clones[0];
+      if (!m || !m.geometry || !m.geometry.attributes) return;
+      var g = m.geometry, pos = g.attributes.position.array, idx = g.index && g.index.array;
+      var me = e.view && asmLod(e.view).faces, mw = me && me.matrixWorld && me.matrixWorld.elements, off = e.cur;
+      var n = idx ? idx.length : pos.length / 3;
+      var P = function (i) { var j = (idx ? idx[i] : i) * 3, q = xfPoint(mw, pos[j], pos[j + 1], pos[j + 2]); return [q[0] + off[0], q[1] + off[1], q[2] + off[2]]; };
+      for (var i = 0; i + 2 < n; i += 3) {
+        var p0 = P(i), p1 = P(i + 1), p2 = P(i + 2);
+        var e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        var h = vcross(d, e2), det = vdot(e1, h);
+        if (Math.abs(det) < 1e-18) continue;
+        var f = 1 / det, s = [o[0] - p0[0], o[1] - p0[1], o[2] - p0[2]], u = f * vdot(s, h);
+        if (u < 0 || u > 1) continue;
+        var q = vcross(s, e1), v = f * vdot(d, q);
+        if (v < 0 || u + v > 1) continue;
+        var t = f * vdot(e2, q);
+        if (t > 0 && (!best || t < best.t)) best = { sid: sid, t: t };
+      }
+    });
+    return best;
+  }
+  function asmLabel(text, x, y) {
+    var A = asmSt();
+    try {
+      if (!text) { if (A.label && A.label.parentNode) A.label.parentNode.removeChild(A.label); A.label = null; return; }
+      if (!A.label) { A.label = document.createElement('div'); A.label.style.cssText = NAMES.asm.labelCss; document.body.appendChild(A.label); }
+      A.label.textContent = text; A.label.style.left = (x + 14) + 'px'; A.label.style.top = (y + 10) + 'px';
+    } catch (e) {}
+  }
+  function asmInCanvas(ev) {
+    var cv = asmCanvas();
+    if (!cv || !ev) return false;
+    if (ev.target && (ev.target === cv || (cv.contains && cv.contains(ev.target)))) return true;
+    var r = cv.getBoundingClientRect();
+    return ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom && (!ev.target || ev.target === cv);
+  }
+  function asmEat(ev) { try { ev.preventDefault(); ev.stopImmediatePropagation(); } catch (e) {} }
+  // 指针捕获(窗口捕获阶段): 只吃"按在手柄 / 克隆上"的那次左键及其后续; 编辑模式下画布上的左键一律吃掉(免得点中原件进命令)。
+  function asmOnPointer(ev) {
+    var A = asmSt(), N = NAMES.asm;
+    if (!A.active) return;
+    var t = ev.type;
+    if (t === 'pointerdown' || t === 'mousedown') {
+      if (ev.button !== 0 || !asmInCanvas(ev)) return;
+      if (t === 'mousedown') { if (A.eating) asmEat(ev); return; }
+      var axis = asmPickAxis(ev.clientX, ev.clientY);
+      if (axis >= 0) {
+        var c = asmEditCenter(), d = [0, 0, 0];
+        d[axis] = 1;
+        var p0 = asmProject(c), p1 = asmProject([c[0] + d[0] * A.edit.len, c[1] + d[1] * A.edit.len, c[2] + d[2] * A.edit.len]);
+        A.drag = { axis: axis, x0: ev.clientX, y0: ev.clientY, s: [p1[0] - p0[0], p1[1] - p0[1]], start: (A.parts.get(A.edit.sids[0]) || { cur: [0, 0, 0] }).cur.slice(), dist: 0 };
+        A.eating = true; asmEat(ev);
+        return;
+      }
+      var hit = asmPickClone(ev.clientX, ev.clientY);
+      if (hit || (A.edit && A.edit.on)) { A.pending = { sid: hit ? hit.sid : null, x: ev.clientX, y: ev.clientY }; A.eating = true; asmEat(ev); }
+      return;
+    }
+    if (t === 'pointermove') {
+      if (A.drag) {
+        asmEat(ev);
+        var D = A.drag, s2 = D.s[0] * D.s[0] + D.s[1] * D.s[1];
+        if (s2 < 1) return;
+        var raw = ((ev.clientX - D.x0) * D.s[0] + (ev.clientY - D.y0) * D.s[1]) / s2 * A.edit.len / A.k;   // 文档单位
+        var sn = ev.shiftKey ? N.snap / 10 : N.snap;
+        D.dist = Math.round(raw / sn) * sn;
+        var off = D.start.slice();
+        off[D.axis] += D.dist * A.k;
+        A.edit.sids.forEach(function (sid) { var e = A.parts.get(sid); if (e) asmSetPos(e, off); });
+        asmDrawHandles();
+        asmLabel('XYZ'.charAt(D.axis) + ' ' + (D.dist >= 0 ? '+' : '') + D.dist.toFixed(ev.shiftKey ? 1 : 0) + ' ' + (A.unit || ''), ev.clientX, ev.clientY);
+        call0(viewport(), 'vp.render');
+        return;
+      }
+      if (A.edit && A.edit.on && asmInCanvas(ev)) {
+        var hv = asmPickAxis(ev.clientX, ev.clientY);
+        if (hv !== A.hover) { A.hover = hv; asmDrawHandles(); call0(viewport(), 'vp.render'); }
+      }
+      return;
+    }
+    if (t === 'pointerup' || t === 'mouseup' || t === 'click' || t === 'dblclick') {
+      if (!A.eating) return;
+      asmEat(ev);
+      if (t !== 'pointerup') { if (t === 'click' || t === 'dblclick') A.eating = false; return; }
+      if (A.drag) {
+        var Dd = A.drag;
+        A.drag = null;
+        asmLabel(null);
+        if (Dd.dist !== 0) {
+          var dir = [0, 0, 0];
+          dir[Dd.axis] = 1;
+          asmEvent({ type: 'drag', ids: A.edit.refs.slice(), axis: 'XYZ'.charAt(Dd.axis), dir: dir, dist: Dd.dist });
+        }
+      } else if (A.pending) {
+        var P0 = A.pending;
+        A.pending = null;
+        if (Math.hypot(ev.clientX - P0.x, ev.clientY - P0.y) <= N.clickPx) asmEvent({ type: 'pick', id: P0.sid });
+      }
+      // click 事件可能不来(拖动后): 下一轮按下前清掉
+      setTimeout(function () { A.eating = false; }, 300);
+    }
+  }
+  function asmCapture(on) {
+    var A = asmSt(), N = NAMES.asm;
+    if (on && !A.cap) {
+      A.cap = function (ev) { try { asmOnPointer(ev); } catch (e) {} };
+      N.pointerEvents.forEach(function (t) { W.addEventListener(t, A.cap, true); });
+    } else if (!on && A.cap) {
+      N.pointerEvents.forEach(function (t) { W.removeEventListener(t, A.cap, true); });
+      A.cap = null; A.drag = null; A.pending = null; A.eating = false;
+      asmLabel(null);
+    }
+  }
+  // ---- 看门狗: 命令开始 → 全部复原; 临时场景被清 → 重新挂上; 原件被重画 → 那件退出 ----
+  function asmCmdIsAuto() {
+    var c = get('exec.activeCmd'), AM = NAMES.exportStep.autoMove;
+    return !!(c && c.constructor && c.constructor.name === AM.cmd && c[AM.agentKey] === AM.agent);
+  }
+  function asmWatch() {
+    var A = asmSt();
+    if (!A.active) return;
+    var b = document.body, cmd = b && typeof b.getAttribute === 'function' ? b.getAttribute(NAMES.asm.cmdAttr) : null;
+    if (cmd && !asmCmdIsAuto()) { asmResetAll('command:' + cmd); return; }
+    var alive = new Set(solidViews()), T = get('ed.temps'), H = get('ed.helpers'), dirty = false;
+    Array.from(A.parts.keys()).forEach(function (sid) {
+      var e = A.parts.get(sid);
+      if (!alive.has(e.view)) { asmRestorePart(sid); asmEvent({ type: 'dropped', id: sid }); dirty = true; return; }
+      if (e.view.visible !== false) e.view.visible = false;
+      e.clones.forEach(function (c) { if (T && c.parent !== T) { T.add(c); dirty = true; } });
+    });
+    A.trails.forEach(function (l) { if (!A.onTop && T && l.parent !== T) { T.add(l); dirty = true; } });
+    void H;
+    if (A.lineSrc && A.lineSrc.material && A.lineSrc.material.resolution) {
+      A.trails.concat(A.handles).forEach(function (l) { if (l.material.resolution && !l.material.resolution.equals(A.lineSrc.material.resolution)) { l.material.resolution.copy(A.lineSrc.material.resolution); dirty = true; } });
+    }
+    if (dirty) call0(viewport(), 'vp.render');
+  }
+  function asmStartWatch() {
+    var A = asmSt();
+    if (A.timer) return;
+    var tick = function () { try { asmWatch(); } catch (e) {} A.timer = A.active ? setTimeout(tick, NAMES.asm.watchMs) : null; if (A.timer && A.timer.unref) A.timer.unref(); };
+    A.timer = setTimeout(tick, NAMES.asm.watchMs);
+    if (A.timer && A.timer.unref) A.timer.unref();
+  }
+  function asmResetAll(reason) {
+    var A = state.asm;
+    if (!A) return { restored: 0 };
+    var n = A.parts.size;
+    if (A.anim) { A.anim.stop = true; A.anim = null; }
+    Array.from(A.parts.keys()).forEach(asmRestorePart);
+    A.trails = asmDisposeLines(A.trails);
+    A.handles = asmDisposeLines(A.handles);
+    A.items = []; A.edit = null; A.active = false;
+    asmCapture(false);
+    if (A.timer) { clearTimeout(A.timer); A.timer = null; }
+    if (reason && n) asmEvent({ type: 'restored', reason: reason, parts: n });
+    try { call0(viewport(), 'vp.render'); } catch (e) {}
+    return { restored: n };
+  }
+  function asmAnimate(ms) {
+    var A = asmSt(), from = new Map(), t0 = Date.now(), job = { stop: false };
+    if (A.anim) A.anim.stop = true;
+    A.anim = job;
+    A.parts.forEach(function (e, sid) { from.set(sid, e.cur.slice()); });
+    var raf = typeof W.requestAnimationFrame === 'function' ? function (f) { W.requestAnimationFrame(f); } : function (f) { setTimeout(f, 16); };
+    var step = function () {
+      if (job.stop) return;
+      var u = Math.min(1, (Date.now() - t0) / ms), s = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+      A.parts.forEach(function (e, sid) { var f = from.get(sid) || [0, 0, 0], g = e.target || [0, 0, 0]; asmSetPos(e, [f[0] + (g[0] - f[0]) * s, f[1] + (g[1] - f[1]) * s, f[2] + (g[2] - f[2]) * s]); });
+      asmDrawHandles();
+      call0(viewport(), 'vp.render');
+      if (u < 1) raf(step);
+      else { A.anim = null; asmFinishShow(); }
+    };
+    raf(step);
+  }
+  // 动画结束(或无动画)后: 偏移为零的件收回原件, 画虚线 / 手柄
+  function asmFinishShow() {
+    var A = asmSt(), keep = new Set(A.edit && A.edit.on ? A.edit.sids : []);
+    Array.from(A.parts.keys()).forEach(function (sid) { var e = A.parts.get(sid); if (!e.hide && asmZero(e.target) && !keep.has(sid)) asmRestorePart(sid); });
+    asmDrawTrails();
+    asmDrawHandles();
+    A.active = A.parts.size > 0 || A.trails.length > 0 || !!(A.edit && A.edit.on);
+    asmCapture(A.active);
+    if (A.active) asmStartWatch();
+    call0(viewport(), 'vp.render');
+  }
+
+  // args = { units?, parts: [{ id: '<稳定 id>' | 'g:<组 id>', offset: [x,y,z], trail?: [[x,y,z]…](件中心的偏移点, 第一个通常是 [0,0,0] 或跟随的偏移),
+  //                            hide?: true(只隐藏, 不画克隆), tint?: 0xRRGGBB }],
+  //          trailsOnTop?: bool(虚线透过零件), anim?: ms(从当前位置补间过去) }
+  // 没列出的件 / 偏移为零的件 → 回原件。→ { shown, hidden, missing: [引用], items: [{ id, center(文档单位) }] }
+  def('asm.show', 'asm.view', function (a) {
+    a = a || {};
+    var U = unitOf(a), k = U.k, A = asmSt(), idx = asmIndex();
+    A.k = k; A.unit = U.unit;
+    if (a.trailsOnTop !== undefined) A.onTop = !!a.trailsOnTop;
+    var want = new Map(), missing = [], items = [];
+    (Array.isArray(a.parts) ? a.parts : []).forEach(function (p) {
+      var sids = asmExpand(p.id, idx);
+      if (!sids.length) { missing.push(String(p.id)); return; }
+      var off = asmVec(p.offset, k), hide = !!p.hide, tint = p.tint === undefined ? null : p.tint;
+      sids.forEach(function (sid) { want.set(sid, { off: off, hide: hide, tint: tint, view: idx.get(sid) }); });
+      var box = asmBox(sids.map(function (s) { return idx.get(s); }));
+      items.push({ ref: String(p.id), sids: sids, center: asmCenter(box), color: p.color,
+                   trail: Array.isArray(p.trail) ? p.trail.map(function (o) { return asmVec(o, k); }) : null });
+    });
+    if (A.anim) { A.anim.stop = true; A.anim = null; }
+    var keep = new Set(A.edit && A.edit.on ? A.edit.sids : []);
+    // 状态变了(隐藏 ↔ 克隆, 着色, 视图换了)的先收回
+    Array.from(A.parts.keys()).forEach(function (sid) {
+      var e = A.parts.get(sid), w = want.get(sid);
+      if (!w) { if (!keep.has(sid)) asmRestorePart(sid); else e.target = [0, 0, 0]; return; }
+      if (w.view !== e.view || w.hide !== e.hide || String(w.tint) !== String(e.tint)) asmRestorePart(sid);
+    });
+    var anim = Number(a.anim) > 0;
+    want.forEach(function (w, sid) {
+      var e = A.parts.get(sid);
+      if (!e) {
+        if (!w.hide && asmZero(w.off) && !keep.has(sid)) return;
+        e = asmAddPart(sid, w);
+      }
+      e.target = w.off;
+      if (!anim || w.hide) asmSetPos(e, w.off);
+    });
+    A.items = items;
+    if (A.edit) asmEditRefresh(idx);
+    A.trails = asmDisposeLines(A.trails);
+    if (anim) asmAnimate(Number(a.anim)); else asmFinishShow();
+    var shown = 0, hidden = 0;
+    A.parts.forEach(function (e) { if (e.hide) hidden++; else shown++; });
+    return { shown: shown, hidden: hidden, missing: missing,
+             items: items.map(function (it) { return { id: it.ref, center: it.center.map(function (x) { return Number((x / k).toPrecision(7)); }) }; }) };
+  });
+
+  def('asm.reset', 'asm.view', function () {
+    var r = asmResetAll(null);
+    var left = 0;
+    solidViews().forEach(function (v) { if (v.visible === false) left++; });
+    var T = get('ed.temps');
+    return { restored: r.restored, hiddenLeft: left, temps: T && T.children ? T.children.length : null };
+  });
+
+  def('asm.state', 'asm.view', function () {
+    var A = asmSt(), hiddenAll = 0;
+    solidViews().forEach(function (v) { if (v.visible === false) hiddenAll++; });
+    return { active: !!A.active, parts: A.parts.size, trails: A.trails.length, edit: A.edit ? { on: A.edit.on, ids: A.edit.refs } : null,
+             hiddenViews: hiddenAll, events: A.events.length };
+  });
+
+  // 编辑组: refs 的全部实体一起拖; 手柄放在组中心(+ 当前偏移)。
+  function asmEditRefresh(idx) {
+    var A = asmSt(), E = A.edit;
+    if (!E) return;
+    var sids = [];
+    E.refs.forEach(function (r) { asmExpand(r, idx).forEach(function (s) { if (sids.indexOf(s) < 0) sids.push(s); }); });
+    E.sids = sids;
+    var box = asmBox(sids.map(function (s) { return idx.get(s); }));
+    E.center = asmCenter(box);
+    var ext = box ? Math.max(box[1][0] - box[0][0], box[1][1] - box[0][1], box[1][2] - box[0][2]) : 0;
+    E.len = Math.max(NAMES.asm.handleMin * A.k, ext * NAMES.asm.handleRel);
+    if (E.on) sids.forEach(function (sid) { if (!A.parts.has(sid)) { var e = asmAddPart(sid, { view: idx.get(sid), hide: false, tint: null }); e.target = [0, 0, 0]; } });
+  }
+
+  // args = { on: bool, ids?: [引用](拖动组), units? } → { on, ids, center(文档单位) }
+  def('asm.edit', 'asm.view', function (a) {
+    a = a || {};
+    var A = asmSt(), U = unitOf(a);
+    A.k = U.k; A.unit = U.unit;
+    if (!a.on) {
+      if (A.edit) { A.edit.on = false; A.handles = asmDisposeLines(A.handles); }
+      asmFinishShow();
+      return { on: false };
+    }
+    A.edit = { on: true, refs: (Array.isArray(a.ids) ? a.ids : []).map(String), sids: [], center: [0, 0, 0], len: 0 };
+    A.hover = -1;
+    asmEditRefresh(asmIndex());
+    asmFinishShow();
+    return { on: true, ids: A.edit.refs, center: A.edit.center.map(function (x) { return Number((x / A.k).toPrecision(7)); }) };
+  });
+
+  // 取走事件: drag {ids, axis, dir, dist(文档单位)} / pick {id: 稳定 id | null} / restored {reason} / dropped {id}
+  def('asm.poll', 'asm.view', function () {
+    var A = asmSt(), ev = A.events;
+    A.events = [];
+    return { active: !!A.active, events: ev, edit: A.edit ? { on: A.edit.on, ids: A.edit.refs } : null };
+  });
+
+  // 自动规划用的几何: 每个实体 { id(稳定 id), name, solid(版本 id), bbox(文档单位), axis?(回转件主轴, 面数 ≤ shapeMaxFaces) }
+  // args = { ids?: [稳定 id](省略 = 当前可见实体), units? }
+  def('asm.geom', 'asm.view', function (a) {
+    a = a || {};
+    var U = unitOf(a), k = U.k, idx = asmIndex();
+    var ids = Array.isArray(a.ids) ? a.ids.map(String) : visibleSolids().map(function (x) { return String(x.id); });
+    var out = [];
+    ids.forEach(function (sid) {
+      var v = idx.get(sid);
+      if (!v) return;
+      var r = { id: sid, name: nameOf(v), solid: itemIdOf(v), bbox: bboxOf(v, k) };
+      try {
+        var rs = revShape(v, k);
+        if (rs && rs.rev && rs.rev.length) {
+          var main = rs.rev.filter(function (x) { return x.t === 'cyl'; }).sort(function (p, q) { return q.r * (q.h || 0) - p.r * (p.h || 0); })[0] || rs.rev[0];
+          r.axis = main.axis; r.axisOrigin = main.o; r.len = rs.len;
+        }
+      } catch (e) {}
+      out.push(r);
+    });
+    return { units: U.unit, solids: out };
+  });
+
+  // ---------------------------------------------------------------------
   function invoke(name, args) {
     try {
       var api = API[name];
@@ -4727,6 +5274,7 @@
     dispose: function () {
       disposeHooks();
       try { clearHighlight(); } catch (e) {} // 热替换时别把高亮网格留在场景里
+      try { asmResetAll('dispose'); } catch (e) {} // 爆炸显示: 原件显示回来、克隆 / 虚线 / 手柄 / 指针捕获全拆掉(§4 规则 6)
       if (W.__PLA__ === self) delete W.__PLA__;
     }
   };

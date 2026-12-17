@@ -2067,6 +2067,92 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
     call('hist.commit');
   });
 
+  await ta('asm.*: 爆炸显示只动显示(隐藏原件 + 临时场景克隆 + 中心到中心虚线), 编辑组手柄, 命令开始全部复原, reset 干净', async () => {
+    // 独立的假编辑器: 两个实体(带 lod0 面网格 / 边线), 临时物体场景, 辅助场景, 组
+    const ed2 = mkEditor();
+    class Obj { constructor(g, m) { this.geometry = g; this.material = m; this.position = new V3(); this.layers = { mask: 0 }; this.parent = null; } clone() { return new this.constructor(this.geometry, this.material); } updateMatrixWorld() {} }
+    class Res { constructor() { this.x = 800; this.y = 600; } copy(r) { this.x = r.x; this.y = r.y; return this; } equals(r) { return this.x === r.x && this.y === r.y; } }
+    class LMat { constructor() { this.color = { hex: 0, set(h) { this.hex = h; } }; this.resolution = new Res(); } clone() { return new LMat(); } dispose() {} }
+    class LGeo { setPositions(a) { this.arr = Array.from(a); } dispose() {} }
+    class Line2 extends Obj { computeLineDistances() { this.dist = true; } }
+    const scene = () => ({ children: [], add(o) { if (o.parent) o.parent.remove(o); o.parent = this; this.children.push(o); }, remove(o) { this.children = this.children.filter((x) => x !== o); o.parent = null; } });
+    ed2.temps = { temporaryObjects: scene() };
+    const H = scene();
+    ed2.helpers = { add(o) { H.add(o); }, remove(o) { H.remove(o); } };
+    class Solid {
+      constructor(id, mn, mx) {
+        this.id = id; this.userData = { versionId: id + 1000 }; this.visible = true;
+        this.faces = { bboxes: Float32Array.from([...mn, ...mx]) };
+        this._lods = [{ faces: { mesh: new Obj({ attributes: { position: { array: new Float32Array(9) } } }, { clone: () => ({ color: { set() {} }, dispose() {} }) }) }, edges: { line: new Line2(new LGeo(), new LMat()) } }];
+      }
+    }
+    const sA = new Solid(501, [0, 0, 0], [0.01, 0.01, 0.01]), sB = new Solid(502, [0.02, 0, 0], [0.03, 0.01, 0.01]);
+    ed2.geo.items = [{ view: sA, model: {} }, { view: sB, model: {} }];
+    ed2.nodes.read.node2id = new Map([['k501', 'sidA'], ['k502', 'sidB']]);
+    // 组: 两个实体都在组 7 里
+    ed2.groups = { getParent: (key) => (key === 'k501' || key === 'k502' ? { id: 7 } : { id: 0 }) };
+    const ed1 = ctx.__PLA_EDITOR__;
+    ctx.__PLA_EDITOR__ = ed2; currentEd = ed2;
+    try {
+      assert.strictEqual(call('core.probe').v.caps['asm.view'].ok, true, JSON.stringify(call('core.probe').v.caps['asm.view']));
+      const T = ed2.temps.temporaryObjects;
+      // 偏移 10 mm(X), 虚线中心到中心
+      let r = call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0], trail: [[0, 0, 0], [10, 0, 0]] }] });
+      assert.strictEqual(r.ok, true, JSON.stringify(r));
+      assert.deepStrictEqual([r.v.shown, r.v.hidden, r.v.missing], [1, 0, []]);
+      assert.deepStrictEqual(r.v.items[0].center, [5, 5, 5], '件中心(文档单位)');
+      assert.strictEqual(sA.visible, false, '原件隐藏');
+      assert.strictEqual(sB.visible, true);
+      const clones = T.children.filter((o) => o.__plaAsm === 'sidA');
+      assert.strictEqual(clones.length, 2, '面网格 + 边线');
+      assert.ok(Math.abs(clones[0].position.x - 0.01) < 1e-12, '偏移按文档单位换算成内部单位');
+      const trail = T.children.find((o) => o instanceof Line2 && !o.__plaAsm);
+      assert.ok(trail && trail.material.dashed && trail.frustumCulled === false && trail.dist, '虚线: 虚线材质 + 关视锥裁剪 + 线距');
+      assert.deepStrictEqual(trail.geometry.arr.map((x) => +x.toFixed(6)), [0.005, 0.005, 0.005, 0.015, 0.005, 0.005], '从原中心到偏移后中心');
+      // 透过零件: 虚线改放辅助场景
+      call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0], trail: [[0, 0, 0], [10, 0, 0]] }], trailsOnTop: true });
+      assert.strictEqual(T.children.filter((o) => o instanceof Line2 && !o.__plaAsm).length, 0);
+      assert.strictEqual(H.children.length, 1);
+      // 组引用 + 只隐藏 + 找不到的引用
+      r = call('asm.show', { parts: [{ id: 'g:7', offset: [0, 0, 5] }, { id: 'nope', offset: [1, 0, 0] }], trailsOnTop: false });
+      assert.deepStrictEqual([r.v.shown, r.v.missing], [2, ['nope']]);
+      assert.strictEqual(H.children.length, 0, '没有虚线了');
+      r = call('asm.show', { parts: [{ id: 'sidB', hide: true }] });
+      assert.deepStrictEqual([r.v.shown, r.v.hidden, sA.visible, sB.visible], [0, 1, true, false], '没列出的件回原件; hide 只隐藏不画克隆');
+      // 编辑组: 偏移为零的件也挂上克隆(才能拖), 手柄 3 根在辅助场景
+      call('asm.show', { parts: [] });
+      r = call('asm.edit', { on: true, ids: ['sidA'] });
+      assert.deepStrictEqual([r.v.on, r.v.center], [true, [5, 5, 5]]);
+      assert.strictEqual(sA.visible, false);
+      assert.strictEqual(H.children.length, 3, 'X / Y / Z 手柄');
+      assert.deepStrictEqual(call('asm.poll').v.events, []);
+      call('asm.edit', { on: false });
+      assert.strictEqual(H.children.length, 0);
+      assert.strictEqual(sA.visible, true, '退出编辑: 零偏移的件收回');
+      // 命令开始(非自动移动)→ 看门狗全部复原, 事件里报原因
+      call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0] }] });
+      body.getAttribute = (a) => body.attrs[a];
+      body.attrs.command = 'fillet';
+      await new Promise((res) => setTimeout(res, 400));
+      assert.strictEqual(sA.visible, true, '命令开始 → 原件显示回来');
+      assert.strictEqual(T.children.length, 0, '克隆拆掉');
+      const ev = call('asm.poll').v.events;
+      assert.strictEqual(ev.length, 1);
+      assert.deepStrictEqual([ev[0].type, ev[0].reason], ['restored', 'command:fillet']);
+      delete body.attrs.command;
+      // reset 干净
+      call('asm.show', { parts: [{ id: 'sidA', offset: [1, 2, 3] }, { id: 'sidB', hide: true }] });
+      const z = call('asm.reset').v;
+      assert.deepStrictEqual([z.restored, z.hiddenLeft, z.temps], [2, 0, 0]);
+      // asm.geom: 稳定 id + 包围盒(文档单位)
+      const g = call('asm.geom', { ids: ['sidB'] }).v;
+      assert.deepStrictEqual([g.units, g.solids[0].id, g.solids[0].bbox], ['millimeter', 'sidB', [[20, 0, 0], [30, 10, 10]]]);
+    } finally {
+      delete body.getAttribute;
+      ctx.__PLA_EDITOR__ = ed1; currentEd = ed1;
+    }
+  });
+
   await ta('batch 里混进异步接口如实报错, 不吞', async () => {
     const r = JSON.parse(run(`window.__PLA__.batch([["sel.clear",{}],["hist.state",{}]])`));
     assert.strictEqual(r['sel.clear'].ok, false);
