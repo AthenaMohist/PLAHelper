@@ -215,12 +215,18 @@ async function jlcOpen(page, serial, code, model) {
 
 async function jlcDownload(page, downloads) {
   const before = new Set(downloads.keys());
-  if (!(await page.clickText('下载模型', 'button'))) throw new Error('no 下载模型 button');
-  // 确认框: Step 选中(默认), 点确定下载
-  for (let i = 0; i < 30; i++) {
-    if (await page.center('确定下载', 'button').catch(() => null)) break;
-    await sleep(200);
+  // 打开格式框: 用 DOM click(只是开对话框, 不是下载; 小窗口布局下鼠标点这个按钮不稳); 真正下载的"确定下载"用真实鼠标事件
+  // 页面刚出型号时按钮的事件可能还没挂上 → 点了等对话框, 没出来再点
+  let opened = false;
+  for (let k = 0; k < 6 && !opened; k++) {
+    const clicked = await page.eval(`(() => { const b = [...document.querySelectorAll('button')].find(e => e.textContent.trim() === '下载模型' && e.offsetParent); if (!b) return false; b.click(); return true; })()`).catch(() => false);
+    for (let i = 0; i < 10 && clicked && !opened; i++) {
+      await sleep(200);
+      opened = !!(await page.center('确定下载', 'button').catch(() => null));
+    }
+    if (!opened) await sleep(500);
   }
+  if (!opened) throw new Error('format dialog did not open');
   const step = await page.eval(`(() => { const r = document.querySelector('input[type=radio][value=step]'); return r ? r.checked : null; })()`);
   if (step === false) await page.clickText('Step', 'label');
   if (!(await page.clickText('确定下载', 'button'))) throw new Error('no 确定下载 button');
@@ -377,6 +383,14 @@ function importLib(libFile) {
         return { model: t.slice(k, k + 120).replace(/\\s+/g, ' '), params: (a >= 0 && b > a ? t.slice(a, b) : '').replace(/\\n+/g, ' ').slice(0, 900) }; })()`);
       console.log(args[i + 1], JSON.stringify(r));
     }
+    cdp.close();
+  } else if (cmd === 'click') {
+    // 调试: 在当前页 (x, y) 发一次真实鼠标点击, 报告点到的元素和 8 s 内的下载
+    const { cdp, page, downloads } = await connect();
+    const pt = { x: +args[0], y: +args[1] };
+    console.log('hit', await page.eval(`(() => { const e = document.elementFromPoint(${pt.x}, ${pt.y}); return e ? e.tagName + ' ' + e.textContent.trim().slice(0, 30) : null; })()`));
+    await page.click(pt);
+    console.log('download', JSON.stringify(await waitDownload(downloads, new Set(), 8000)));
     cdp.close();
   } else if (cmd === 'eval') {
     // 调试: 在当前页执行一段 JS, 打印结果
