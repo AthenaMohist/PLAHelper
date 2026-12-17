@@ -847,7 +847,10 @@
         改用"原件 visible=false + 克隆进 editor.temps.temporaryObjects"（正确遮挡、随相机、像素级复原、选中 / scene.update 不重置）；
         helpers 层单独深度、永远在最前 → 只放手柄和"透过零件"虚线；虚线用 LineSegments2 + LineMaterial dashed（要关 frustumCulled）；
         window 捕获阶段拦指针可完全挡住 Plasticity 的环绕 / 平移 / 缩放，移除即恢复。未测：隐藏原件能否被点中（合成点击不触发选择）。
-  - [ ] P1 数据 + 手工步骤 + 拖动手柄 + 虚线开关 + 爆炸滑块 + 复原保障（等用户说开始）。
+  - [x] P1–P5（2026-12-17，设计 §7）：pla_ui::assembly 数据 / 自动规划 / 中心到中心虚线；生产窗口「装配」标签；MCP assembly；
+        作业指导书 PDF（自动取景、还原相机）；FreeCAD 爆炸装配图（装配图设置勾「爆炸图」）；后台副本爆炸 STEP。
+        model1 实测：规划 36 步、显示 / 指导书 / STEP 都过，复原审计 0 隐藏 0 临时、相机像素 0 差。
+  - [ ] 待用户在界面里试：「装配」标签的拖动编辑 / 点选 / 播放（界面本身这次没有点过，只测了 MCP 和垫片）；爆炸装配图在真实文档上出一张。
 - [x] **D9b 形位公差进图纸设置**（2026-11-20，另一会话实际出编码器轴 / 磁环座时暴露：基准 / 形位 / 粗糙度只能手改 spec.json，PLAhelper 一重新出图就丢）：
       Sheet 加 datums / gdt / roughness（编译器格式原样存进 sheets.json，出图方案原样带上）；补丁（MCP apply_drawing_changes 与面板出图助手共用）加这三项，
       各自整体替换、空列表清掉；Rust 侧先粗查（符号名、数值、选择器只有一种且参数齐、near 三个数），坏条目整个补丁不生效；细查（找不找得到面、基准关系）仍在编译器。

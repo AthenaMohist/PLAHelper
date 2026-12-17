@@ -159,6 +159,34 @@ if ONLY_LISTED and unmatched:
 rep["solids"] = len(solids)
 rep["lines"] = [{"key": l.get("key"), "found": l["found"], "qty": l.get("qty")} for l in lines]
 
+# ---------------------------------------------------------------- A1 P4 爆炸图: 按包围盒中心 + 尺寸对上实体, 平移(STEP 是装好的样子, 模型不动)
+# "explode": { "moves": [{ "id", "center": [x,y,z], "size": [dx,dy,dz], "offset": [x,y,z] }], "trails": [{ "points": [[x,y,z], …] }] }
+EXPLODE = spec.get("explode") or {}
+TRAILS = [t.get("points") or [] for t in EXPLODE.get("trails") or []]
+if EXPLODE.get("moves"):
+    used = set()
+    moved = 0
+    for mv in EXPLODE["moves"]:
+        c, sz, off = V(*mv["center"]), V(*mv["size"]), V(*mv["offset"])
+        tol = max(0.05, 2e-3 * sz.Length)
+        best, be = None, None
+        for i, s in enumerate(solids):
+            if i in used:
+                continue
+            b_ = s.BoundBox
+            e = (b_.Center - c).Length + abs(b_.XLength - sz.x) + abs(b_.YLength - sz.y) + abs(b_.ZLength - sz.z)
+            if e <= tol * 4 and (be is None or e < be):
+                best, be = i, e
+        if best is None:
+            continue
+        used.add(best)
+        if off.Length > 1e-9:
+            solids[best] = solids[best].translated(off)
+            moved += 1
+    rep["explode"] = {"moves": len(EXPLODE["moves"]), "matched": len(used), "moved": moved, "trails": len(TRAILS)}
+    if len(used) < len(EXPLODE["moves"]):
+        rep["warnings"].append("exploded view: %d of %d parts not found in the STEP (left in place)" % (len(EXPLODE["moves"]) - len(used), len(EXPLODE["moves"])))
+
 
 # ---------------------------------------------------------------- D2 配合候选: 不同零件之间同轴、直径相同的孔(内圆柱)/ 轴(外圆柱)
 def cyl_faces(s):
@@ -702,6 +730,19 @@ def dim_v(y1, y2, x_ref, x_dim, value):
     arrow(x_dim, y2, 0, 1)
     text(x_dim - 1.2, (y1 + y2) / 2, fmt(value), std["fonts"]["dim"], rot=-90)
 
+
+# A1 P4: 爆炸路径 = 细点画线(国标细点画线, 同中心线线宽), 每个视图都画
+CL = std["lines"].get("center", LW)
+for pts in TRAILS:
+    if len(pts) < 2:
+        continue
+    for vn in ("Front", "Top", "Left", "Iso"):
+        v_ = views[vn]
+        pp = [v_.page(V(*p)) for p in pts]
+        if all(math.hypot(pp[i + 1][0] - pp[i][0], pp[i + 1][1] - pp[i][1]) < 0.5 for i in range(len(pp) - 1)):
+            continue  # 沿视线方向: 投影成一个点
+        d_ = " ".join(("M" if i == 0 else "L") + " %.3f %.3f" % (x, sy(y)) for i, (x, y) in enumerate(pp))
+        PAGE_SVG.append('<path d="%s" style="fill:none;stroke:#000;stroke-width:%g;stroke-dasharray:6,1.5,0.6,1.5"/>' % (d_, CL))
 
 # 外形尺寸: 长(俯视下方)、宽 = 深(左视下方)、高(左视右侧)
 rT, rL = R["Top"], R["Left"]

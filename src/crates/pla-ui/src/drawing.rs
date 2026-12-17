@@ -97,6 +97,9 @@ pub struct Sheet {
     pub section_view: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_fit: Option<String>,
+    /// A1 P4: 装配图画成爆炸图(按「装配」标签的步骤, 全拆开; 虚线 = 路径); 爆炸图不剖。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explode: bool,
     /// 装配图: 人改序号(按明细行 key): 不标 / 指定视图 / 左列或上排。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub balloons: BTreeMap<String, BalloonEdit>,
@@ -316,6 +319,7 @@ impl Sheet {
             roughness: Vec::new(),
             section_view: None,
             section_fit: None,
+            explode: false,
             balloons: BTreeMap::new(),
             parts_list: BTreeMap::new(),
             edits: 0,

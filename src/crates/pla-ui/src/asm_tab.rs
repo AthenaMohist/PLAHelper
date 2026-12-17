@@ -65,6 +65,8 @@ pub struct AsmUi {
     pub slider_dirty: bool,
     pub book: Option<Book>,
     pub book_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// 爆炸 STEP(后台实例 + 文件副本, 由 pla-mcp 做)。
+    pub step_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pub last_missing: usize,
 }
 
@@ -117,6 +119,15 @@ impl PlaApp {
             self.asm.slider_dirty = false;
             self.asm.slider_sent = Some(Instant::now());
             self.asm_push(0);
+        }
+        if let Some(rx) = &self.asm.step_job {
+            if let Ok(r) = rx.try_recv() {
+                self.asm.step_job = None;
+                match r {
+                    Ok(p) => self.set_notice((false, t!("爆炸 STEP 已导出: {p}", "Exploded STEP written: {p}"))),
+                    Err(e) => self.set_notice((true, t!("爆炸 STEP 失败: {e}", "Exploded STEP failed: {e}"))),
+                }
+            }
         }
         // 作业指导书合订(后台线程)
         if let Some(rx) = &self.asm.book_job {
@@ -698,12 +709,27 @@ impl PlaApp {
             {
                 self.asm_book_start();
             }
+            if ui
+                .add_enabled(n > 0 && self.asm.step_job.is_none(), egui::Button::new(tr("爆炸 STEP", "Exploded STEP")))
+                .on_hover_text(tr(
+                    "复制最后一次存盘的文件, 在隐藏的后台 Plasticity 里打开这份副本、真的把零件移开、导出 STEP(约 30 s); 前台文档不动",
+                    "Copies the last saved file, opens the COPY in the hidden background Plasticity, really moves the parts there and exports a STEP (~30 s); the foreground document is untouched",
+                ))
+                .clicked()
+                && self.require_saved(tr("爆炸 STEP", "Exploded STEP"))
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(run_mcp_tool("assembly", json!({ "action": "export_step" })).and_then(|v| v["step"].as_str().map(String::from).ok_or_else(|| v.to_string())));
+                });
+                self.asm.step_job = Some(rx);
+            }
             if ui.add_enabled(true, egui::Button::new(tr("打开文件夹", "Open folder"))).clicked() {
                 let d = asm::STORE.dir(&self.doc_key);
                 let _ = std::fs::create_dir_all(&d);
                 let _ = std::process::Command::new("explorer").arg(&d).spawn();
             }
-            if self.asm.book_job.is_some() {
+            if self.asm.book_job.is_some() || self.asm.step_job.is_some() {
                 ui.spinner();
             }
         });
@@ -867,4 +893,38 @@ impl PlaApp {
             self.asm_push(0);
         }
     }
+}
+
+/// 调一次 pla-mcp(同目录的 pla-mcp.exe, stdio 一问一答)的工具: 后台实例相关的流程只在那边实现一份。
+fn run_mcp_tool(name: &str, args: Value) -> Result<Value, String> {
+    use std::io::Write;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("pla-mcp.exe");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
+    {
+        let mut si = child.stdin.take().ok_or("no stdin")?;
+        let init = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "pla-ui", "version": "1" } } });
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        writeln!(si, "{init}\n{call}").map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for l in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        if v["id"] != json!(1) {
+            continue;
+        }
+        let body = v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+        if v["result"]["isError"] == json!(true) {
+            return Err(body);
+        }
+        return serde_json::from_str(&body).map_err(|_| body);
+    }
+    Err(format!("pla-mcp gave no answer: {}", text.trim()))
 }

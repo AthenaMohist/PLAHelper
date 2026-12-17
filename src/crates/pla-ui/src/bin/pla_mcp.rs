@@ -206,10 +206,10 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "defaults": {"type": "object"}, "template": {"type": "string"}, "project": {"type": "string"},
             "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}}}}}},
         {"name": "assembly", "annotations": {"destructiveHint": true},
-         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot from the current view + parts table + note). doc = foreground (default) / background.",
+         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]},
-            "action": {"type": "string", "enum": ["get", "plan", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet"]},
+            "action": {"type": "string", "enum": ["get", "plan", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet", "export_step"]},
             "replan_all": {"type": "boolean"}, "step": {}, "to": {"type": "integer"}, "at": {"type": "integer"},
             "items": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}},
             "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {},
@@ -1509,8 +1509,68 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             pla_ui::drawing::book(&tools, &out, &pages)?;
             Ok(json!({ "pdf": out.display().to_string(), "pages": n }))
         }
+        "export_step" => asm_export_step(d, &data, a["scale"].as_f64().unwrap_or(1.0)),
         x => Err(format!("unknown action {x}")),
     }
+}
+
+/// A1 P5 爆炸 STEP: 文档(最后一次存盘的)复制一份 → 后台实例打开这份副本(绝不打开前台那个文件)→ 零件真的平移 → 导出 STEP。
+/// 前台文档和它的文件都不动。
+fn asm_export_step(d: &Doc, data: &pla_ui::assembly::Assembly, k: f64) -> Result<Value, String> {
+    use pla_ui::assembly as asm;
+    if d.bg {
+        return Err("export_step works from the foreground document's assembly steps (it opens a copy in the background itself)".into());
+    }
+    if data.steps.is_empty() {
+        return Err("no assembly steps".into());
+    }
+    let src = pla_ui::snapshot::latest_doc_cached(&d.key).ok_or("the document has not been saved - save it first")?;
+    let dir = asm::STORE.dir(&d.key);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = format!("{}-exploded", d.key.rsplit(['/', '\\']).next().unwrap_or("model"));
+    let copy = dir.join(format!("{stem}.plasticity"));
+    std::fs::copy(&src, &copy).map_err(|e| format!("copy {} → {}: {e}", src.display(), copy.display()))?;
+    let copy_s = copy.display().to_string();
+    let same = |st: &Value| st["doc"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&copy_s));
+    let r = background_tool(&json!({ "action": "open", "doc": copy_s, "discard": true }));
+    if !same(&bg_state()) {
+        let r2 = background_tool(&json!({ "action": "start", "doc": copy_s }));
+        if !same(&bg_state()) {
+            return Err(format!("background instance could not open the copy: {} / {}", r, r2));
+        }
+    }
+    let (_, _) = bg_doc()?; // 前台开着同名文档 → 拒绝(副本名不同, 正常不会)
+    let call = |api: &'static str, args: &Value| -> Result<Value, String> { rt().block_on(pla_bridge::query::call_once(BG_PORT, 0, api, args)).map_err(|e| format!("{api}: {e:#}")) };
+    let scan = call(pla_bridge::shim::api::BOM_SCAN, &json!({}))?;
+    let ex = asm::explode_spec(data, &scan, k);
+    let moves = ex["moves"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<String> = moves.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+    let geom = call(pla_bridge::shim::api::ASM_GEOM, &json!({ "ids": ids }))?;
+    let vid: std::collections::HashMap<String, Value> = geom["solids"].as_array().into_iter().flatten().filter_map(|s| Some((s["id"].as_str()?.to_string(), s["solid"].clone()))).collect();
+    // 同一偏移的一起移(一条命令)
+    let mut groups: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut missing = 0;
+    for m in &moves {
+        let Some(v) = m["id"].as_str().and_then(|i| vid.get(i)) else {
+            missing += 1;
+            continue;
+        };
+        match groups.iter_mut().find(|g| g.0 == m["offset"]) {
+            Some(g) => g.1.push(v.clone()),
+            None => groups.push((m["offset"].clone(), vec![v.clone()])),
+        }
+    }
+    let ops: Vec<Value> = groups.iter().map(|(off, s)| json!({ "op": "move", "solids": s, "move": off })).collect();
+    if !ops.is_empty() {
+        let r = call(pla_bridge::shim::api::CMD_EXEC, &json!({ "ops": ops }))?;
+        if !r["failed"].is_null() {
+            return Err(format!("move failed in the background copy: {}", r["failed"]));
+        }
+    }
+    let out = dir.join(format!("{stem}.step"));
+    rt().block_on(pla_bridge::query::export_step_once(BG_PORT, 0, &out.display().to_string(), &[], Some("AP214"))).map_err(|e| format!("STEP export: {e:#}"))?;
+    Ok(json!({ "step": out.display().to_string(), "moved": moves.len() - missing, "not_found": missing, "commands": ops.len(),
+        "copy": copy_s, "note": "made from the last SAVED version of the document; the foreground document and its file were not touched" }))
 }
 
 // ---- BOM

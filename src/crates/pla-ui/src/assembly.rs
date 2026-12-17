@@ -757,6 +757,61 @@ pub fn trails_all(a: &Assembly, k: f64) -> Vec<(String, Vec<[f64; 3]>)> {
         .collect()
 }
 
+/// bom.scan 的实例: (稳定 id, 组路径 id, 包围盒)。
+fn scan_members(scan: &Value) -> Vec<(String, Vec<String>, [[f64; 3]; 2])> {
+    let s = |x: &Value| x.as_str().map(String::from).or_else(|| x.as_u64().map(|n| n.to_string()));
+    let p = |x: &Value| -> Option<[f64; 3]> {
+        let b = x.as_array()?;
+        Some([b.first()?.as_f64()?, b.get(1)?.as_f64()?, b.get(2)?.as_f64()?])
+    };
+    let mut out = Vec::new();
+    for l in scan["lines"].as_array().into_iter().flatten() {
+        for m in l["members"].as_array().into_iter().flatten() {
+            let (Some(id), Some(b)) = (s(&m["id"]), m["bbox"].as_array()) else { continue };
+            let (Some(b0), Some(b1)) = (b.first().and_then(p), b.get(1).and_then(p)) else { continue };
+            let g: Vec<String> = m["gpath"].as_array().into_iter().flatten().filter_map(s).collect();
+            out.push((id, g, [b0, b1]));
+        }
+    }
+    out
+}
+
+/// 爆炸装配图(P4)/ 爆炸 STEP(P5): 全拆开、系数 k 时每个实体的平移(按 bom.scan 的实例包围盒定位实体:
+/// FreeCAD 那边按包围盒中心 + 尺寸对上 STEP 里的实体)+ 每件一条虚线(世界坐标点, 从装好的中心到拆开的中心)。
+/// → { moves: [{ id, center, size, offset }], trails: [{ points }] }(文档单位)
+pub fn explode_spec(a: &Assembly, scan: &Value, k: f64) -> Value {
+    let mem = scan_members(scan);
+    let expand = |r: &str| -> Vec<&(String, Vec<String>, [[f64; 3]; 2])> {
+        match r.strip_prefix("g:") {
+            Some(g) => mem.iter().filter(|m| m.1.iter().any(|x| x == g)).collect(),
+            None => mem.iter().filter(|m| m.0 == r).collect(),
+        }
+    };
+    let mut mv = Vec::new();
+    for (r, off) in moves(a, k) {
+        for m in expand(&r) {
+            mv.push(json!({ "id": m.0, "center": r6v(scale(add(m.2[0], m.2[1]), 0.5)), "size": r6v(sub(m.2[1], m.2[0])), "offset": off }));
+        }
+    }
+    let mut trails = Vec::new();
+    for (r, pts) in trails_all(a, k) {
+        let ms = expand(&r);
+        if ms.is_empty() {
+            continue;
+        }
+        let mut b = ms[0].2;
+        for m in &ms[1..] {
+            for j in 0..3 {
+                b[0][j] = b[0][j].min(m.2[0][j]);
+                b[1][j] = b[1][j].max(m.2[1][j]);
+            }
+        }
+        let c = scale(add(b[0], b[1]), 0.5);
+        trails.push(json!({ "points": pts.iter().map(|p| r6v(add(c, *p))).collect::<Vec<_>>() }));
+    }
+    json!({ "moves": mv, "trails": trails })
+}
+
 // ---------------------------------------------------------------------
 // 作业指导书(P3): 每步一页 A4 横向 = 视口截图 + 本步零件表 + 说明。
 
@@ -1021,6 +1076,23 @@ mod tests {
         assert_eq!(u.len(), 2);
         assert_eq!(u[0].id, "11");
         assert_eq!((u[1].id.as_str(), u[1].name.as_str(), u[1].bbox), ("g:5", "主板", [[1.0, 1.0, 2.0], [9.0, 9.0, 6.0]]));
+    }
+
+    #[test]
+    fn explode_spec_locates_solids_by_bbox() {
+        let a = asm3();
+        let scan = json!({ "lines": [ { "members": [
+            { "id": "2", "bbox": [[0, 0, 10], [100, 100, 15]], "gpath": [] },
+            { "id": "3", "bbox": [[8, 8, 5], [12, 12, 19]], "gpath": [] },
+            { "id": "4", "bbox": [[88, 88, 5], [92, 92, 19]], "gpath": [] } ] } ] });
+        let v = explode_spec(&a, &scan, 1.0);
+        let m = v["moves"].as_array().unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0], json!({ "id": "2", "center": [50.0, 50.0, 12.5], "size": [100.0, 100.0, 5.0], "offset": [0.0, 0.0, 50.0] }));
+        let t = v["trails"].as_array().unwrap();
+        assert_eq!(t.len(), 3);
+        // 螺钉 3: 中心 (10,10,12) → 跟随 +50 → +Z 20 → +X 10
+        assert_eq!(t[1]["points"], json!([[10.0, 10.0, 62.0], [10.0, 10.0, 82.0], [20.0, 10.0, 82.0]]));
     }
 
     #[test]

@@ -5372,7 +5372,22 @@ impl PlaApp {
             // D6: 偏好(标题栏默认字段、技术要求)垫在底下, BOM / 本图覆盖
             let (title, mut run) = self.prefs_get().apply(&s, &title);
             run.title = title;
-            let spec = pla_ui::drawing::asm_spec(&run, &dir, self.draw_asm.get(key).map(|v| v.as_slice()).unwrap_or(&[]));
+            let mut spec = pla_ui::drawing::asm_spec(&run, &dir, self.draw_asm.get(key).map(|v| v.as_slice()).unwrap_or(&[]));
+            // A1 P4: 爆炸装配图 = 「装配」标签的步骤全拆开(编译器按包围盒中心对上实体再平移, 不动模型); 爆炸图不剖
+            if run.explode {
+                match &self.bom_result {
+                    Some(Ok(scan)) => {
+                        let a = pla_ui::assembly::load(&self.doc_key);
+                        if a.steps.is_empty() {
+                            self.set_notice((true, tr("爆炸图: 还没有装配步骤(生产 → 装配)", "Exploded view: no assembly steps yet (Manufacture → Assembly)").to_string()));
+                        } else {
+                            spec["explode"] = pla_ui::assembly::explode_spec(&a, scan, 1.0);
+                            spec["section"] = serde_json::Value::Null;
+                        }
+                    }
+                    _ => self.set_notice((true, tr("爆炸图: 先扫描 BOM", "Exploded view: scan the BOM first").to_string())),
+                }
+            }
             let spec_file = pla_ui::drawing::file(&dir, &s, "spec.json");
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&spec_file, serde_json::to_vec_pretty(&spec).unwrap_or_default())) {
                 self.set_notice((true, t!("写出图方案失败: {e}", "Writing the drawing spec failed: {e}")));
@@ -6833,6 +6848,10 @@ impl PlaApp {
         if pla_ui::drawing::is_asm(&key) {
             let cands: Vec<pla_ui::drawing::FitCand> = self.draw_report.as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r.fit_candidates.clone()).unwrap_or_default();
             let sec_info = self.draw_report.as_ref().filter(|(k, _)| *k == key).and_then(|(_, r)| r.section.clone());
+            ui.checkbox(&mut s.explode, tr("爆炸图(按装配步骤)", "Exploded view (from assembly steps)")).on_hover_text(tr(
+                "零件按「装配」标签的步骤全部拆开画, 确定了的步骤画路径点画线; 模型不动。爆炸图不剖。",
+                "Parts drawn fully exploded per the Assembly tab steps, confirmed steps get dash-dot path lines; the model is not moved. No section in exploded views.",
+            ));
             ui.horizontal(|ui| {
                 ui.checkbox(&mut s.section, tr("剖视 A-A(全剖)", "Section A-A (full)")).on_hover_text(tr(
                     "剖切面垂直视线、留后半; 标准件 / 实心轴 / 外购件被剖到按不剖画; 相邻零件剖面线方向或间距不同",
