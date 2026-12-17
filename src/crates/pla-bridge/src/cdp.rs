@@ -1261,12 +1261,11 @@ async fn import_item(ws: &mut WsStream, mid: &mut u64, it: &Value, inspect: u16,
         Ok(v) => return Err(format!("import works in the background instance only (open dialog: {v})")),
         Err(e) => return Err(format!("arm open dialog: {e}")),
     }
-    let imp = tokio::time::timeout(Duration::from_secs(120), shim_call(ws, mid, shim::api::FILE_IMPORT, serde_json::json!({ "units": "millimeter", "expect": it["expect"].as_u64().unwrap_or(1) }))).await;
+    // 垫片里导入最多等 90 s(NAMES.fileImport.doneWaitMs); eval 默认 15 s 不够(三组合内六角 M3 实测 > 15 s)
+    let expr = shim::call_expr(shim::api::FILE_IMPORT, &serde_json::json!({ "units": "millimeter", "expect": it["expect"].as_u64().unwrap_or(1) }));
+    let imp = eval_roundtrip_timeout(ws, mid, &expr, Duration::from_secs(120)).await;
     let _ = ex::main_eval_once(inspect, &ex::bg_open_paths_js(None)).await;
-    let imp = match imp {
-        Ok(r) => r.map_err(|e| format!("import: {e}"))?,
-        Err(_) => return Err("import timed out".into()),
-    };
+    let imp = imp.map_err(|e| format!("import: {e}")).and_then(|raw| shim::parse_reply(&raw).map_err(|e| format!("import: {e}")))?;
     let ids: Vec<Value> = imp["items"].as_array().into_iter().flatten().filter(|x| x["id"].is_number()).map(|x| x["id"].clone()).collect();
     if ids.is_empty() {
         return Err("import produced no solid".into());

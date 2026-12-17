@@ -204,6 +204,9 @@ pub fn plan(item: &Value, imported: &Value, faces: &Value) -> Result<Value, Stri
     if bs.is_empty() {
         return Err("no geometry for the imported solids".into());
     }
+    if kind == Kind::Combo && bs.len() == 1 {
+        return plan_combo_fused(&bs[0], d, l);
+    }
     if kind == Kind::Combo {
         return plan_combo(&bs, d, l);
     }
@@ -277,6 +280,36 @@ pub fn plan(item: &Value, imported: &Value, faces: &Value) -> Result<Value, Stri
         }
         Kind::Accessory | Kind::Combo => json!({ "solid": b.id, "pivot": [r4(c[0]), r4(c[1]), r4(b.lo[2])], "orientation": [0, 0, 0, 1] }),
     })
+}
+
+/// 三组合, 嘉立创已合成一个实体(EABA-W 内六角三组合): 垫圈已在头下, 不改几何; pivot = 平垫(最大的圆柱面)朝杆端那面。
+fn plan_combo_fused(b: &Body, d: f64, l: f64) -> Result<Value, String> {
+    let (u, tip, head) = screw_frame(b, d);
+    let bearing = if l > 0.0 && l < head - tip { tip + l } else { head };
+    let c = b.center();
+    let washer = b
+        .faces
+        .iter()
+        .filter(|f| f["surface"] == "Cylinder")
+        .filter_map(|f| {
+            let (lo, hi) = bbox(&f["bbox"])?;
+            let (mut a, mut z) = (f64::MAX, f64::MIN);
+            for p in [lo, hi] {
+                let t = dot(sub(p, c), u);
+                a = a.min(t);
+                z = z.max(t);
+            }
+            Some((f["radius"].as_f64()?, a, z))
+        })
+        .max_by(|x, y| x.0.total_cmp(&y.0))
+        .ok_or("combination screw: no cylindrical faces")?;
+    let (r, a, z) = washer;
+    // 平垫上表面离头的支承面(杆端 + L)不超过一个 d(中间是弹垫)
+    if r <= d * 0.8 || (bearing - z).abs() > d {
+        return Err(format!("combination screw: largest cylinder r {r} at {a}..{z} (bearing face {bearing}) is not a washer under the head"));
+    }
+    let p: Vec<f64> = add(c, u, a).iter().map(|x| r4(*x)).collect();
+    Ok(json!({ "solid": b.id, "pivot": p, "orientation": quat_z_to(u) }))
 }
 
 /// 三组合: 螺钉 + 弹垫 + 平垫(嘉立创: 垫圈松套在杆中间)→ 弹垫按 GB/T 93 压平尺寸在头下重建, 平垫挪到它下面, 合成一个实体。
@@ -374,8 +407,10 @@ pub fn packs_from_manifest(root: &Path, only: &[String]) -> Result<Vec<(String, 
         let l = num_after(label, 'x').or_else(|| num_after(label, 'L')).unwrap_or(0.0);
         let name = p["name"].as_str().unwrap_or(label).to_string();
         let series = name.trim_end_matches(label).trim().to_string();
-        let expect = if p["group"] == "combo" { 3 } else { 1 };
-        let it = json!({ "import": root.join(p["file"].as_str().unwrap()).display().to_string(), "name": name, "item": item, "group": p["group"], "d": d, "l": l, "sku": p["sku"], "expect": expect });
+        let file = root.join(p["file"].as_str().unwrap());
+        // 导入要等多少个实体 = 文件里的实体数(三组合有的分三件, 有的已合成一件)
+        let expect = std::fs::read_to_string(&file).map(|t| t.matches("MANIFOLD_SOLID_BREP").count().max(1)).unwrap_or(1);
+        let it = json!({ "import": file.display().to_string(), "name": name, "item": item, "group": p["group"], "d": d, "l": l, "sku": p["sku"], "expect": expect });
         match by.iter_mut().find(|x| x.0 == item) {
             Some(x) => x.2.push(it),
             None => by.push((item.clone(), pack_name(if series.is_empty() { &item } else { &series }), vec![it])),
@@ -476,6 +511,23 @@ mod tests {
         assert_eq!(ops[4]["targets"], json!([5]));
         assert_eq!(ops[4]["tools"], json!(["$ring", "$fw"]));
         // pivot = 平垫底面 = 10 - 1.1 - 0.8
+        assert_eq!(p["pivot"], json!([8.1, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn fused_combo_pivots_under_the_flat_washer() {
+        // EABA-W M4: 一个实体, 杆 x 0..10(r 2), 平垫 r 4.5 在 x 8.1..8.9, 头 r 3.5 在 x 10..14
+        let faces = json!({
+            "solids": [{ "id": 9, "bbox": [[0, -4.5, -4.5], [14, 4.5, 4.5]] }],
+            "faces": [
+                face(9, "Cylinder", [0.4, -2.0, -2.0], [8.1, 2.0, 2.0], json!({ "radius": 2, "axis": [1, 0, 0] })),
+                face(9, "Cylinder", [8.1, -4.5, -4.5], [8.9, 4.5, 4.5], json!({ "radius": 4.5, "axis": [1, 0, 0] })),
+                face(9, "Cylinder", [10.0, -3.5, -3.5], [14.0, 3.5, 3.5], json!({ "radius": 3.5, "axis": [1, 0, 0] })),
+                face(9, "Plane", [14.0, -3.5, -3.5], [14.0, 3.5, 3.5], json!({}))
+            ]
+        });
+        let p = plan(&json!({ "item": "combo_shcs", "group": "combo", "d": 4, "l": 10 }), &json!({ "items": [{ "id": 9 }] }), &faces).unwrap();
+        assert!(p["ops"].is_null());
         assert_eq!(p["pivot"], json!([8.1, 0.0, 0.0]));
     }
 
