@@ -463,7 +463,7 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
     let fill = |base: &dyn Fn(&Col) -> String, over: Option<&BTreeMap<String, String>>, key: String, manual: bool, name_hint: &str, spec: Option<crate::std_parts::StdSpec>| -> Row {
         // 链接写的可能是改号前的旧料号 → 认到现条目, 显示现料号
         let linked = e.links.get(&key).and_then(|pn| lib.find_any(pn));
-        let link = linked.map(|en| en.pn.clone());
+        let link = linked.map(|en| en.key());
         let libf = linked.map(|en| en.bom_fields()).unwrap_or_default();
         let suggest = if link.is_none() { lib.suggest(name_hint, &key, spec.as_ref().map(|s| s.key.as_str())) } else { None };
         let mut vals: BTreeMap<String, String> = BTreeMap::new();

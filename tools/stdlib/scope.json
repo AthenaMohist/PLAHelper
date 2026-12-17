@@ -1,0 +1,59 @@
+{
+  "_doc": "标准件库范围 / Standard-parts library scope (user 2026-12-17). Source: JLC FA (jlcfa.com) first, Yiheda (yhdfa.com) when JLC has no match. Screws: length 10 (countersunk: nominal incl. head; if 10 not offered take the shortest >= 10). Downloaded STEP files live outside the repo (vendor terms): <PLAHelper>/stdlib/<group>/<id>/. Resolved vendor codes go to tools/stdlib/resolved.json.",
+  "defaults": { "screw_sizes": [3, 4, 5, 6, 8, 10, 12], "screw_length": 10 },
+  "groups": [
+    { "id": "screw", "zh": "螺钉", "en": "Screws", "items": [
+      { "id": "shcs",      "zh": "内六角圆柱头螺钉", "en": "Socket head cap screw",        "std": "GB/T 70.1", "q": "内六角圆柱头螺钉" },
+      { "id": "csk_cross", "zh": "十字沉头螺钉",     "en": "Cross countersunk screw",      "std": "GB/T 819.1", "q": "十字沉头螺钉" },
+      { "id": "csk_hex",   "zh": "内六角沉头螺钉",   "en": "Hex socket countersunk screw", "std": "GB/T 70.3", "q": "内六角沉头螺钉" },
+      { "id": "pan_cross", "zh": "十字盘头螺钉",     "en": "Cross pan head screw",         "std": "GB/T 818", "q": "十字盘头螺钉" },
+      { "id": "button_hex","zh": "内六角半圆头螺钉", "en": "Hex socket button head screw", "std": "ISO 7380", "q": "内六角半圆头螺钉" },
+      { "id": "flat_cross","zh": "十字扁平头螺钉",   "en": "Cross flat (wafer) head screw","std": "", "q": "十字扁平头螺钉" },
+      { "id": "flat_hex",  "zh": "内六角扁平头螺钉", "en": "Hex socket low head screw",    "std": "", "q": "内六角扁平头螺钉" },
+      { "id": "hex_bolt",  "zh": "外六角螺栓",       "en": "Hex head bolt",                "std": "GB/T 5783", "q": "外六角螺栓 全牙" },
+      { "id": "pan_torx_pin","zh": "梅花带柱盘头防盗螺钉", "en": "Pan head pin-in torx screw", "std": "", "q": "梅花带柱防盗螺钉" },
+      { "id": "set_flat",  "zh": "内六角紧定螺钉(平端)", "en": "Set screw, flat point",    "std": "GB/T 77", "q": "内六角紧定螺钉 平端" },
+      { "id": "set_cone",  "zh": "内六角紧定螺钉(锥端)", "en": "Set screw, cone point",    "std": "GB/T 78", "q": "内六角紧定螺钉 锥端" }
+    ]},
+    { "id": "combo", "zh": "三组合螺钉", "en": "SEMS screws (screw + spring + flat washer)", "note": "spring washer modelled flattened (locked thickness s)", "items": [
+      { "id": "combo_hex",   "zh": "外六角三组合", "en": "Hex SEMS",          "q": "外六角三组合螺钉" },
+      { "id": "combo_pan",   "zh": "十字盘头三组合", "en": "Cross pan SEMS",  "q": "十字盘头三组合螺钉" },
+      { "id": "combo_shcs",  "zh": "内六角圆柱头三组合", "en": "Socket head SEMS", "q": "内六角圆柱头三组合螺钉" }
+    ]},
+    { "id": "nut", "zh": "螺母", "en": "Nuts", "items": [
+      { "id": "hex_nut",    "zh": "六角螺母",       "en": "Hex nut",         "std": "GB/T 6170", "q": "六角螺母" },
+      { "id": "flange_nut", "zh": "六角法兰螺母",   "en": "Hex flange nut",  "std": "GB/T 6177", "q": "法兰螺母" },
+      { "id": "nylon_nut",  "zh": "尼龙锁紧螺母",   "en": "Nylon lock nut",  "std": "GB/T 889", "q": "尼龙锁紧螺母" }
+    ]},
+    { "id": "washer", "zh": "垫圈", "en": "Washers", "items": [
+      { "id": "flat_washer",   "zh": "平垫圈",   "en": "Flat washer",   "std": "GB/T 97.1", "q": "平垫圈" },
+      { "id": "spring_washer", "zh": "弹簧垫圈", "en": "Spring washer", "std": "GB/T 93", "q": "弹簧垫圈" }
+    ]},
+    { "id": "pin", "zh": "销", "en": "Pins", "sizes": [3, 4, 5, 6, 8, 10], "items": [
+      { "id": "dowel",        "zh": "圆柱销",   "en": "Dowel pin",           "std": "GB/T 119", "q": "圆柱销" },
+      { "id": "spring_pin",   "zh": "弹性圆柱销", "en": "Spring (roll) pin", "std": "GB/T 879", "q": "弹性圆柱销" },
+      { "id": "ball_plunger", "zh": "弹珠销 / 弹簧柱塞", "en": "Ball plunger",  "q": "弹珠销" },
+      { "id": "pin_hole",     "zh": "带孔销",   "en": "Clevis pin with hole", "std": "GB/T 880", "q": "带孔销" },
+      { "id": "pin_groove",   "zh": "带槽销",   "en": "Grooved pin",          "q": "带槽销" }
+    ]},
+    { "id": "circlip", "zh": "卡簧", "en": "Retaining rings", "items": [
+      { "id": "circlip_ext", "zh": "轴用卡簧(外)", "en": "External circlip (shaft)", "std": "GB/T 894", "sizes": [6, 8, 10, 12, 15, 16, 20, 25, 30], "q": "轴用弹性挡圈" },
+      { "id": "circlip_int", "zh": "孔用卡簧(内)", "en": "Internal circlip (bore)",  "std": "GB/T 893", "sizes": [10, 12, 16, 20, 22, 25, 30, 35, 40], "q": "孔用弹性挡圈" }
+    ]},
+    { "id": "spring", "zh": "弹簧", "en": "Springs", "note": "a few common sizes; parametric derivation later", "items": [
+      { "id": "comp_spring", "zh": "压缩弹簧", "en": "Compression spring", "q": "压缩弹簧", "pick": "OD 6/8/10/12/16/20, free length ~20-30" },
+      { "id": "ext_spring",  "zh": "拉伸弹簧", "en": "Extension spring",   "q": "拉伸弹簧", "pick": "OD 6/8/10, a few lengths" }
+    ]},
+    { "id": "profile", "zh": "铝型材", "en": "Aluminium profiles", "length": 100, "items": [
+      { "id": "gb_profiles", "zh": "国标铝型材", "en": "GB T-slot profiles", "sizes": ["2020", "3030", "3060", "4040", "4080", "4545"], "variants": ["light", "heavy"], "q": "国标铝型材" },
+      { "id": "eu_profiles", "zh": "欧标铝型材", "en": "EU T-slot profiles", "sizes": ["2020", "3030", "3060", "4040", "4080", "4545"], "variants": ["light", "heavy"], "q": "欧标铝型材" }
+    ]},
+    { "id": "profile_acc", "zh": "型材配件", "en": "Profile accessories", "series": ["GB", "EU"], "items": [
+      { "id": "tnut",        "zh": "T型螺母(滑块)", "en": "T-slot nut",       "q": "T型螺母 铝型材" },
+      { "id": "spring_nut",  "zh": "弹片螺母",     "en": "Spring-leaf nut",   "q": "弹片螺母" },
+      { "id": "corner",      "zh": "角码 / 角件",  "en": "Corner bracket",    "q": "铝型材角码" },
+      { "id": "inner_conn",  "zh": "内置连接件",   "en": "Inner connector",   "q": "内置连接件" },
+      { "id": "end_cap",     "zh": "端盖",         "en": "End cap",           "q": "铝型材端盖" }
+    ]}
+  ]
+}

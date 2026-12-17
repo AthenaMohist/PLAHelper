@@ -4764,6 +4764,7 @@ impl PlaApp {
             .filter(|e| {
                 q.is_empty()
                     || e.pn.to_lowercase().contains(&q)
+                    || e.suppliers.iter().any(|s| s.sku.to_lowercase().contains(&q))
                     || e.former.iter().any(|f| f.contains(&q))
                     || e.name.to_lowercase().contains(&q)
                     || e.fields.get("model").is_some_and(|m| m.to_lowercase().contains(&q))
@@ -4776,15 +4777,27 @@ impl PlaApp {
         }
         let mut edit: Option<pla_ui::parts_lib::Entry> = None;
         egui::ScrollArea::horizontal().id_salt("lib-h").show(ui, |ui| {
-            egui::Grid::new("lib-grid").striped(true).num_columns(7).spacing([10.0, 3.0]).show(ui, |ui| {
-                for h in [tr("料号", "Part no."), tr("名称", "Name"), tr("型号", "Model"), tr("单价", "Price"), tr("供应商", "Suppliers"), tr("本文档", "This doc"), ""] {
+            egui::Grid::new("lib-grid").striped(true).num_columns(8).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in [tr("料号", "Part no."), tr("供应商料号", "Supplier P/N"), tr("名称", "Name"), tr("型号", "Model"), tr("单价", "Price"), tr("供应商", "Suppliers"), tr("本文档", "This doc"), ""] {
                     ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.5));
                 }
                 ui.end_row();
                 for e in &entries {
-                    // 点料号 / 名称就进编辑(用户 2026-12-15: 点击单个零件修改参数值)
-                    if ui.add(egui::Label::new(egui::RichText::new(&e.pn).color(COL_ACCENT)).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
+                    // 点料号 / 名称就进编辑(用户 2026-12-15: 点击单个零件修改参数值); 还没给料号(标准件库)显示 —
+                    let pn_txt = if e.pn.is_empty() { "—".to_string() } else { e.pn.clone() };
+                    if ui.add(egui::Label::new(egui::RichText::new(pn_txt).color(COL_ACCENT)).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
                         edit = Some(e.clone());
+                    }
+                    let sup = e.suppliers.iter().find(|s| s.sku == e.sku());
+                    let sku_lbl = ui.add(egui::Label::new(egui::RichText::new(e.sku()).size(11.5)).sense(egui::Sense::click()));
+                    let sku_lbl = match sup.filter(|s| s.url.starts_with("http")) {
+                        Some(s) => sku_lbl.on_hover_text(t!("{} · 点击打开零件页", "{} · click to open the part page", s.name)),
+                        None => sku_lbl,
+                    };
+                    if sku_lbl.clicked() {
+                        if let Some(s) = sup.filter(|s| s.url.starts_with("http")) {
+                            let _ = std::process::Command::new("cmd").args(["/C", "start", "", &s.url]).spawn();
+                        }
                     }
                     if ui.add(egui::Label::new(&e.name).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
                         edit = Some(e.clone());
@@ -4793,7 +4806,7 @@ impl PlaApp {
                     let s = e.suppliers.get(e.preferred).or_else(|| e.suppliers.first());
                     ui.label(s.map(|s| format!("{} {}", s.price, s.currency)).unwrap_or_default()).on_hover_text(s.map(|s| t!("{} · 记录于 {}", "{} · recorded {}", s.name, s.date)).unwrap_or_default());
                     ui.label(format!("{}", e.suppliers.len()));
-                    ui.label(if used.contains(&e.pn) { "●" } else { "" });
+                    ui.label(if used.contains(&e.key()) { "●" } else { "" });
                     if ui.small_button(tr("编辑", "Edit")).clicked() {
                         edit = Some(e.clone());
                     }
@@ -4803,7 +4816,7 @@ impl PlaApp {
         });
         if let Some(e) = edit {
             self.lib_edit_aliases = e.aliases.join(", ");
-            self.lib_edit_orig = Some(e.pn.clone());
+            self.lib_edit_orig = Some(e.key());
             self.lib_edit = Some(e);
         }
     }
@@ -4857,8 +4870,8 @@ impl PlaApp {
         let mut remove: Option<usize> = None;
         let known_sups = self.known_suppliers();
         egui::ScrollArea::horizontal().id_salt("lib-sup-h").show(ui, |ui| {
-            egui::Grid::new("lib-sup").num_columns(9).spacing([6.0, 3.0]).show(ui, |ui| {
-                for h in ["", tr("名称", "Name"), tr("链接", "Link"), "", tr("单价", "Price"), tr("币种", "Currency"), tr("起订量", "MOQ"), tr("交期", "Lead time"), tr("记录日期", "Recorded")] {
+            egui::Grid::new("lib-sup").num_columns(10).spacing([6.0, 3.0]).show(ui, |ui| {
+                for h in ["", tr("名称", "Name"), tr("供应商料号", "Supplier P/N"), tr("链接", "Link"), "", tr("单价", "Price"), tr("币种", "Currency"), tr("起订量", "MOQ"), tr("交期", "Lead time"), tr("记录日期", "Recorded")] {
                     ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.0));
                 }
                 ui.label("");
@@ -4866,6 +4879,7 @@ impl PlaApp {
                 for (i, s) in e.suppliers.iter_mut().enumerate() {
                     ui.radio_value(&mut e.preferred, i, "");
                     supplier_pick(ui, ("lib-sup-name", i), &mut s.name, &known_sups, 90.0);
+                    ui.add(egui::TextEdit::singleline(&mut s.sku).desired_width(110.0));
                     ui.add(egui::TextEdit::singleline(&mut s.url).desired_width(140.0));
                     if ui.add_enabled(s.url.starts_with("http"), egui::Button::new("↗").small()).on_hover_text(tr("在浏览器里打开", "Open in the browser")).clicked() {
                         let _ = std::process::Command::new("cmd").args(["/C", "start", "", &s.url]).spawn();
@@ -4907,18 +4921,23 @@ impl PlaApp {
         });
         if save {
             e.pn = e.pn.trim().to_string();
-            if e.pn.is_empty() {
+            for s in e.suppliers.iter_mut() {
+                s.sku = s.sku.trim().to_string();
+            }
+            // 没料号也没供应商料号 → 按分类给号; 有供应商料号可以先不给料号(标准件库, 用户 2026-12-17)
+            if e.pn.is_empty() && e.sku().is_empty() {
                 e.pn = self.lib.next_pn_for(&self.bom_edits.project, &e.category);
             }
+            let key = e.key();
             let orig = self.lib_edit_orig.clone();
-            if self.lib.find(&e.pn).is_some() && orig.as_deref() != Some(e.pn.as_str()) {
-                self.set_notice((true, t!("料号 {} 已存在", "Part number {} already exists", e.pn)));
+            if self.lib.find(&key).is_some() && orig.as_deref() != Some(key.as_str()) {
+                self.set_notice((true, t!("{} 已存在", "{} already exists", key)));
                 self.lib_edit = Some(e);
                 return;
             }
             e.aliases = self.lib_edit_aliases.split([',', '，']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            let renamed = orig.as_ref().is_some_and(|o| *o != e.pn);
-            if let Some(o) = orig.filter(|o| *o != e.pn) {
+            let renamed = orig.as_ref().is_some_and(|o| *o != key);
+            if let Some(o) = orig.filter(|o| *o != key) {
                 // 改了料号: 库里换掉旧条目, 旧号记进 former(其它文档 / 旧表写着旧号也认得), 本文档的链接跟着改
                 self.lib.remove(&o);
                 if !e.former.contains(&o) {
@@ -4926,13 +4945,13 @@ impl PlaApp {
                 }
                 for v in self.bom_edits.links.values_mut() {
                     if *v == o {
-                        *v = e.pn.clone();
+                        *v = key.clone();
                     }
                 }
                 self.bom_edits_save();
-                self.set_notice((false, t!("料号 {o} → {}: 旧号已记下, 链接旧号的行仍认得这个条目", "Part number {o} → {}: the old number is kept, rows linked to it still resolve", e.pn)));
+                self.set_notice((false, t!("料号 {o} → {}: 旧号已记下, 链接旧号的行仍认得这个条目", "Part number {o} → {}: the old number is kept, rows linked to it still resolve", key)));
             }
-            let pn = e.pn.clone();
+            let pn = key.clone();
             self.lib.upsert(e);
             self.lib_save();
             self.lib_edit_orig = None;
@@ -7735,7 +7754,7 @@ impl PlaApp {
                     Some(Ok(v)) => {
                         let v = v.clone();
                         let (rows, totals) = pla_ui::bom_table::build(&v, &self.bom_tpl, &self.bom_edits, &self.lib);
-                        let lib_list: Vec<(String, String)> = self.lib.entries.iter().map(|e| (e.pn.clone(), e.name.clone())).collect();
+                        let lib_list: Vec<(String, String)> = self.lib.entries.iter().map(|e| (e.key(), e.name.clone())).collect();
                         let model_names: std::collections::HashMap<String, String> = v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
                         enum LibAct { Link(String, String), Unlink(String), Add(usize), Edit(String) }
                         let mut lib_acts: Vec<LibAct> = Vec::new();

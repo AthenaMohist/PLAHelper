@@ -240,10 +240,10 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "action": {"type": "string", "enum": ["list", "set", "set_param"]},
             "changes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "number"}}, "required": ["name", "value"]}}, "name": {"type": "string"}, "expr": {}}, "required": ["action"]}},
         {"name": "parts_library", "annotations": {"destructiveHint": true},
-         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: project prefix + category code + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers work too) / add (name, category? (guessed when omitted), pn? (auto by category + project), project?, fields?, suppliers?: [{name, price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row).",
+         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: project prefix + category code + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto by category + project), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row).",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["search", "get", "add", "update", "remove", "link", "from_bom", "suggest"]},
-            "query": {"type": "string"}, "category": {"type": "string"}, "limit": {"type": "integer"}, "pn": {"type": "string"}, "name": {"type": "string"}, "project": {"type": "string"},
+            "query": {"type": "string"}, "category": {"type": "string"}, "limit": {"type": "integer"}, "pn": {"type": "string"}, "no_pn": {"type": "boolean"}, "name": {"type": "string"}, "project": {"type": "string"},
             "fields": {"type": "object"}, "supplier": {"type": "object"}, "suppliers": {"type": "array", "items": {"type": "object"}}, "preferred": {}, "aliases": {"type": "array", "items": {"type": "string"}},
             "spec": {"type": "string"}, "notes": {"type": "string"}, "doc": {"type": "string", "enum": ["foreground", "background"]}, "part": {"type": "string"}, "scope": {"type": "string"}}, "required": ["action"]}},
         {"name": "bom_template", "annotations": {"destructiveHint": true},
@@ -2151,11 +2151,11 @@ fn dims_tool(d: &Doc, a: &Value) -> Result<Value, String> {
 fn lib_entry_json(e: &pla_ui::parts_lib::Entry, full: bool) -> Value {
     let pref = e.suppliers.get(e.preferred).or_else(|| e.suppliers.first());
     let mut v = json!({
-        "pn": e.pn, "name": e.name, "category": e.category, "fields": e.fields,
+        "pn": e.pn, "key": e.key(), "sku": e.sku(), "name": e.name, "category": e.category, "fields": e.fields,
         "price": pref.map(|s| s.price.clone()), "supplier": pref.map(|s| s.name.clone()), "spec": e.spec,
     });
     if full {
-        v["suppliers"] = json!(e.suppliers.iter().map(|s| json!({ "name": s.name, "url": s.url, "price": s.price, "currency": s.currency, "moq": s.moq, "lead": s.lead, "date": s.date })).collect::<Vec<_>>());
+        v["suppliers"] = json!(e.suppliers.iter().map(|s| json!({ "name": s.name, "sku": s.sku, "url": s.url, "price": s.price, "currency": s.currency, "moq": s.moq, "lead": s.lead, "date": s.date })).collect::<Vec<_>>());
         v["preferred"] = json!(e.preferred);
         v["aliases"] = json!(e.aliases);
         v["keys"] = json!(e.keys.len());
@@ -2170,6 +2170,7 @@ fn lib_supplier(v: &Value, old: Option<&pla_ui::parts_lib::Supplier>) -> pla_ui:
     let get = |k: &str| v[k].as_str().map(String::from).or_else(|| v[k].as_f64().map(|x| x.to_string()));
     if let Some(x) = get("name") { s.name = x; }
     if let Some(x) = get("url") { s.url = x; }
+    if let Some(x) = get("sku") { s.sku = x; }
     if let Some(x) = get("price") {
         if x != s.price {
             s.date = pla_ui::parts_lib::today();
@@ -2193,7 +2194,7 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
     let action = a["action"].as_str().unwrap_or("search");
     let need_pn = |lib: &pl::Library| -> Result<String, String> {
         let q = a["pn"].as_str().ok_or("needs pn")?;
-        lib.find_any(q).map(|e| e.pn.clone()).ok_or_else(|| format!("no library entry {q}"))
+        lib.find_any(q).map(|e| e.key()).ok_or_else(|| format!("no library entry {q}"))
     };
     match action {
         "search" => {
@@ -2207,6 +2208,7 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
                 .filter(|e| {
                     q.is_empty()
                         || e.pn.to_lowercase().contains(&q)
+                        || e.suppliers.iter().any(|s| s.sku.to_lowercase().contains(&q))
                         || e.name.to_lowercase().contains(&q)
                         || e.spec.to_lowercase().contains(&q)
                         || e.aliases.iter().any(|x| x.to_lowercase().contains(&q))
@@ -2231,19 +2233,36 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
             if !lib.pn_rule.categories.contains_key(&category) {
                 return Err(format!("unknown category {category} (have: {})", lib.pn_rule.categories.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")));
             }
-            let pn = match a["pn"].as_str() {
-                Some(p) if lib.find_any(p).is_some() => return Err(format!("part number {p} is taken")),
-                Some(p) => p.to_string(),
-                None => lib.next_pn_for(a["project"].as_str().unwrap_or(""), &category),
-            };
             let suppliers: Vec<pl::Supplier> = a["suppliers"].as_array().into_iter().flatten().map(|s| lib_supplier(s, None)).collect();
-            lib.upsert(pl::Entry {
-                pn: pn.clone(), name, category, fields, suppliers, preferred: 0,
+            // no_pn = 先不给料号, 按供应商料号区分(标准件库, 用户 2026-12-17); 同一供应商料号已在库里 → 更新那条
+            let no_pn = a["no_pn"].as_bool().unwrap_or(false);
+            let existing = if no_pn {
+                let s = suppliers.iter().find(|s| !s.sku.is_empty()).ok_or("no_pn needs a supplier with sku")?;
+                lib.find_sku(&s.name, &s.sku).cloned()
+            } else {
+                None
+            };
+            let pn = match (no_pn, a["pn"].as_str()) {
+                (true, _) => existing.as_ref().map(|e| e.pn.clone()).unwrap_or_default(),
+                (false, Some(p)) if lib.find_any(p).is_some() => return Err(format!("part number {p} is taken")),
+                (false, Some(p)) => p.to_string(),
+                (false, None) => lib.next_pn_for(a["project"].as_str().unwrap_or(""), &category),
+            };
+            if let Some(old) = &existing {
+                lib.remove(&old.key());
+            }
+            let e = pl::Entry {
+                pn, name, category, fields, suppliers, preferred: 0,
                 aliases: strs_of(&a["aliases"]).unwrap_or_default(), spec: a["spec"].as_str().unwrap_or("").to_string(),
-                notes: a["notes"].as_str().unwrap_or("").to_string(), ..Default::default()
-            });
+                notes: a["notes"].as_str().unwrap_or("").to_string(),
+                keys: existing.as_ref().map(|o| o.keys.clone()).unwrap_or_default(),
+                former: existing.as_ref().map(|o| o.former.clone()).unwrap_or_default(),
+                ..Default::default()
+            };
+            let key = e.key();
+            lib.upsert(e);
             pl::save_in(&dir, &lib)?;
-            Ok(json!({ "added": lib_entry_json(lib.find(&pn).unwrap(), true) }))
+            Ok(json!({ (if existing.is_some() { "updated" } else { "added" }): lib_entry_json(lib.find(&key).unwrap(), true) }))
         }
         "update" => {
             let mut pn = need_pn(&lib)?;
@@ -2322,7 +2341,7 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
             let pn = if action == "link" {
                 match a["pn"].as_str().filter(|p| !p.is_empty()) {
                     Some(p) => {
-                        let pn = st.lib.find_any(p).map(|e| e.pn.clone()).ok_or_else(|| format!("no library entry {p}"))?;
+                        let pn = st.lib.find_any(p).map(|e| e.key()).ok_or_else(|| format!("no library entry {p}"))?;
                         st.edits.links.insert(k.clone(), pn.clone());
                         Some(pn)
                     }

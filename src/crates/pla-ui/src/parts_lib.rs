@@ -16,6 +16,9 @@ pub struct Supplier {
     pub name: String,
     #[serde(default)]
     pub url: String,
+    /// 供应商料号(用户 2026-12-17: 标准件库先不给料号, 用它暂时区分; 如嘉立创 EDLA-S1-M4-L10)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sku: String,
     /// 单价(文本, 允许空)。
     #[serde(default)]
     pub price: String,
@@ -58,6 +61,23 @@ pub struct Entry {
     /// 改号前用过的料号(旧表 / 旧 BOM 还写着它们; 搜索、导入、链接都认)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former: Vec<String>,
+}
+
+impl Entry {
+    /// 条目的标识: 有料号 = 料号; 还没给料号 = `sku:<供应商>:<供应商料号>`(首选供应商, 没有就第一个有 sku 的)。
+    /// 库里的查找 / 更新 / 删除 / BOM 链接都按它; 以后补料号走"改料号"流程, 旧 key 记进 former, 链接仍认得。
+    pub fn key(&self) -> String {
+        if !self.pn.trim().is_empty() {
+            return self.pn.clone();
+        }
+        let s = self.suppliers.get(self.preferred).filter(|s| !s.sku.is_empty()).or_else(|| self.suppliers.iter().find(|s| !s.sku.is_empty()));
+        s.map(|s| format!("sku:{}:{}", s.name, s.sku)).unwrap_or_default()
+    }
+
+    /// 首选供应商的供应商料号(表格列显示用)。
+    pub fn sku(&self) -> &str {
+        self.suppliers.get(self.preferred).filter(|s| !s.sku.is_empty()).or_else(|| self.suppliers.iter().find(|s| !s.sku.is_empty())).map(|s| s.sku.as_str()).unwrap_or("")
+    }
 }
 
 /// 按名称 / 型号 / 材料 / 来源猜类型码(关键词表; 先认工具、耗材, 再认具体件类, 最后按材料分塑胶 / 金属)。认不出 → None。
@@ -372,12 +392,24 @@ pub fn today() -> String {
 }
 
 impl Library {
+    /// 按 key 找(料号; 没料号的条目 = `sku:<供应商>:<供应商料号>`, 见 Entry::key)。
     pub fn find(&self, pn: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.pn == pn)
+        if pn.is_empty() {
+            return None;
+        }
+        self.entries.iter().find(|e| e.key() == pn)
     }
 
     pub fn find_mut(&mut self, pn: &str) -> Option<&mut Entry> {
-        self.entries.iter_mut().find(|e| e.pn == pn)
+        if pn.is_empty() {
+            return None;
+        }
+        self.entries.iter_mut().find(|e| e.key() == pn)
+    }
+
+    /// 某供应商的某供应商料号对应的条目(标准件库导入时去重)。
+    pub fn find_sku(&self, supplier: &str, sku: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.suppliers.iter().any(|s| s.name == supplier && s.sku == sku))
     }
 
     /// 某项目某分类的下一个料号(项目编号 + 分类 + 该组合已有最大序号 + 1, 补零到 digits 位); project 空 = 规则里的默认前缀。
@@ -397,17 +429,17 @@ impl Library {
     /// 规格认出来了但库里没有同规格 → 不再按名字猜(名字像、规格不同 = 不同物料, 如改了长度的螺钉)。
     pub fn suggest(&self, name: &str, key: &str, spec: Option<&str>) -> Option<String> {
         if let Some(e) = self.entries.iter().find(|e| e.keys.iter().any(|k| k == key)) {
-            return Some(e.pn.clone());
+            return Some(e.key());
         }
         if let Some(sp) = spec.filter(|s| !s.is_empty()) {
-            return self.entries.iter().find(|e| e.spec == sp).map(|e| e.pn.clone());
+            return self.entries.iter().find(|e| e.spec == sp).map(|e| e.key());
         }
         let n = name.trim().to_lowercase();
         if n.is_empty() {
             return None;
         }
         if let Some(e) = self.entries.iter().find(|e| e.name.to_lowercase() == n || e.aliases.iter().any(|a| a.to_lowercase() == n)) {
-            return Some(e.pn.clone());
+            return Some(e.key());
         }
         self.entries
             .iter()
@@ -415,19 +447,23 @@ impl Library {
                 let en = e.name.to_lowercase();
                 (!en.is_empty() && (en.contains(&n) || n.contains(&en))) || e.aliases.iter().any(|a| { let a = a.to_lowercase(); !a.is_empty() && (a.contains(&n) || n.contains(&a)) })
             })
-            .map(|e| e.pn.clone())
+            .map(|e| e.key())
     }
 
-    /// 新增或更新一条(按料号)。
-    /// 现料号或旧料号命中的条目。
+    /// 现料号(key)或旧料号命中的条目。
     pub fn find_any(&self, pn: &str) -> Option<&Entry> {
         self.find(pn).or_else(|| self.entries.iter().find(|e| e.former.iter().any(|f| f == pn)))
     }
 
     /// 改分类并按新分类重新编号(同项目编号, 该分类下一个序号); 旧料号记进 former。返回新料号; 分类没变或料号不存在 → None。
+    /// 还没给料号的条目(标准件库)只改分类, 不给号, 返回 None。
     pub fn reclassify(&mut self, pn: &str, category: &str) -> Option<String> {
         let e = self.find(pn)?;
         if e.category == category {
+            return None;
+        }
+        if e.pn.is_empty() {
+            self.find_mut(pn)?.category = category.to_string();
             return None;
         }
         let n = pn.len().min(self.pn_rule.prefix.len());
@@ -436,20 +472,22 @@ impl Library {
         e.former.push(pn.to_string());
         e.pn = new_pn.clone();
         e.category = category.to_string();
-        self.entries.sort_by(|a, b| a.pn.cmp(&b.pn));
+        self.entries.sort_by_key(|a| (a.pn.is_empty(), a.key()));
         Some(new_pn)
     }
 
+    /// 新增或更新一条(按 key: 料号, 没料号按供应商料号)。有料号的排前面按料号排, 没料号的随后按 key 排。
     pub fn upsert(&mut self, e: Entry) {
-        match self.entries.iter_mut().find(|x| x.pn == e.pn) {
+        let k = e.key();
+        match self.entries.iter_mut().find(|x| !k.is_empty() && x.key() == k) {
             Some(x) => *x = e,
             None => self.entries.push(e),
         }
-        self.entries.sort_by(|a, b| a.pn.cmp(&b.pn));
+        self.entries.sort_by_key(|a| (a.pn.is_empty(), a.key()));
     }
 
     pub fn remove(&mut self, pn: &str) {
-        self.entries.retain(|e| e.pn != pn);
+        self.entries.retain(|e| e.key() != pn);
     }
 }
 
@@ -518,6 +556,39 @@ mod tests {
     /// 手动: (可选)先按类型整理, 再把一份真实 BOM CSV 导入某个零件库目录。
     /// PLA_LIB_DIR=<dir> [PLA_RECLASS=<料号=类型,…|guess>] [PLA_IMPORT_CSV=<csv>] cargo test -p pla-ui --release --lib import_real_csv -- --ignored --nocapture
     /// PLA_RECLASS: guess = 按 guess_category; 也可写 "guess,904009011=008" 在猜测上逐条改。
+    #[test]
+    fn entries_without_pn_keyed_by_supplier_sku() {
+        let mut lib = Library::default();
+        let sup = |n: &str, sku: &str| Supplier { name: n.into(), sku: sku.into(), url: format!("https://x/{sku}"), ..Default::default() };
+        lib.upsert(Entry { pn: "904004001".into(), name: "有号".into(), ..Default::default() });
+        lib.upsert(Entry { name: "M4x10".into(), suppliers: vec![sup("嘉立创FA", "EDLA-S1-M4-L10")], ..Default::default() });
+        lib.upsert(Entry { name: "M5x10".into(), suppliers: vec![sup("嘉立创FA", "EDLA-S1-M5-L10")], ..Default::default() });
+        assert_eq!(lib.entries.len(), 3);
+        // 有料号的排前面; 没料号的按 sku key
+        assert_eq!(lib.entries[0].pn, "904004001");
+        let k = "sku:嘉立创FA:EDLA-S1-M4-L10";
+        assert_eq!(lib.find(k).map(|e| e.name.as_str()), Some("M4x10"));
+        assert_eq!(lib.find(k).map(|e| e.sku()), Some("EDLA-S1-M4-L10"));
+        assert!(lib.find("").is_none());
+        assert!(lib.find_sku("嘉立创FA", "EDLA-S1-M5-L10").is_some());
+        // 同 key 再存 = 更新, 不重复
+        lib.upsert(Entry { name: "M4x10 改".into(), suppliers: vec![sup("嘉立创FA", "EDLA-S1-M4-L10")], ..Default::default() });
+        assert_eq!(lib.entries.len(), 3);
+        assert_eq!(lib.find(k).unwrap().name, "M4x10 改");
+        // 改分类不给号
+        assert_eq!(lib.reclassify(k, "004"), None);
+        assert_eq!(lib.find(k).unwrap().category, "004");
+        assert!(lib.find(k).unwrap().pn.is_empty());
+        // 建议链接返回 key
+        assert_eq!(lib.suggest("M4x10 改", "", None).as_deref(), Some(k));
+        lib.remove(k);
+        assert_eq!(lib.entries.len(), 2);
+        // 存盘往返保留 sku / url
+        let s = serde_json::to_string(&lib).unwrap();
+        let back: Library = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.find("sku:嘉立创FA:EDLA-S1-M5-L10").unwrap().suppliers[0].url, "https://x/EDLA-S1-M5-L10");
+    }
+
     #[test]
     #[ignore]
     fn import_real_csv() {
