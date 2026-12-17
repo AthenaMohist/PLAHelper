@@ -67,6 +67,7 @@ pub fn cap_label(c: &str) -> &'static str {
         cap::BOOL_RUN => tr("布尔运算", "Boolean operations"),
         cap::ASSET_PLACE => tr("放置常用件", "Place common parts"),
         cap::ASSET_LIB => tr("紧固件资产库(建库 / 导出 / 登记 pack)", "Fastener asset library (build / export / register packs)"),
+        cap::ASM_VIEW => tr("装配 / 爆炸显示(只动显示)", "Assembly / explode display (display only)"),
         _ => "",
     }
 }
@@ -94,6 +95,7 @@ pub enum Feature {
     CfgSave,
     CfgApply,
     Bom,
+    Assembly,
 }
 
 impl Feature {
@@ -115,6 +117,7 @@ impl Feature {
         Feature::CfgSave,
         Feature::CfgApply,
         Feature::Bom,
+        Feature::Assembly,
     ];
 
     pub fn label(self) -> &'static str {
@@ -136,6 +139,7 @@ impl Feature {
             Feature::CfgSave => tr("保存配置", "Save configuration"),
             Feature::CfgApply => tr("应用配置", "Apply configuration"),
             Feature::Bom => tr("生产(BOM / 零件库 / 出图)", "Manufacture (BOM / library / drawings)"),
+            Feature::Assembly => tr("装配步骤 / 爆炸图", "Assembly steps / exploded view"),
         }
     }
 
@@ -144,7 +148,7 @@ impl Feature {
             Feature::SelMirror | Feature::SelSave | Feature::SelApply => Group::Selection,
             Feature::VpSave | Feature::VpApply | Feature::MatSave | Feature::MatApply | Feature::OrbitStepLive | Feature::Roll => Group::View,
             Feature::ArrowKeysLive => Group::Input,
-            Feature::AutoSnapSteps | Feature::ErrorDisplay | Feature::EntityTree | Feature::DimFace | Feature::CfgSave | Feature::CfgApply | Feature::Bom => Group::Document,
+            Feature::AutoSnapSteps | Feature::ErrorDisplay | Feature::EntityTree | Feature::DimFace | Feature::CfgSave | Feature::CfgApply | Feature::Bom | Feature::Assembly => Group::Document,
         }
     }
 
@@ -169,6 +173,7 @@ impl Feature {
             // C0: 配置 = 可见性 + 材质指派
             Feature::CfgSave | Feature::CfgApply => &[cap::CFG_STATE],
             Feature::Bom => &[cap::BOM_READ],
+            Feature::Assembly => &[cap::ASM_VIEW],
         }
     }
 }

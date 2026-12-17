@@ -1,3 +1,4 @@
+pub mod assembly;
 pub mod bom;
 pub mod bom_table;
 pub mod bridge_thread;

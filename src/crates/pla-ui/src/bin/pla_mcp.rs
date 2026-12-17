@@ -205,6 +205,17 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "add_rows": {"type": "array", "items": {"type": "object"}}, "remove_rows": {"type": "array", "items": {"type": "string"}},
             "defaults": {"type": "object"}, "template": {"type": "string"}, "project": {"type": "string"},
             "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}}}}}},
+        {"name": "assembly", "annotations": {"destructiveHint": true},
+         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot from the current view + parts table + note). doc = foreground (default) / background.",
+         "inputSchema": {"type": "object", "properties": {
+            "doc": {"type": "string", "enum": ["foreground", "background"]},
+            "action": {"type": "string", "enum": ["get", "plan", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet"]},
+            "replan_all": {"type": "boolean"}, "step": {}, "to": {"type": "integer"}, "at": {"type": "integer"},
+            "items": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}},
+            "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {},
+            "path": {"type": "array", "items": {"type": "object", "properties": {"dir": {}, "dist": {"type": "number"}}, "required": ["dir", "dist"]}},
+            "explode_scale": {"type": "number"}, "trails": {"type": "boolean"}, "only_current_trail": {"type": "boolean"}, "trails_on_top": {"type": "boolean"},
+            "cursor": {"type": "integer"}, "scale": {"type": "number"}}, "required": ["action"]}},
         {"name": "bom_export", "annotations": {"destructiveHint": true},
          "description": "Export a document's BOM as CSV (next to the document, under .pla/bom). doc = foreground / background; scope = configuration name.",
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}}}},
@@ -1179,7 +1190,7 @@ fn doc_scan(d: &Doc, scope: Option<&str>) -> Result<(Value, pla_ui::doc_jobs::Mi
 }
 
 const DOC_TOOLS: &[&str] = &[
-    "bom_table", "bom_edit", "bom_export", "draw_parts", "release", "release_history", "suppliers", "configs", "dims", "parts_library",
+    "bom_table", "bom_edit", "bom_export", "assembly", "draw_parts", "release", "release_history", "suppliers", "configs", "dims", "parts_library",
     "bom_template", "hole_table", "background_bom", "background_draw", "background_release",
     "knowledge_bases", "knowledge_search", "knowledge_get",
 ];
@@ -1242,12 +1253,263 @@ fn doc_tool(name: &str, a: &Value) -> Value {
             "release_history" => release_history_tool(&d),
             "configs" => configs_tool(&d, &a),
             "dims" => dims_tool(&d, &a),
+            "assembly" => assembly_tool(&d, &a),
             x => Err(format!("unknown tool {x}")),
         }
     })();
     match r {
         Ok(v) => text(serde_json::to_string_pretty(&v).unwrap_or_default()),
         Err(e) => err(e),
+    }
+}
+
+// ---- A1 装配 / 爆炸图
+
+fn asm_step_index(a: &pla_ui::assembly::Assembly, v: &Value) -> Result<usize, String> {
+    let n = a.steps.len();
+    match v {
+        Value::Number(x) => x.as_u64().map(|i| i as usize).filter(|&i| i >= 1 && i <= n).map(|i| i - 1).ok_or_else(|| format!("step {x} out of range 1..{n}")),
+        Value::String(s) => a.index_of(s).or_else(|| s.parse::<usize>().ok().filter(|&i| i >= 1 && i <= n).map(|i| i - 1)).ok_or_else(|| format!("no step {s}")),
+        _ => Err("step required (1-based index or id)".into()),
+    }
+}
+
+fn asm_dir(v: &Value) -> Result<[f64; 3], String> {
+    if let Some(s) = v.as_str() {
+        let s = s.trim().to_uppercase();
+        let (sg, ax) = match s.chars().next() {
+            Some('-') => (-1.0, &s[1..]),
+            Some('+') => (1.0, &s[1..]),
+            _ => (1.0, &s[..]),
+        };
+        let i = match ax {
+            "X" => 0,
+            "Y" => 1,
+            "Z" => 2,
+            _ => return Err(format!("bad dir {s} (use +X / -Y / [x,y,z])")),
+        };
+        let mut d = [0.0; 3];
+        d[i] = sg;
+        return Ok(d);
+    }
+    let a = v.as_array().filter(|a| a.len() == 3).ok_or("dir must be \"+Z\" or [x,y,z]")?;
+    let d = [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0)];
+    let n = pla_ui::assembly::norm(d);
+    if n < 1e-9 {
+        return Err("dir is zero".into());
+    }
+    Ok(pla_ui::assembly::scale(d, 1.0 / n))
+}
+
+fn asm_json(a: &pla_ui::assembly::Assembly) -> Value {
+    use pla_ui::assembly as asm;
+    let steps: Vec<Value> = a
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({ "index": i + 1, "id": s.id, "label": s.label(), "title": s.title, "items": s.items, "names": s.names,
+                "path": s.path, "path_text": asm::path_text(&s.path), "follows": s.follows.as_ref().and_then(|f| a.index_of(f)).map(|j| j + 1),
+                "confirmed": s.confirmed, "trail": s.trail, "manual": s.locked(), "note": s.note,
+                "offset_exploded": a.offset_of(i, 0, 1.0).1 })
+        })
+        .collect();
+    json!({ "steps": steps, "explode_scale": a.explode_scale, "trails": a.trails, "only_current_trail": a.only_current_trail, "trails_on_top": a.trails_on_top })
+}
+
+fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
+    use pla_ui::assembly as asm;
+    let call = |api: &'static str, args: &Value| -> Result<Value, String> { rt().block_on(pla_bridge::query::call_once(d.port, d.hwnd, api, args)).map_err(|e| format!("{api}: {e:#}")) };
+    let mut data = asm::load(&d.key);
+    let action = a["action"].as_str().unwrap_or("get");
+    let save = |data: &asm::Assembly| asm::save(&d.key, data);
+    match action {
+        "get" => Ok(json!({ "doc": d.label, "file": asm::path(&d.key).display().to_string(), "assembly": asm_json(&data) })),
+        "plan" => {
+            if a["replan_all"].as_bool() == Some(true) {
+                for i in 0..data.steps.len() {
+                    data.release(i);
+                }
+            }
+            let (scan, _) = doc_scan(d, None)?;
+            let geom = call(pla_bridge::shim::api::ASM_GEOM, &json!({}))?;
+            let pcba = pla_ui::bom_table::load_edits(&d.key).pcba;
+            let units = asm::units_from(&scan, &geom, &pcba);
+            if units.is_empty() {
+                return Err("no visible parts to plan".into());
+            }
+            let keep: Vec<(usize, asm::Step)> = data.steps.iter().enumerate().filter(|(_, s)| s.locked()).map(|(i, s)| (i, s.clone())).collect();
+            let mut nid = data.next_id;
+            let old = std::mem::take(&mut data.steps);
+            data.steps = asm::plan(&units, &keep, &mut nid)
+                .into_iter()
+                .map(|mut s| {
+                    if let Some(o) = old.iter().find(|o| o.items == s.items) {
+                        s.confirmed = o.confirmed;
+                        s.trail = o.trail;
+                        s.note = o.note.clone();
+                        s.title = o.title.clone();
+                    }
+                    s
+                })
+                .collect();
+            data.next_id = nid;
+            data.fix_follows();
+            save(&data)?;
+            Ok(json!({ "planned": data.steps.len(), "kept_manual": keep.len(), "assembly": asm_json(&data) }))
+        }
+        "add_step" => {
+            let items: Vec<String> = a["items"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+            if items.is_empty() {
+                return Err("items required (stable solid ids or g:<group id>)".into());
+            }
+            let names: Vec<String> = a["names"].as_array().into_iter().flatten().map(|x| x.as_str().unwrap_or("").to_string()).collect();
+            let pairs: Vec<(String, String)> = items.iter().enumerate().map(|(i, x)| (x.clone(), names.get(i).cloned().unwrap_or_default())).collect();
+            let at = a["at"].as_u64().map(|x| (x as usize).saturating_sub(1));
+            let i = data.add_step(pairs, at);
+            save(&data)?;
+            Ok(json!({ "added": i + 1, "assembly": asm_json(&data) }))
+        }
+        "set_step" => {
+            let i = asm_step_index(&data, &a["step"])?;
+            let ids: Vec<String> = data.steps.iter().take(i).map(|s| s.id.clone()).collect();
+            let follows = match &a["follows"] {
+                Value::Null if a.get("follows").is_some() => Some(None),
+                Value::Null => None,
+                v => {
+                    let j = asm_step_index(&data, v)?;
+                    if j >= i {
+                        return Err("follows must be an earlier step".into());
+                    }
+                    Some(Some(ids[j].clone()))
+                }
+            };
+            let s = &mut data.steps[i];
+            if let Some(t) = a["title"].as_str() {
+                s.title = t.into();
+            }
+            if let Some(t) = a["note"].as_str() {
+                s.note = t.into();
+            }
+            if let Some(b) = a["confirmed"].as_bool() {
+                s.confirmed = b;
+            }
+            if let Some(b) = a["trail"].as_bool() {
+                s.trail = b;
+            }
+            if let Some(f) = follows {
+                s.follows = f;
+                s.manual = true;
+            }
+            if let Some(p) = a["path"].as_array() {
+                let mut segs = Vec::new();
+                for g in p {
+                    let dist = g["dist"].as_f64().ok_or("path segment needs dist")?;
+                    let mut dir = asm_dir(&g["dir"])?;
+                    let mut dist = dist;
+                    if dist < 0.0 {
+                        dir = asm::scale(dir, -1.0);
+                        dist = -dist;
+                    }
+                    segs.push(asm::Seg { dir, dist, src: asm::SRC_MANUAL.into() });
+                }
+                s.path = segs;
+                s.manual = true;
+            }
+            if let Some(it) = a["items"].as_array() {
+                s.items = it.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                s.names.resize(s.items.len(), String::new());
+                s.manual = true;
+            }
+            data.fix_follows();
+            save(&data)?;
+            Ok(json!({ "step": i + 1, "assembly": asm_json(&data) }))
+        }
+        "remove_step" => {
+            let i = asm_step_index(&data, &a["step"])?;
+            data.remove_step(i);
+            save(&data)?;
+            Ok(json!({ "removed": i + 1, "assembly": asm_json(&data) }))
+        }
+        "move_step" => {
+            let mut i = asm_step_index(&data, &a["step"])?;
+            let to = a["to"].as_u64().map(|x| (x as usize).clamp(1, data.steps.len()) - 1).ok_or("to required (1-based)")?;
+            while i != to {
+                i = data.move_step(i, to < i);
+            }
+            save(&data)?;
+            Ok(json!({ "moved_to": i + 1, "assembly": asm_json(&data) }))
+        }
+        "settings" => {
+            if let Some(x) = a["explode_scale"].as_f64() {
+                data.explode_scale = x.max(0.0);
+            }
+            if let Some(b) = a["trails"].as_bool() {
+                data.trails = b;
+            }
+            if let Some(b) = a["only_current_trail"].as_bool() {
+                data.only_current_trail = b;
+            }
+            if let Some(b) = a["trails_on_top"].as_bool() {
+                data.trails_on_top = b;
+            }
+            save(&data)?;
+            Ok(json!({ "assembly": asm_json(&data) }))
+        }
+        "show" => {
+            let cursor = a["cursor"].as_u64().map(|x| x as usize).unwrap_or(0).min(data.steps.len());
+            let k = a["scale"].as_f64().unwrap_or(data.explode_scale);
+            let args = asm::show_args(&data, &asm::ViewOpts { cursor, k, ..Default::default() });
+            let r = call(pla_bridge::shim::api::ASM_SHOW, &args)?;
+            Ok(json!({ "cursor": cursor, "scale": k, "shown": r["shown"], "hidden": r["hidden"], "missing": r["missing"] }))
+        }
+        "reset" => call(pla_bridge::shim::api::ASM_RESET, &Value::Null),
+        "booklet" => {
+            if data.steps.is_empty() {
+                return Err("no steps".into());
+            }
+            let tools = pla_ui::drawing::tools_dir().ok_or("tools/drawing (book.ps1) not found")?;
+            let dir = asm::book_dir(&d.key);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut bd = data.clone();
+            for s in bd.steps.iter_mut() {
+                s.confirmed = true;
+            }
+            bd.trails = true;
+            bd.only_current_trail = true;
+            let n = bd.steps.len();
+            let docname = d.key.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+            let mut pages = Vec::new();
+            // 取景: 全拆开时的总包围盒, 保持当前朝向(正交); 结束后还原相机
+            let full = call(pla_bridge::shim::api::ASM_SHOW, &asm::show_args(&bd, &asm::ViewOpts { cursor: 0, k: 1.0, ..Default::default() }))?;
+            let framed = if full["bbox"].is_array() {
+                call(pla_bridge::shim::api::CAM_VIEW, &json!({ "view": "current", "bbox": full["bbox"], "shot": false, "margin": 1.08 })).ok()
+            } else {
+                None
+            };
+            let res = (|| -> Result<(), String> {
+                for i in 0..n {
+                    let args = asm::show_args(&bd, &asm::ViewOpts { cursor: i, k: 1.0, hide_after: true, tint_current: Some(0xf0a020), anim_ms: 0 });
+                    call(pla_bridge::shim::api::ASM_SHOW, &args)?;
+                    let shot = call(pla_bridge::shim::api::CAM_THUMBNAIL, &json!({ "maxWidth": 1800 }))?;
+                    let svg = asm::book_page_svg(&docname, i + 1, n, &bd.steps[i], shot["data"].as_str().unwrap_or(""), shot["width"].as_u64().unwrap_or(1) as u32, shot["height"].as_u64().unwrap_or(1) as u32);
+                    let p = dir.join(format!("step{:03}.svg", i + 1));
+                    std::fs::write(&p, svg).map_err(|e| e.to_string())?;
+                    pages.push(p.display().to_string());
+                }
+                Ok(())
+            })();
+            let _ = call(pla_bridge::shim::api::ASM_RESET, &Value::Null);
+            if let Some(f) = framed {
+                let _ = call(pla_bridge::shim::api::CAM_VIEW_RESTORE, &json!({ "prev": f["prev"], "toggled": f["toggled"] }));
+            }
+            res?;
+            let out = asm::book_file(&d.key);
+            pla_ui::drawing::book(&tools, &out, &pages)?;
+            Ok(json!({ "pdf": out.display().to_string(), "pages": n }))
+        }
+        x => Err(format!("unknown action {x}")),
     }
 }
 

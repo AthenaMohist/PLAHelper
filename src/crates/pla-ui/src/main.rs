@@ -13,6 +13,7 @@
 
 use std::time::{Duration, Instant};
 
+mod asm_tab;
 mod state_wall;
 
 use pla_bridge::i18n::tr;
@@ -216,6 +217,8 @@ struct PlaApp {
     /// B4 零件库: BOM 窗口标签(0 清单 / 1 零件库); 库内容 + 修改时间 / 上次检查(外部改了热生效);
     /// 库里搜索词; 正在编辑的条目(副本)及其原料号(None = 新建); 行"库"菜单里的搜索词。
     bom_tab: u8,
+    /// A1 装配 / 爆炸图(「装配」标签)。
+    asm: asm_tab::AsmUi,
     /// D1 出图(BOM 窗口「出图」标签): 本文档的图设置(及所属文档)、选中的零件 key、进行中的任务、
     /// 选中图的编译报告 + 预览 PNG(uri, 字节; uri 带修改时间, 换图即换)、输入缓冲。
     draw_sheets: pla_ui::drawing::Sheets,
@@ -2681,6 +2684,7 @@ impl PlaApp {
             bom_batch_col: String::new(),
             bom_batch_val: String::new(),
             bom_tab: 0,
+            asm: Default::default(),
             draw_sheets: Default::default(),
             draw_doc: String::new(),
             draw_sel: None,
@@ -3032,6 +3036,8 @@ impl PlaApp {
                     }
                 }
                 // N3: 面的可改尺寸 → 面板显示, 目标值初始化为当前值
+                // A1 装配 / 爆炸图的回包(作业指导书截图也走这里)
+                pla_bridge::cdp::CdpEvent::CallResult { name, result } if self.asm_wants(name) => self.asm_on_result(name, result),
                 pla_bridge::cdp::CdpEvent::CallResult { name, result }
                     if name == pla_bridge::shim::api::DIM_FACE || name == pla_bridge::shim::api::DIM_DISTANCE || name == pla_bridge::shim::api::DIM_FACES =>
                 {
@@ -3244,6 +3250,7 @@ impl PlaApp {
                         self.bom_result = Some(result);
                         self.bom_result_scope = scope;
                     }
+                    self.asm_after_scan();
                 }
                 // D1 出图: STEP 导出回包 → 记下体积 / 面积 → 后台编译
                 pla_bridge::cdp::CdpEvent::CallResult { name, result } if name == pla_bridge::shim::api::FILE_EXPORT_STEP => self.draw_exported(result),
@@ -7568,6 +7575,7 @@ impl PlaApp {
                         t!("零件库 {}", "Parts library {}", self.lib.entries.len()),
                         tr("出图", "Drawings").to_string(),
                         tr("外发", "Release").to_string(),
+                        tr("装配", "Assembly").to_string(),
                     ];
                     let mut s = self.bom_tab as usize;
                     if rz_tabs(ui, &labels, &mut s, None) {
@@ -7587,6 +7595,10 @@ impl PlaApp {
                 if self.bom_tab == 3 {
                     self.bom_template_tick();
                     self.rel_ui(ui);
+                    return;
+                }
+                if self.bom_tab == 4 {
+                    self.asm_ui(ui);
                     return;
                 }
                 // ---- 范围 + 操作 ----

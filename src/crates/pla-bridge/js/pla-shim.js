@@ -624,7 +624,7 @@
     'asset.place': { needs: ['ed.assets', 'assets.packs', 'assets.load', 'ed.executor', 'exec.last', 'geo.items', 'ed.undoStack', 'ed.nodes', 'nodes.item2key', 'nodes.getName'] },
     // A1 爆炸 / 装配显示: 临时物体场景 + 辅助场景 + 稳定 id + 相机(拾取 / 拖动)。只动显示, 不进文档。
     'asm.view': { needs: ['geo.items', 'nodes.state', 'nodes.item2key', 'nodes.getName', 'ed.temps', 'ed.helpers', 'helpers.add', 'helpers.remove', 'vp.camera', 'vp.render', 'ed.docUnit'],
-                  optional: ['ed.groupsDb', 'groups.getParent', 'vp.canvas', 'exec.activeCmd'] }
+                  optional: ['ed.groupsDb', 'groups.getParent', 'groups.byId', 'vp.canvas', 'exec.activeCmd', 'sel.selected', 'geo.lookupItem', 'sel.ids.solid', 'sel.ids.group'] }
   };
 
   // =====================================================================
@@ -2602,22 +2602,39 @@
     return { x: x, y: y, z: z, q: q };
   }
 
-  // args = { view?: front|back|left|right|top|bottom|iso(默认), of?: [物体], margin?: 1.15, maxWidth?: 960, keep?: false }
+  // 四元数转向量(相机局部轴 → 世界)
+  function qrot(q, v) {
+    var x = q[0], y = q[1], z = q[2], w = q[3];
+    var ix = w * v[0] + y * v[2] - z * v[1], iy = w * v[1] + z * v[0] - x * v[2], iz = w * v[2] + x * v[1] - y * v[0], iw = -x * v[0] - y * v[1] - z * v[2];
+    return [ix * w + iw * -x + iy * -z - iz * -y, iy * w + iw * -y + iz * -x - ix * -z, iz * w + iw * -z + ix * -y - iy * -x];
+  }
+
+  // args = { view?: front|back|left|right|top|bottom|iso(默认)|current(保持当前朝向), of?: [物体], bbox?: [[min],[max]](文档单位, 代替 of),
+  //          margin?: 1.15, maxWidth?: 960, keep?: false, shot?: true }
   // → { view, data(PNG base64), width, height, target(文档单位), zoom, restored }
   def('cam.view', 'cam.write', function (a) {
     a = a || {};
     var name = a.view || 'iso';
     var spec = NAMES.camViews[name];
-    if (!spec) throw new Error('view must be one of ' + Object.keys(NAMES.camViews).join(', '));
+    if (name === 'current') {
+      var cq = API['cam.get'].fn();
+      var qq = [cq.qx, cq.qy, cq.qz, cq.qw];
+      spec = { dir: qrot(qq, [0, 0, 1]), up: qrot(qq, [0, 1, 0]) };
+    }
+    if (!spec) throw new Error('view must be one of current, ' + Object.keys(NAMES.camViews).join(', '));
     var k = unitOf(a).k;
-    var pool = a.of !== undefined ? (Array.isArray(a.of) ? a.of : [a.of]).reduce(function (acc, r) { return acc.concat(resolveSolids(r, {})); }, []) : solidViews();
     // 包围盒(米)
     var mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
-    pool.forEach(function (sv) {
-      var b = bboxOf(sv, 1);
-      if (!b) return;
-      for (var j = 0; j < 3; j++) { mn[j] = Math.min(mn[j], b[0][j]); mx[j] = Math.max(mx[j], b[1][j]); }
-    });
+    if (Array.isArray(a.bbox) && a.bbox.length === 2) {
+      for (var jb = 0; jb < 3; jb++) { mn[jb] = Number(a.bbox[0][jb]) * k; mx[jb] = Number(a.bbox[1][jb]) * k; }
+    } else {
+      var pool = a.of !== undefined ? (Array.isArray(a.of) ? a.of : [a.of]).reduce(function (acc, r) { return acc.concat(resolveSolids(r, {})); }, []) : solidViews();
+      pool.forEach(function (sv) {
+        var b = bboxOf(sv, 1);
+        if (!b) return;
+        for (var j = 0; j < 3; j++) { mn[j] = Math.min(mn[j], b[0][j]); mx[j] = Math.max(mx[j], b[1][j]); }
+      });
+    }
     if (!(mn[0] <= mx[0])) throw new Error('nothing to frame (no solids / no bounding box)');
     var V = viewport();
     var cam = need('vp.camera', V);
@@ -5005,7 +5022,11 @@
       } else if (A.pending) {
         var P0 = A.pending;
         A.pending = null;
-        if (Math.hypot(ev.clientX - P0.x, ev.clientY - P0.y) <= N.clickPx) asmEvent({ type: 'pick', id: P0.sid });
+        if (Math.hypot(ev.clientX - P0.x, ev.clientY - P0.y) <= N.clickPx) {
+          // ref = 这个件在 asm.show 里的引用(组成员 → g:<组 id>), 界面按它找步骤
+          var it = P0.sid ? A.items.filter(function (x) { return x.sids.indexOf(P0.sid) >= 0; })[0] : null;
+          asmEvent({ type: 'pick', id: P0.sid, ref: it ? it.ref : P0.sid });
+        }
       }
       // click 事件可能不来(拖动后): 下一轮按下前清掉
       setTimeout(function () { A.eating = false; }, 300);
@@ -5107,12 +5128,14 @@
     A.k = k; A.unit = U.unit;
     if (a.trailsOnTop !== undefined) A.onTop = !!a.trailsOnTop;
     var want = new Map(), missing = [], items = [];
+    var vmn = [Infinity, Infinity, Infinity], vmx = [-Infinity, -Infinity, -Infinity];   // 显示出来的件(含偏移)的总包围盒
     (Array.isArray(a.parts) ? a.parts : []).forEach(function (p) {
       var sids = asmExpand(p.id, idx);
       if (!sids.length) { missing.push(String(p.id)); return; }
       var off = asmVec(p.offset, k), hide = !!p.hide, tint = p.tint === undefined ? null : p.tint;
       sids.forEach(function (sid) { want.set(sid, { off: off, hide: hide, tint: tint, view: idx.get(sid) }); });
       var box = asmBox(sids.map(function (s) { return idx.get(s); }));
+      if (box && !hide) for (var jb = 0; jb < 3; jb++) { vmn[jb] = Math.min(vmn[jb], box[0][jb] + off[jb]); vmx[jb] = Math.max(vmx[jb], box[1][jb] + off[jb]); }
       items.push({ ref: String(p.id), sids: sids, center: asmCenter(box), color: p.color,
                    trail: Array.isArray(p.trail) ? p.trail.map(function (o) { return asmVec(o, k); }) : null });
     });
@@ -5140,7 +5163,8 @@
     if (anim) asmAnimate(Number(a.anim)); else asmFinishShow();
     var shown = 0, hidden = 0;
     A.parts.forEach(function (e) { if (e.hide) hidden++; else shown++; });
-    return { shown: shown, hidden: hidden, missing: missing,
+    var r7 = function (x) { return Number((x / k).toPrecision(7)); };
+    return { shown: shown, hidden: hidden, missing: missing, bbox: vmn[0] <= vmx[0] ? [vmn.map(r7), vmx.map(r7)] : null,
              items: items.map(function (it) { return { id: it.ref, center: it.center.map(function (x) { return Number((x / k).toPrecision(7)); }) }; }) };
   });
 
@@ -5198,11 +5222,27 @@
   });
 
   // 自动规划用的几何: 每个实体 { id(稳定 id), name, solid(版本 id), bbox(文档单位), axis?(回转件主轴, 面数 ≤ shapeMaxFaces) }
-  // args = { ids?: [稳定 id](省略 = 当前可见实体), units? }
+  // args = { ids?: [稳定 id](省略 = 当前可见实体), selected?: true(= 当前选择里的实体; 选中的组另列在 groups: [{ id: 'g:<组 id>', name }]), units? }
   def('asm.geom', 'asm.view', function (a) {
     a = a || {};
-    var U = unitOf(a), k = U.k, idx = asmIndex();
-    var ids = Array.isArray(a.ids) ? a.ids.map(String) : visibleSolids().map(function (x) { return String(x.id); });
+    var U = unitOf(a), k = U.k, idx = asmIndex(), groups = [];
+    var ids;
+    if (a.selected) {
+      var s = need('sel.selected'), n2i = need('nodes.state')[NAMES.node2id], vk = NAMES.versionIdKey;
+      ids = [];
+      var sset = get('sel.ids.solid', s);
+      if (sset && sset.forEach) sset.forEach(function (x) {
+        var v = viewOf('solid', String(x && typeof x === 'object' && x[vk] !== undefined ? x[vk] : x));
+        var sid = v ? n2i.get(invokeOn('nodes.item2key', [v])) : undefined;
+        if (sid !== undefined) ids.push(String(sid));
+      });
+      var gset = get('sel.ids.group', s);
+      if (gset && gset.forEach) gset.forEach(function (x) {
+        var gid = x && typeof x === 'object' ? x[NAMES.bom.groupId] : x, nm = null;
+        try { var g = invokeOn('groups.byId', [gid]); nm = g && folderName(g); } catch (e) {}
+        groups.push({ id: 'g:' + gid, name: nm });
+      });
+    } else ids = Array.isArray(a.ids) ? a.ids.map(String) : visibleSolids().map(function (x) { return String(x.id); });
     var out = [];
     ids.forEach(function (sid) {
       var v = idx.get(sid);
@@ -5217,7 +5257,7 @@
       } catch (e) {}
       out.push(r);
     });
-    return { units: U.unit, solids: out };
+    return { units: U.unit, solids: out, groups: groups };
   });
 
   // ---------------------------------------------------------------------

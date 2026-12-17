@@ -1,0 +1,1036 @@
+//! A1 装配过程 + 爆炸图(设计 docs/DESIGN-assembly-explode.md)。
+//!
+//! 一份数据两种用法: 每一步 = 一组零件 + 它装进去的路径(从装好的位置往外的若干段)。
+//! 光标 `cursor` = 已经装好的步数: 0 = 全部拆开(爆炸图), n = 全部装好; 逐步前进 = 装配过程。
+//! 爆炸系数 = 所有偏移乘一个数(滑块 0–100 %)。一步可以"跟随"前面某一步: 那一步拆开时本步跟着一起走(盖板上的螺钉跟盖板)。
+//!
+//! 只是数据 + 计算: 显示由垫片 `asm.show`(只动显示)做, 这里生成它的参数; 存档在 `<文档目录>/.pla/assembly/<doc>/assembly.json`。
+//! 零件引用 = 实体稳定 id(配置也用它, 跨会话不变)或 `g:<组 id>`(PCBA / 外购组整组一起动)。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::state_store::StateStore;
+
+/// 只借用"按文档的目录"规则。
+pub const STORE: StateStore = StateStore { subdir: "assembly", legacy_subdir: None, prefix: "ASM" };
+
+pub const SRC_AUTO: &str = "auto";
+pub const SRC_MANUAL: &str = "manual";
+
+fn src_auto() -> String {
+    SRC_AUTO.into()
+}
+fn yes() -> bool {
+    true
+}
+fn one() -> f64 {
+    1.0
+}
+fn v1() -> u32 {
+    1
+}
+
+/// 路径的一段: 沿 dir(单位向量)走 dist(文档单位)。src = auto(自动生成, 重新规划会改) / manual(人拖过 / 改过, 锁定)。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Seg {
+    pub dir: [f64; 3],
+    pub dist: f64,
+    #[serde(default = "src_auto")]
+    pub src: String,
+}
+
+impl Seg {
+    pub fn vec(&self) -> [f64; 3] {
+        [self.dir[0] * self.dist, self.dir[1] * self.dist, self.dir[2] * self.dist]
+    }
+    pub fn manual(&self) -> bool {
+        self.src == SRC_MANUAL
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    /// 零件引用: "<稳定 id>" / "g:<组 id>"。
+    pub items: Vec<String>,
+    /// 与 items 同序的显示名(建步骤时记下; 只用于显示)。
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub path: Vec<Seg>,
+    /// 跟随的步骤 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
+    /// 确定了(才画路径虚线)。
+    #[serde(default)]
+    pub confirmed: bool,
+    /// 这一步的虚线开关。
+    #[serde(default = "yes")]
+    pub trail: bool,
+    #[serde(default)]
+    pub note: String,
+    /// 步骤本身(成员 / 位置)是人定的: 重新自动规划时原样保留。
+    #[serde(default)]
+    pub manual: bool,
+}
+
+impl Step {
+    pub fn new(id: String, items: Vec<String>, names: Vec<String>) -> Self {
+        Step { id, title: String::new(), items, names, path: Vec::new(), follows: None, confirmed: false, trail: true, note: String::new(), manual: true }
+    }
+    /// 本步自己的总偏移(各段之和)。
+    pub fn own(&self) -> [f64; 3] {
+        self.path.iter().fold([0.0; 3], |a, s| add(a, s.vec()))
+    }
+    /// 有人定的东西(步骤本身或任一段)→ 自动规划不动它。
+    pub fn locked(&self) -> bool {
+        self.manual || self.path.iter().any(|s| s.manual())
+    }
+    pub fn label(&self) -> String {
+        if !self.title.trim().is_empty() {
+            return self.title.clone();
+        }
+        let mut n: Vec<&str> = self.names.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+        n.dedup();
+        match n.len() {
+            0 => format!("{} ×{}", self.id, self.items.len()),
+            1 if self.items.len() > 1 => format!("{} ×{}", n[0], self.items.len()),
+            1 => n[0].to_string(),
+            _ => format!("{} …(+{})", n[0], self.items.len() - 1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Assembly {
+    #[serde(default = "v1")]
+    pub version: u32,
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// 爆炸系数(0–1)。
+    #[serde(default = "one")]
+    pub explode_scale: f64,
+    /// 全局虚线总开关 / 只显示当前步的虚线 / 虚线透过零件(放最前)。
+    #[serde(default = "yes")]
+    pub trails: bool,
+    #[serde(default)]
+    pub only_current_trail: bool,
+    #[serde(default)]
+    pub trails_on_top: bool,
+    #[serde(default)]
+    pub next_id: u32,
+}
+
+impl Default for Assembly {
+    fn default() -> Self {
+        Assembly { version: 1, steps: Vec::new(), explode_scale: 1.0, trails: true, only_current_trail: false, trails_on_top: false, next_id: 0 }
+    }
+}
+
+pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+pub fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+pub fn norm(a: [f64; 3]) -> f64 {
+    dot(a, a).sqrt()
+}
+fn r6(x: f64) -> f64 {
+    (x * 1e6).round() / 1e6
+}
+fn r6v(a: [f64; 3]) -> [f64; 3] {
+    [r6(a[0]), r6(a[1]), r6(a[2])]
+}
+
+/// 方向的简写: ±X / ±Y / ±Z, 其它 = 分量。
+pub fn dir_text(d: [f64; 3]) -> String {
+    for (i, n) in ["X", "Y", "Z"].iter().enumerate() {
+        if (d[i].abs() - 1.0).abs() < 1e-6 {
+            return format!("{}{n}", if d[i] > 0.0 { "+" } else { "-" });
+        }
+    }
+    format!("({:.2}, {:.2}, {:.2})", d[0], d[1], d[2])
+}
+
+/// 路径的简写: "+Z 60, +X 30"。
+pub fn path_text(p: &[Seg]) -> String {
+    p.iter().map(|s| format!("{} {}", dir_text(s.dir), fmt_num(s.dist))).collect::<Vec<_>>().join(", ")
+}
+
+pub fn fmt_num(x: f64) -> String {
+    let s = format!("{:.2}", x);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+// ---------------------------------------------------------------------
+// 存档
+
+pub fn path(doc_key: &str) -> PathBuf {
+    STORE.dir(doc_key).join("assembly.json")
+}
+
+pub fn load(doc_key: &str) -> Assembly {
+    std::fs::read_to_string(path(doc_key)).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+}
+
+pub fn mtime(doc_key: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path(doc_key)).and_then(|m| m.modified()).ok()
+}
+
+pub fn save(doc_key: &str, a: &Assembly) -> Result<(), String> {
+    let p = path(doc_key);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&p, serde_json::to_vec_pretty(a).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------
+// 编辑
+
+impl Assembly {
+    pub fn new_id(&mut self) -> String {
+        loop {
+            self.next_id += 1;
+            let id = format!("s{}", self.next_id);
+            if !self.steps.iter().any(|s| s.id == id) {
+                return id;
+            }
+        }
+    }
+
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.steps.iter().position(|s| s.id == id)
+    }
+
+    /// 哪一步含这个零件引用(稳定 id 直接对; 组引用另由调用方展开)。
+    pub fn step_of_item(&self, item: &str) -> Option<usize> {
+        self.steps.iter().position(|s| s.items.iter().any(|i| i == item))
+    }
+
+    /// 新建一步(从选择)。已在别的步骤里的零件先从那边拿掉(一个零件只属于一步)。返回新步骤下标。
+    pub fn add_step(&mut self, items: Vec<(String, String)>, at: Option<usize>) -> usize {
+        let ids: BTreeSet<&String> = items.iter().map(|x| &x.0).collect();
+        for s in self.steps.iter_mut() {
+            let keep: Vec<(String, String)> =
+                s.items.iter().cloned().zip(s.names.iter().cloned().chain(std::iter::repeat(String::new()))).filter(|(i, _)| !ids.contains(i)).collect();
+            s.items = keep.iter().map(|x| x.0.clone()).collect();
+            s.names = keep.iter().map(|x| x.1.clone()).collect();
+        }
+        self.steps.retain(|s| !s.items.is_empty());
+        let id = self.new_id();
+        let st = Step::new(id, items.iter().map(|x| x.0.clone()).collect(), items.iter().map(|x| x.1.clone()).collect());
+        let at = at.unwrap_or(self.steps.len()).min(self.steps.len());
+        self.steps.insert(at, st);
+        self.fix_follows();
+        at
+    }
+
+    /// 把零件加进某一步(从别的步骤拿过来)。
+    pub fn add_items(&mut self, step: usize, items: Vec<(String, String)>) {
+        let Some(target) = self.steps.get(step).map(|s| s.id.clone()) else { return };
+        let ids: BTreeSet<String> = items.iter().map(|x| x.0.clone()).collect();
+        for s in self.steps.iter_mut().filter(|s| s.id != target) {
+            let keep: Vec<(String, String)> =
+                s.items.iter().cloned().zip(s.names.iter().cloned().chain(std::iter::repeat(String::new()))).filter(|(i, _)| !ids.contains(i)).collect();
+            s.items = keep.iter().map(|x| x.0.clone()).collect();
+            s.names = keep.iter().map(|x| x.1.clone()).collect();
+        }
+        if let Some(s) = self.steps.iter_mut().find(|s| s.id == target) {
+            s.names.resize(s.items.len(), String::new());
+            for (i, n) in items {
+                if !s.items.contains(&i) {
+                    s.items.push(i);
+                    s.names.push(n);
+                }
+            }
+            s.manual = true;
+        }
+        self.steps.retain(|s| !s.items.is_empty());
+        self.fix_follows();
+    }
+
+    pub fn remove_item(&mut self, step: usize, item: &str) {
+        if let Some(s) = self.steps.get_mut(step) {
+            s.names.resize(s.items.len(), String::new());
+            if let Some(i) = s.items.iter().position(|x| x == item) {
+                s.items.remove(i);
+                s.names.remove(i);
+            }
+            s.manual = true;
+        }
+        self.steps.retain(|s| !s.items.is_empty());
+        self.fix_follows();
+    }
+
+    pub fn remove_step(&mut self, step: usize) {
+        if step < self.steps.len() {
+            self.steps.remove(step);
+            self.fix_follows();
+        }
+    }
+
+    /// 上移 / 下移一步(人排过序 = manual)。
+    pub fn move_step(&mut self, step: usize, up: bool) -> usize {
+        let to = if up { step.checked_sub(1) } else { Some(step + 1).filter(|&t| t < self.steps.len()) };
+        let Some(to) = to else { return step };
+        self.steps.swap(step, to);
+        self.steps[to].manual = true;
+        self.fix_follows();
+        to
+    }
+
+    /// 跟随只能指向更早的步骤(否则拆开时会互相等)。指向不存在 / 更晚的 → 去掉。
+    pub fn fix_follows(&mut self) {
+        let ids: Vec<String> = self.steps.iter().map(|s| s.id.clone()).collect();
+        for (i, s) in self.steps.iter_mut().enumerate() {
+            if let Some(f) = &s.follows {
+                if !ids[..i].contains(f) {
+                    s.follows = None;
+                }
+            }
+        }
+    }
+
+    /// 视口里沿 dir 拖了 dist(显示上的, 文档单位; 当时爆炸系数 k)→ 改本步路径: 最后一段同轴 → 改它的长度(过零翻向, 归零删掉);
+    /// 否则接一段新的。改过的段都是 manual。
+    pub fn apply_drag(&mut self, step: usize, dir: [f64; 3], dist: f64, k: f64) {
+        let Some(s) = self.steps.get_mut(step) else { return };
+        let d = if k.abs() > 1e-9 { dist / k } else { dist };
+        if d.abs() < 1e-9 {
+            return;
+        }
+        let n = norm(dir);
+        if n < 1e-12 {
+            return;
+        }
+        let u = scale(dir, 1.0 / n);
+        if let Some(last) = s.path.last_mut() {
+            let c = dot(last.dir, u);
+            if (c.abs() - 1.0).abs() < 1e-6 {
+                let v = last.dist * c + d; // 沿 u 的分量
+                if v.abs() < 1e-6 {
+                    s.path.pop();
+                } else {
+                    last.dir = if v > 0.0 { u } else { scale(u, -1.0) };
+                    last.dist = r6(v.abs());
+                    last.src = SRC_MANUAL.into();
+                }
+                return;
+            }
+        }
+        s.path.push(Seg { dir: if d > 0.0 { u } else { scale(u, -1.0) }, dist: r6(d.abs()), src: SRC_MANUAL.into() });
+    }
+
+    /// 「还给自动」: 本步和它的段都标回 auto(下次自动规划重算)。
+    pub fn release(&mut self, step: usize) {
+        if let Some(s) = self.steps.get_mut(step) {
+            s.manual = false;
+            for g in s.path.iter_mut() {
+                g.src = SRC_AUTO.into();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 显示
+
+    /// 第 i 步在光标 cursor、系数 k 时的 (跟随带来的偏移, 本步总偏移)。已装好的步 = 零。
+    pub fn offset_of(&self, i: usize, cursor: usize, k: f64) -> ([f64; 3], [f64; 3]) {
+        let mut carry = [0.0; 3];
+        if i < cursor {
+            return (carry, carry);
+        }
+        let mut seen = BTreeSet::new();
+        let mut cur = self.steps[i].follows.clone();
+        while let Some(f) = cur {
+            if !seen.insert(f.clone()) {
+                break;
+            }
+            match self.index_of(&f) {
+                Some(j) if j < i => {
+                    if j >= cursor {
+                        carry = add(carry, scale(self.steps[j].own(), k));
+                    }
+                    cur = self.steps[j].follows.clone();
+                }
+                _ => break,
+            }
+        }
+        let own = scale(self.steps[i].own(), k);
+        (carry, add(carry, own))
+    }
+
+    /// 第 i 步的虚线点(件中心的偏移): 跟随偏移 → 逐段累加。
+    pub fn trail_of(&self, i: usize, cursor: usize, k: f64) -> Vec<[f64; 3]> {
+        let (carry, _) = self.offset_of(i, cursor, k);
+        let mut pts = vec![carry];
+        let mut p = carry;
+        for s in &self.steps[i].path {
+            p = add(p, scale(s.vec(), k));
+            pts.push(r6v(p));
+        }
+        pts
+    }
+
+    fn trail_visible(&self, i: usize, cursor: usize) -> bool {
+        let s = &self.steps[i];
+        self.trails && s.trail && s.confirmed && !s.path.is_empty() && i >= cursor && (!self.only_current_trail || i == cursor)
+    }
+}
+
+/// 一次显示的选项。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewOpts {
+    /// 已装好的步数(0 = 全拆开)。
+    pub cursor: usize,
+    /// 爆炸系数。
+    pub k: f64,
+    /// 光标之后(还没轮到)的步骤隐藏(作业指导书: 每页只看到已装的 + 当前这步)。
+    pub hide_after: bool,
+    /// 当前这步(下标 = cursor)着色。
+    pub tint_current: Option<u32>,
+    /// 补间毫秒(0 = 直接到位)。
+    pub anim_ms: u32,
+}
+
+impl Default for ViewOpts {
+    fn default() -> Self {
+        ViewOpts { cursor: 0, k: 1.0, hide_after: false, tint_current: None, anim_ms: 0 }
+    }
+}
+
+/// 给垫片 `asm.show` 的参数。
+pub fn show_args(a: &Assembly, o: &ViewOpts) -> Value {
+    let mut parts = Vec::new();
+    for (i, s) in a.steps.iter().enumerate() {
+        let hide = o.hide_after && i > o.cursor;
+        let (_, total) = a.offset_of(i, o.cursor, o.k);
+        let trail = if !hide && a.trail_visible(i, o.cursor) { Some(a.trail_of(i, o.cursor, o.k)) } else { None };
+        for item in &s.items {
+            let mut p = json!({ "id": item });
+            if hide {
+                p["hide"] = json!(true);
+            } else {
+                p["offset"] = json!(r6v(total));
+                // 每个件一条(中心到中心): 多颗螺钉各连到自己的孔
+                if let Some(t) = &trail {
+                    p["trail"] = json!(t);
+                }
+                if let Some(c) = o.tint_current.filter(|_| i == o.cursor) {
+                    p["tint"] = json!(c);
+                }
+            }
+            parts.push(p);
+        }
+    }
+    let mut v = json!({ "parts": parts, "trailsOnTop": a.trails_on_top });
+    if o.anim_ms > 0 {
+        v["anim"] = json!(o.anim_ms);
+    }
+    v
+}
+
+// ---------------------------------------------------------------------
+// 自动规划(P2): 包围盒 + 接触 → 顺序; 方向 = 第一个沿途不碰已装件的方向(紧固件沿自身轴线朝外); 距离 = 包围盒尺寸 × 系数。
+
+/// 规划单元(一个零件实例或一整组)。坐标 = 文档单位。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unit {
+    /// 引用: 稳定 id / g:<组 id>。
+    pub id: String,
+    pub name: String,
+    pub bbox: [[f64; 3]; 2],
+    /// 回转件主轴(紧固件用)。
+    pub axis: Option<[f64; 3]>,
+    /// 紧固件(螺钉 / 销 / 垫圈 / 螺母)。
+    pub fastener: bool,
+    /// 规格 key(同规格的紧固件合成一步)。
+    pub spec: String,
+}
+
+impl Unit {
+    pub fn center(&self) -> [f64; 3] {
+        scale(add(self.bbox[0], self.bbox[1]), 0.5)
+    }
+    pub fn size(&self) -> [f64; 3] {
+        sub(self.bbox[1], self.bbox[0])
+    }
+    pub fn volume(&self) -> f64 {
+        let s = self.size();
+        s[0].max(0.0) * s[1].max(0.0) * s[2].max(0.0)
+    }
+    /// 沿 d 的尺寸。
+    pub fn extent(&self, d: [f64; 3]) -> f64 {
+        let s = self.size();
+        s[0] * d[0].abs() + s[1] * d[1].abs() + s[2] * d[2].abs()
+    }
+}
+
+/// 接触容差(文档单位, 按 mm 设计)。
+pub const TOUCH_TOL: f64 = 0.1;
+
+fn touch(a: &[[f64; 3]; 2], b: &[[f64; 3]; 2], tol: f64) -> bool {
+    (0..3).all(|j| a[0][j] <= b[1][j] + tol && b[0][j] <= a[1][j] + tol)
+}
+
+/// 两盒在垂直于 d 的平面上的投影是否重叠(各缩 tol)。d 是坐标轴方向时精确; 其余按包围盒近似。
+fn overlap_perp(a: &[[f64; 3]; 2], b: &[[f64; 3]; 2], d: [f64; 3], tol: f64) -> bool {
+    (0..3).filter(|&j| d[j].abs() < 0.999).all(|j| a[0][j] < b[1][j] - tol && b[0][j] < a[1][j] - tol)
+}
+
+/// 沿 d 拿出 p 时被 q 挡住: q 在 p 的前方(沿 d 超过 p 的前沿)且投影重叠。
+fn blocks(p: &Unit, q: &Unit, d: [f64; 3]) -> bool {
+    let lead = |u: &Unit| dot(u.center(), d) + u.extent(d) / 2.0;
+    lead(q) > lead(p) + TOUCH_TOL && overlap_perp(&p.bbox, &q.bbox, d, TOUCH_TOL)
+}
+
+const AXES: [[f64; 3]; 6] = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
+
+/// 拆开方向: 紧固件沿自身轴线、朝背离所装零件的一侧; 其余在 ±X/Y/Z 里按"朝外"(背离基座中心)排序, 取第一个沿途不被已装件挡的。
+/// 都被挡(包围盒判不出开口)→ 取最朝外的那个。
+pub fn pick_dir(p: &Unit, installed: &[&Unit], base_center: [f64; 3]) -> [f64; 3] {
+    let free = |d: [f64; 3]| installed.iter().all(|q| !blocks(p, q, d));
+    if let (true, Some(a)) = (p.fastener, p.axis) {
+        let n = norm(a).max(1e-12);
+        let a = scale(a, 1.0 / n);
+        let hosts: Vec<&&Unit> = installed.iter().filter(|q| touch(&p.bbox, &q.bbox, TOUCH_TOL)).collect();
+        let hc = if hosts.is_empty() {
+            base_center
+        } else {
+            scale(hosts.iter().fold([0.0; 3], |s, q| add(s, q.center())), 1.0 / hosts.len() as f64)
+        };
+        let out = if dot(a, sub(p.center(), hc)) >= 0.0 { a } else { scale(a, -1.0) };
+        if free(out) || !free(scale(out, -1.0)) {
+            return r6v(out);
+        }
+        return r6v(scale(out, -1.0));
+    }
+    let rel = sub(p.center(), base_center);
+    let mut cands: Vec<[f64; 3]> = AXES.to_vec();
+    // 朝外优先; 同样朝外时 +Z 优先(AXES 顺序, 稳定排序)
+    cands.sort_by(|x, y| dot(*y, rel).partial_cmp(&dot(*x, rel)).unwrap_or(std::cmp::Ordering::Equal));
+    cands.iter().copied().find(|d| free(*d)).unwrap_or(cands[0])
+}
+
+/// 自动规划。keep = 保留的步骤(locked); 其余零件重新排顺序、定方向和距离。返回全部步骤(保留的放回原来的位置)。
+pub fn plan(units: &[Unit], keep: &[(usize, Step)], next_id: &mut u32) -> Vec<Step> {
+    let kept_items: BTreeSet<&str> = keep.iter().flat_map(|(_, s)| s.items.iter().map(|x| x.as_str())).collect();
+    let by_id: BTreeMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
+    let free_units: Vec<&Unit> = units.iter().filter(|u| !kept_items.contains(u.id.as_str())).collect();
+    let bodies: Vec<&Unit> = free_units.iter().copied().filter(|u| !u.fastener).collect();
+    // 基座: 保留步骤里的第一步(若有), 否则最大件
+    let base: Option<&Unit> = keep
+        .iter()
+        .min_by_key(|(i, _)| *i)
+        .and_then(|(_, s)| s.items.iter().find_map(|i| by_id.get(i.as_str()).copied()))
+        .or_else(|| bodies.iter().copied().max_by(|a, b| a.volume().partial_cmp(&b.volume()).unwrap_or(std::cmp::Ordering::Equal)));
+    let Some(base) = base else { return keep.iter().map(|(_, s)| s.clone()).collect() };
+    let base_center = base.center();
+    // 顺序: 从基座沿接触关系 BFS(同层按体积大的先), 断开的按体积接在后面
+    let mut order: Vec<&Unit> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut frontier: Vec<&Unit> = Vec::new();
+    // 已装的(保留步骤)也作 BFS 起点
+    for (_, s) in keep {
+        for i in &s.items {
+            if let Some(u) = by_id.get(i.as_str()) {
+                seen.insert(u.id.as_str());
+                frontier.push(u);
+            }
+        }
+    }
+    if !seen.contains(base.id.as_str()) {
+        seen.insert(base.id.as_str());
+        order.push(base);
+        frontier.push(base);
+    }
+    let vol_desc = |a: &&Unit, b: &&Unit| b.volume().partial_cmp(&a.volume()).unwrap_or(std::cmp::Ordering::Equal);
+    loop {
+        while !frontier.is_empty() {
+            let mut next: Vec<&Unit> = bodies.iter().copied().filter(|u| !seen.contains(u.id.as_str()) && frontier.iter().any(|f| touch(&u.bbox, &f.bbox, TOUCH_TOL))).collect();
+            next.sort_by(vol_desc);
+            for u in &next {
+                seen.insert(u.id.as_str());
+                order.push(u);
+            }
+            frontier = next;
+        }
+        let mut rest: Vec<&Unit> = bodies.iter().copied().filter(|u| !seen.contains(u.id.as_str())).collect();
+        if rest.is_empty() {
+            break;
+        }
+        rest.sort_by(vol_desc);
+        seen.insert(rest[0].id.as_str());
+        order.push(rest[0]);
+        frontier = vec![rest[0]];
+    }
+    // 紧固件: 接在它碰到的零件里最晚装的那个后面
+    let mut fast: Vec<(usize, &Unit)> = free_units
+        .iter()
+        .copied()
+        .filter(|u| u.fastener)
+        .map(|u| (order.iter().rposition(|b| touch(&u.bbox, &b.bbox, TOUCH_TOL)).map(|x| x + 1).unwrap_or(order.len()), u))
+        .collect();
+    fast.sort_by_key(|x| x.0);
+    // 组合成"步骤草稿": 每个零件一步; 同一插入点、同规格、同方向的紧固件合成一步
+    let mut drafts: Vec<&Unit> = Vec::new();
+    let mut fi = 0;
+    for pos in 0..=order.len() {
+        while fi < fast.len() && fast[fi].0 == pos {
+            drafts.push(fast[fi].1);
+            fi += 1;
+        }
+        if pos < order.len() {
+            drafts.push(order[pos]);
+        }
+    }
+    // 已装集合 = 保留步骤的件 + 前面草稿的件; 逐个定方向
+    let mut installed: Vec<&Unit> = keep.iter().flat_map(|(_, s)| s.items.iter().filter_map(|i| by_id.get(i.as_str()).copied())).collect();
+    let mut dirs: Vec<[f64; 3]> = Vec::new();
+    for u in &drafts {
+        dirs.push(pick_dir(u, &installed, base_center));
+        installed.push(u);
+    }
+    // 同插入位置相邻、同规格、同方向的紧固件合并
+    let mut merged: Vec<(Vec<&Unit>, [f64; 3])> = Vec::new();
+    for (u, dir) in drafts.iter().copied().zip(dirs.iter()) {
+        if let Some(last) = merged.last_mut() {
+            let lu = last.0[0];
+            if u.fastener && lu.fastener && !u.spec.is_empty() && u.spec == lu.spec && norm(sub(last.1, *dir)) < 1e-6 {
+                last.0.push(u);
+                continue;
+            }
+        }
+        merged.push((vec![u], *dir));
+    }
+    // 距离 + 跟随: 同方向、前面已经拆出去、投影重叠且本件在它前方 → 跟随它(盖板上的螺钉跟盖板走)
+    let mut out_auto: Vec<Step> = Vec::new();
+    let mut placed: Vec<(String, [[f64; 3]; 2], [f64; 3])> = Vec::new(); // (步骤 id, 包围盒, 方向)
+    for (us, dir) in &merged {
+        if us[0].id == base.id {
+            // 基座不动(没有路径)
+            *next_id += 1;
+            let mut st = Step::new(format!("s{}", next_id), vec![us[0].id.clone()], vec![us[0].name.clone()]);
+            st.manual = false;
+            placed.push((st.id.clone(), us[0].bbox, [0.0; 3]));
+            out_auto.push(st);
+            continue;
+        }
+        let bb = us.iter().skip(1).fold(us[0].bbox, |b, u| [[b[0][0].min(u.bbox[0][0]), b[0][1].min(u.bbox[0][1]), b[0][2].min(u.bbox[0][2])], [b[1][0].max(u.bbox[1][0]), b[1][1].max(u.bbox[1][1]), b[1][2].max(u.bbox[1][2])]]);
+        let probe = Unit { id: String::new(), name: String::new(), bbox: bb, axis: None, fastener: false, spec: String::new() };
+        let ext = probe.extent(*dir);
+        let gap = (0.3 * ext).max(5.0);
+        let dist = r6((ext + gap).max(1.0));
+        // "在它前方" = 本件沿方向的前沿不落后于它的前沿(螺钉穿过盖板、头露在外面也算)
+        let lead = |b: &[[f64; 3]; 2]| {
+            let u = Unit { id: String::new(), name: String::new(), bbox: *b, axis: None, fastener: false, spec: String::new() };
+            dot(u.center(), *dir) + u.extent(*dir) / 2.0
+        };
+        let follows = placed
+            .iter()
+            .rev()
+            // 严格超出(包围盒一样的重叠 / 嵌套件不串起来, 否则一摞同尺寸的件会越推越远)
+            .find(|(_, qb, qd)| norm(sub(*qd, *dir)) < 1e-6 && overlap_perp(&bb, qb, *dir, TOUCH_TOL) && lead(&bb) > lead(qb) + TOUCH_TOL)
+            .map(|x| x.0.clone());
+        *next_id += 1;
+        let mut st = Step::new(format!("s{}", next_id), us.iter().map(|u| u.id.clone()).collect(), us.iter().map(|u| u.name.clone()).collect());
+        st.manual = false;
+        st.path = vec![Seg { dir: *dir, dist, src: SRC_AUTO.into() }];
+        st.follows = follows;
+        placed.push((st.id.clone(), bb, *dir));
+        out_auto.push(st);
+    }
+    // 保留步骤放回原位置, 其余按规划顺序填空
+    let total = keep.len() + out_auto.len();
+    let mut kept: Vec<(usize, Step)> = keep.to_vec();
+    kept.sort_by_key(|x| x.0);
+    let mut ki = 0;
+    let mut ai = out_auto.into_iter();
+    let mut out = Vec::with_capacity(total);
+    for pos in 0..total {
+        if ki < kept.len() && kept[ki].0 <= pos {
+            out.push(kept[ki].1.clone());
+            ki += 1;
+        } else if let Some(s) = ai.next() {
+            out.push(s);
+        } else if ki < kept.len() {
+            out.push(kept[ki].1.clone());
+            ki += 1;
+        }
+    }
+    let mut a = Assembly { steps: out, ..Default::default() };
+    a.fix_follows();
+    a.steps
+}
+
+/// 由 `bom.scan` 的回包 + `asm.geom` 的回包 + PCBA 组 → 规划单元。PCBA 组整组一个单元(引用 g:<组 id>)。
+/// 标准件(紧固件)按 BOM 行的回转面摘要识别(std_parts), 轴向取各实例自己的(asm.geom)。
+pub fn units_from(scan: &Value, geom: &Value, pcba: &[String]) -> Vec<Unit> {
+    let mut geo: BTreeMap<String, &Value> = BTreeMap::new();
+    for g in geom["solids"].as_array().into_iter().flatten() {
+        if let Some(id) = g["id"].as_str() {
+            geo.insert(id.to_string(), g);
+        }
+    }
+    let bbox_of = |v: &Value| -> Option<[[f64; 3]; 2]> {
+        let a = v.as_array()?;
+        let p = |x: &Value| -> Option<[f64; 3]> {
+            let b = x.as_array()?;
+            Some([b.first()?.as_f64()?, b.get(1)?.as_f64()?, b.get(2)?.as_f64()?])
+        };
+        Some([p(a.first()?)?, p(a.get(1)?)?])
+    };
+    let mut out: Vec<Unit> = Vec::new();
+    let mut groups: BTreeMap<String, Unit> = BTreeMap::new();
+    for l in scan["lines"].as_array().into_iter().flatten() {
+        let spec = crate::std_parts::classify(&l["shape"]);
+        for m in l["members"].as_array().into_iter().flatten() {
+            let id = match &m["id"] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            let name = m["name"].as_str().unwrap_or("").to_string();
+            let g = geo.get(&id);
+            let Some(bb) = g.and_then(|g| bbox_of(&g["bbox"])).or_else(|| bbox_of(&m["bbox"])) else { continue };
+            // PCBA 组成员 → 并进组单元
+            let gpath: Vec<String> = m["gpath"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from).or_else(|| x.as_u64().map(|n| n.to_string()))).collect();
+            if let Some(gid) = gpath.iter().find(|g| pcba.contains(g)) {
+                let gname = m["path"].as_array().and_then(|p| p.get(gpath.iter().position(|x| x == gid).unwrap_or(0))).and_then(|x| x.as_str()).unwrap_or("PCBA").to_string();
+                let e = groups.entry(gid.clone()).or_insert_with(|| Unit { id: format!("g:{gid}"), name: gname, bbox: bb, axis: None, fastener: false, spec: String::new() });
+                for j in 0..3 {
+                    e.bbox[0][j] = e.bbox[0][j].min(bb[0][j]);
+                    e.bbox[1][j] = e.bbox[1][j].max(bb[1][j]);
+                }
+                continue;
+            }
+            let axis = g.and_then(|g| {
+                let a = g["axis"].as_array()?;
+                Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+            });
+            out.push(Unit { id, name, bbox: bb, axis, fastener: spec.is_some(), spec: spec.as_ref().map(|s| s.key.clone()).unwrap_or_default() });
+        }
+    }
+    out.extend(groups.into_values());
+    out
+}
+
+// ---------------------------------------------------------------------
+// 爆炸 STEP(P5): 每个实体的真实平移(文档单位)。组引用由调用方按 bom.scan 展开。
+
+/// 全拆开(光标 0)、系数 k 时每个零件引用的平移。
+pub fn moves(a: &Assembly, k: f64) -> Vec<(String, [f64; 3])> {
+    let mut out = Vec::new();
+    for (i, s) in a.steps.iter().enumerate() {
+        let (_, t) = a.offset_of(i, 0, k);
+        if norm(t) < 1e-9 {
+            continue;
+        }
+        for it in &s.items {
+            out.push((it.clone(), r6v(t)));
+        }
+    }
+    out
+}
+
+/// 全拆开时的虚线(爆炸装配图用): 每步一条 [(零件引用, 中心偏移点…)]。
+pub fn trails_all(a: &Assembly, k: f64) -> Vec<(String, Vec<[f64; 3]>)> {
+    a.steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| a.trails && s.trail && s.confirmed && !s.path.is_empty())
+        .flat_map(|(i, s)| s.items.iter().map(move |it| (it.clone(), a.trail_of(i, 0, k))))
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// 作业指导书(P3): 每步一页 A4 横向 = 视口截图 + 本步零件表 + 说明。
+
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// 一步的零件表: (名字, 数量), 同名合并, 按首次出现排序。
+pub fn parts_of(s: &Step) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (i, id) in s.items.iter().enumerate() {
+        let n = s.names.get(i).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.clone());
+        match out.iter_mut().find(|x| x.0 == n) {
+            Some(x) => x.1 += 1,
+            None => out.push((n, 1)),
+        }
+    }
+    out
+}
+
+/// 一页 SVG(297 × 210 mm)。png = 截图 base64, (w, h) = 像素。
+pub fn book_page_svg(doc: &str, no: usize, total: usize, s: &Step, png: &str, w: u32, h: u32) -> String {
+    const PW: f64 = 297.0;
+    const PH: f64 = 210.0;
+    const M: f64 = 10.0;
+    const TABLE_W: f64 = 80.0;
+    let img_w = PW - 3.0 * M - TABLE_W;
+    let img_h = PH - 2.0 * M - 14.0;
+    let (iw, ih) = {
+        let r = (w.max(1) as f64) / (h.max(1) as f64);
+        if img_w / img_h > r { (img_h * r, img_h) } else { (img_w, img_w / r) }
+    };
+    let ix = M + (img_w - iw) / 2.0;
+    let iy = M + 14.0 + (img_h - ih) / 2.0;
+    let mut o = String::new();
+    o.push_str(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{PW}mm" height="{PH}mm" viewBox="0 0 {PW} {PH}" font-family="Microsoft YaHei, SimHei, sans-serif">"#));
+    o.push_str(&format!(r#"<rect x="0" y="0" width="{PW}" height="{PH}" fill="white"/><rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="black" stroke-width="0.5"/>"#, M / 2.0, M / 2.0, PW - M, PH - M));
+    o.push_str(&format!(r#"<text x="{M}" y="{}" font-size="6" font-weight="bold">{} {no} / {total}: {}</text>"#, M + 6.0, xml(&pla_bridge::i18n::tr("步骤", "Step")), xml(&s.label())));
+    o.push_str(&format!(r#"<text x="{}" y="{}" font-size="3" text-anchor="end" fill="dimgray">{}</text>"#, PW - M, M + 6.0, xml(doc)));
+    o.push_str(&format!(r#"<line x1="{M}" y1="{}" x2="{}" y2="{}" stroke="black" stroke-width="0.3"/>"#, M + 10.0, PW - M, M + 10.0));
+    o.push_str(&format!(r#"<image x="{ix:.2}" y="{iy:.2}" width="{iw:.2}" height="{ih:.2}" href="data:image/png;base64,{png}"/>"#));
+    // 零件表
+    let tx = PW - M - TABLE_W;
+    let mut y = M + 20.0;
+    o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="4" font-weight="bold">{}</text>"#, xml(&pla_bridge::i18n::tr("本步零件", "Parts in this step"))));
+    y += 3.0;
+    o.push_str(&format!(r#"<line x1="{tx}" y1="{y}" x2="{}" y2="{y}" stroke="black" stroke-width="0.3"/>"#, tx + TABLE_W));
+    for (n, q) in parts_of(s) {
+        y += 6.0;
+        if y > PH - 50.0 {
+            o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="3.2">…</text>"#));
+            break;
+        }
+        let name: String = n.chars().take(28).collect();
+        o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="3.2">{}</text><text x="{}" y="{y}" font-size="3.2" text-anchor="end">× {q}</text>"#, xml(&name), tx + TABLE_W));
+    }
+    // 路径 + 说明
+    y = y.max(PH - 50.0) + 6.0;
+    if !s.path.is_empty() {
+        o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="3" fill="dimgray">{} {}</text>"#, xml(&pla_bridge::i18n::tr("装入方向(反向):", "Insert along (reverse of):")), xml(&path_text(&s.path))));
+        y += 6.0;
+    }
+    for line in s.note.lines().take(6) {
+        let l: String = line.chars().take(34).collect();
+        o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="3.2">{}</text>"#, xml(&l)));
+        y += 5.0;
+    }
+    o.push_str("</svg>");
+    o
+}
+
+/// 作业指导书文件: <文档目录>/.pla/assembly/<doc>/<文档名>.assembly.pdf; 页面 SVG 在 book/ 下。
+pub fn book_dir(doc_key: &str) -> PathBuf {
+    STORE.dir(doc_key).join("book")
+}
+pub fn book_file(doc_key: &str) -> PathBuf {
+    let stem = doc_key.rsplit(['/', '\\']).next().unwrap_or("assembly");
+    let stem = stem.strip_suffix(".plasticity").unwrap_or(stem);
+    STORE.dir(doc_key).join(format!("{}.assembly.pdf", crate::snapshot::sanitize_filename(stem)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_page_has_image_and_table() {
+        let a = asm3();
+        let mut s = a.steps[2].clone();
+        s.note = "拧紧 <2Nm>".into();
+        let svg = book_page_svg("demo & co", 3, 3, &s, "AAAA", 1600, 900);
+        assert!(svg.contains(r#"width="297mm""#));
+        assert!(svg.contains("data:image/png;base64,AAAA"));
+        assert!(svg.contains("× 2"), "同名合并计数");
+        assert!(svg.contains("&lt;2Nm&gt;") && svg.contains("demo &amp; co"));
+        assert_eq!(parts_of(&s), vec![("螺钉".to_string(), 2)]);
+    }
+
+    fn seg(d: [f64; 3], x: f64) -> Seg {
+        Seg { dir: d, dist: x, src: SRC_AUTO.into() }
+    }
+
+    fn asm3() -> Assembly {
+        let mut a = Assembly::default();
+        let mut s1 = Step::new("s1".into(), vec!["1".into()], vec!["底板".into()]);
+        s1.confirmed = true;
+        let mut s2 = Step::new("s2".into(), vec!["2".into()], vec!["盖板".into()]);
+        s2.path = vec![seg([0.0, 0.0, 1.0], 50.0)];
+        s2.confirmed = true;
+        let mut s3 = Step::new("s3".into(), vec!["3".into(), "4".into()], vec!["螺钉".into(), "螺钉".into()]);
+        s3.path = vec![seg([0.0, 0.0, 1.0], 20.0), seg([1.0, 0.0, 0.0], 10.0)];
+        s3.follows = Some("s2".into());
+        s3.confirmed = true;
+        a.steps = vec![s1, s2, s3];
+        a
+    }
+
+    #[test]
+    fn offsets_follow_and_cursor() {
+        let a = asm3();
+        // 全拆开: 螺钉 = 跟随盖板 50 + 自己 (10, 0, 20)
+        assert_eq!(a.offset_of(2, 0, 1.0), ([0.0, 0.0, 50.0], [10.0, 0.0, 70.0]));
+        // 盖板装好了(光标 2): 螺钉只剩自己的
+        assert_eq!(a.offset_of(2, 2, 1.0), ([0.0; 3], [10.0, 0.0, 20.0]));
+        // 系数 0.5
+        assert_eq!(a.offset_of(1, 0, 0.5).1, [0.0, 0.0, 25.0]);
+        // 已装的步 = 零
+        assert_eq!(a.offset_of(1, 2, 1.0).1, [0.0; 3]);
+        // 虚线: 跟随偏移 → 逐段
+        assert_eq!(a.trail_of(2, 0, 1.0), vec![[0.0, 0.0, 50.0], [0.0, 0.0, 70.0], [10.0, 0.0, 70.0]]);
+    }
+
+    #[test]
+    fn show_args_shape() {
+        let a = asm3();
+        let v = show_args(&a, &ViewOpts::default());
+        let parts = v["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0]["offset"], json!([0.0, 0.0, 0.0]));
+        assert!(parts[0].get("trail").is_none(), "没有路径的步不画虚线");
+        assert_eq!(parts[2]["offset"], json!([10.0, 0.0, 70.0]));
+        assert_eq!(parts[2]["trail"][0], json!([0.0, 0.0, 50.0]));
+        assert_eq!(parts[3]["trail"], parts[2]["trail"], "同一步每个件各一条(中心到中心)");
+        // 作业指导书: 光标 1 → 第 1 步着色, 之后隐藏
+        let v = show_args(&a, &ViewOpts { cursor: 1, hide_after: true, tint_current: Some(0xff8800), ..Default::default() });
+        let parts = v["parts"].as_array().unwrap();
+        assert_eq!(parts[1]["tint"], json!(0xff8800));
+        assert_eq!(parts[2]["hide"], json!(true));
+        assert!(parts[0].get("tint").is_none());
+        // 没确定的步不画虚线; 只显示当前步
+        let mut b = asm3();
+        b.steps[1].confirmed = false;
+        assert!(show_args(&b, &ViewOpts::default())["parts"][1].get("trail").is_none());
+        b.only_current_trail = true;
+        let p = show_args(&b, &ViewOpts { cursor: 2, ..Default::default() });
+        assert!(p["parts"][2].get("trail").is_some());
+    }
+
+    #[test]
+    fn drag_merges_or_appends() {
+        let mut a = asm3();
+        // 沿最后一段(+X 10)再拖 +5 → 15, manual
+        a.apply_drag(2, [1.0, 0.0, 0.0], 5.0, 1.0);
+        assert_eq!(a.steps[2].path.len(), 2);
+        assert_eq!((a.steps[2].path[1].dist, a.steps[2].path[1].src.as_str()), (15.0, SRC_MANUAL));
+        // 反向拖过零 → 翻向
+        a.apply_drag(2, [1.0, 0.0, 0.0], -20.0, 1.0);
+        assert_eq!((a.steps[2].path[1].dir, a.steps[2].path[1].dist), ([-1.0, 0.0, 0.0], 5.0));
+        // 拖回零 → 这段删掉
+        a.apply_drag(2, [1.0, 0.0, 0.0], 5.0, 1.0);
+        assert_eq!(a.steps[2].path.len(), 1);
+        // 别的轴 → 接一段; 系数 0.5 时显示上拖 10 = 实际 20
+        a.apply_drag(2, [0.0, 1.0, 0.0], 10.0, 0.5);
+        assert_eq!(a.steps[2].path[1], Seg { dir: [0.0, 1.0, 0.0], dist: 20.0, src: SRC_MANUAL.into() });
+        assert!(a.steps[2].locked());
+        a.release(2);
+        assert!(!a.steps[2].path.iter().any(|s| s.manual()));
+    }
+
+    #[test]
+    fn step_editing_keeps_one_step_per_part() {
+        let mut a = asm3();
+        // 新建一步拿走螺钉 4 → 原步骤只剩 3
+        let i = a.add_step(vec![("4".into(), "螺钉".into())], None);
+        assert_eq!(i, 3);
+        assert_eq!(a.steps[2].items, vec!["3".to_string()]);
+        // 跟随只能指向更早的步: 把盖板挪到最后 → 螺钉的跟随失效
+        let j = a.move_step(1, false);
+        assert_eq!(j, 2);
+        assert_eq!(a.steps[1].follows, None);
+        // 删到空的步骤自动去掉
+        a.remove_item(1, "3");
+        assert!(a.steps.iter().all(|s| !s.items.is_empty()));
+        assert_eq!(a.steps.len(), 3);
+        // 存档往返
+        let t = serde_json::to_string(&a).unwrap();
+        let b: Assembly = serde_json::from_str(&t).unwrap();
+        assert_eq!(a, b);
+        // 旧 / 手写存档缺字段也能读
+        let c: Assembly = serde_json::from_str(r#"{"steps":[{"id":"s1","items":["9"],"path":[{"dir":[0,0,1],"dist":5}]}]}"#).unwrap();
+        assert_eq!((c.explode_scale, c.trails, c.steps[0].trail, c.steps[0].path[0].src.as_str()), (1.0, true, true, SRC_AUTO));
+    }
+
+    fn unit(id: &str, mn: [f64; 3], mx: [f64; 3]) -> Unit {
+        Unit { id: id.into(), name: id.into(), bbox: [mn, mx], axis: None, fastener: false, spec: String::new() }
+    }
+
+    #[test]
+    fn plan_base_cover_screws() {
+        // 底板 100×100×10, 盖板压在上面 100×100×5, 两颗 M4 螺钉从上往下穿盖板(轴 Z)
+        let base = unit("base", [0.0, 0.0, 0.0], [100.0, 100.0, 10.0]);
+        let cover = unit("cover", [0.0, 0.0, 10.0], [100.0, 100.0, 15.0]);
+        let mut s1 = unit("sc1", [8.0, 8.0, 5.0], [12.0, 12.0, 19.0]);
+        s1.fastener = true;
+        s1.axis = Some([0.0, 0.0, -1.0]);
+        s1.spec = "screw-cap M4x12".into();
+        let mut s2 = s1.clone();
+        s2.id = "sc2".into();
+        s2.bbox = [[88.0, 88.0, 5.0], [92.0, 92.0, 19.0]];
+        // 侧面一块挡板贴在 +X 面
+        let side = unit("side", [100.0, 0.0, 0.0], [105.0, 100.0, 15.0]);
+        let units = vec![base.clone(), cover, s1, s2, side];
+        let mut nid = 0;
+        let steps = plan(&units, &[], &mut nid);
+        let ids: Vec<Vec<&str>> = steps.iter().map(|s| s.items.iter().map(|x| x.as_str()).collect()).collect();
+        assert_eq!(ids[0], vec!["base"], "最大件做基座, 第一步");
+        assert!(steps[0].path.is_empty(), "基座不动");
+        let ic = ids.iter().position(|x| x == &vec!["cover"]).unwrap();
+        let is = ids.iter().position(|x| x.contains(&"sc1")).unwrap();
+        assert!(is > ic, "螺钉在它穿过的盖板之后: {ids:?}");
+        assert_eq!(ids[is], vec!["sc1", "sc2"], "同规格同方向合成一步");
+        assert_eq!(steps[ic].path[0].dir, [0.0, 0.0, 1.0], "盖板朝上拿");
+        assert_eq!(steps[is].path[0].dir, [0.0, 0.0, 1.0], "螺钉沿轴线朝外(背离所装零件)");
+        assert_eq!(steps[is].follows.as_deref(), Some(steps[ic].id.as_str()), "螺钉跟随盖板");
+        let iside = ids.iter().position(|x| x == &vec!["side"]).unwrap();
+        assert_eq!(steps[iside].path[0].dir, [1.0, 0.0, 0.0], "侧板朝外(+X)");
+        assert!(steps[iside].path[0].dist >= 5.0 + 5.0, "距离 = 尺寸 + 间隙");
+        // 保留人定的步骤: 侧板人工拖成 +Y 40, 重新规划不动它, 位置也不变
+        let mut keep_step = steps[iside].clone();
+        keep_step.path = vec![Seg { dir: [0.0, 1.0, 0.0], dist: 40.0, src: SRC_MANUAL.into() }];
+        let again = plan(&units, &[(iside, keep_step.clone())], &mut nid);
+        assert_eq!(again[iside], keep_step);
+        assert_eq!(again.len(), steps.len());
+        // 包围盒一样的两件(重叠 / 嵌套)不互相跟随
+        let a1 = unit("big", [0.0, 0.0, 0.0], [100.0, 100.0, 10.0]);
+        let b1 = unit("t1", [0.0, 0.0, 10.0], [50.0, 50.0, 60.0]);
+        let mut b2 = b1.clone();
+        b2.id = "t2".into();
+        let st = plan(&[a1, b1, b2], &[], &mut nid);
+        assert!(st.iter().all(|s| s.follows.is_none()), "{st:?}");
+    }
+
+    #[test]
+    fn units_from_scan_groups_pcba_and_fasteners() {
+        let scan = json!({ "lines": [
+            { "shape": null, "members": [
+                { "id": 11, "name": "板", "bbox": [[0, 0, 0], [10, 10, 2]], "gpath": [], "path": [] },
+                { "id": 12, "name": "芯片", "bbox": [[1, 1, 2], [3, 3, 3]], "gpath": ["5"], "path": ["主板"] },
+                { "id": 13, "name": "接插件", "bbox": [[5, 5, 2], [9, 9, 6]], "gpath": ["5"], "path": ["主板"] } ] } ] });
+        let geom = json!({ "solids": [] });
+        let u = units_from(&scan, &geom, &["5".to_string()]);
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].id, "11");
+        assert_eq!((u[1].id.as_str(), u[1].name.as_str(), u[1].bbox), ("g:5", "主板", [[1.0, 1.0, 2.0], [9.0, 9.0, 6.0]]));
+    }
+
+    #[test]
+    fn moves_and_trails_for_exports() {
+        let a = asm3();
+        let m = moves(&a, 1.0);
+        assert_eq!(m, vec![("2".into(), [0.0, 0.0, 50.0]), ("3".into(), [10.0, 0.0, 70.0]), ("4".into(), [10.0, 0.0, 70.0])]);
+        let t = trails_all(&a, 1.0);
+        assert_eq!(t.len(), 3, "有路径且确定了的步, 每个件一条");
+        assert_eq!(t[1].1.last(), Some(&[10.0, 0.0, 70.0]));
+        assert_eq!(path_text(&a.steps[2].path), "+Z 20, +X 10");
+    }
+}
