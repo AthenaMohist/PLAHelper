@@ -108,6 +108,13 @@ pub struct PnRule {
     pub prefix: String,
     pub digits: usize,
     pub categories: BTreeMap<String, String>,
+    /// 工具 / 耗材(C-9xxx)不属于某个项目, 用这个公共项目编号(用户 2026-12-18: MLX00000-C-9xxx)。
+    #[serde(default = "default_tools_project")]
+    pub tools_project: String,
+}
+
+fn default_tools_project() -> String {
+    "MLX00000".into()
 }
 
 impl Default for PnRule {
@@ -127,7 +134,7 @@ impl Default for PnRule {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        PnRule { prefix: "904".into(), digits: 3, categories: c }
+        PnRule { prefix: "904".into(), digits: 3, categories: c, tools_project: default_tools_project() }
     }
 }
 
@@ -149,6 +156,74 @@ impl PnRule {
         self.categories.insert(code, PCBA_CATEGORY.into());
         true
     }
+}
+
+/// 料号的类型字母(用户 2026-12-18, MLX40900 编号规则 + proposal):
+/// P 零件 / A 装配 / E 电子组件(PCBA) / C 标准件、外购件 / S 半成品装配(装配过程中逐站追踪) / J JIG(治具总成与治具自制件)。
+pub const PN_TYPES: [(char, &str); 6] = [
+    ('P', "Part 零件"),
+    ('A', "Assembly 装配"),
+    ('E', "Electronic assembly 电子组件"),
+    ('C', "standard Component 标准件 / 外购件"),
+    ('S', "Semi-assembly 半成品装配"),
+    ('J', "JIG 治具(总成 + 自制件)"),
+];
+
+/// 产品文档的号段(后四位的千位): 0 通用 / 1 拇指 / 2 食指 / 3 小指。
+pub const PRODUCT_SERIES: [(u32, &str); 4] = [(0, "0xxx 通用"), (1, "1xxx 拇指 Thumb"), (2, "2xxx 食指 Index"), (3, "3xxx 小指 Pinky")];
+
+/// 给料号用的文档上下文(每个文档在 BOM 里设: 项目名 / 项目编号 / 文档类型 / 号段)。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PnCtx {
+    /// 项目编号, 如 MLX40900; 旧式纯数字前缀(904)= 老规则。
+    pub project: String,
+    /// true = JIG 文档(自制件走 J, 后四位按 1xxx 塑胶 / 2xxx 金属, 同 OYM testbed BOM)。
+    pub jig: bool,
+    /// 产品文档的号段(千位, 见 PRODUCT_SERIES)。
+    pub series: u32,
+}
+
+/// 新式料号 `<项目>-<类型>-<4 位>` 拆开: (项目, 类型字母, 数字)。
+pub fn parse_typed(pn: &str) -> Option<(&str, char, u32)> {
+    let (rest, num) = pn.rsplit_once('-')?;
+    let (proj, t) = rest.rsplit_once('-')?;
+    let mut tc = t.chars();
+    let c = tc.next()?;
+    if tc.next().is_some() || proj.is_empty() || num.len() != 4 || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((proj, c, num.parse().ok()?))
+}
+
+/// 项目编号是新式的(含字母, 如 MLX40900)→ 用 `<项目>-<类型>-<4 位>`; 纯数字(904)→ 老规则。
+pub fn is_typed_project(project: &str) -> bool {
+    project.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// 按零件分类 + 文档上下文定 (类型字母, 千位号段):
+/// PCBA → E + 文档号段; 工具 / 耗材(008 / 009)→ C + 9; 其它外购(003–007)→ C + 0(标准件, 与图纸 C-000x 一致);
+/// 自制件(001 / 002 / 认不出): JIG 文档 → J + 1(塑胶)/ 2(金属); 产品文档 → P + 文档号段。
+pub fn pn_class(category: &str, pcba_code: &str, ctx: &PnCtx) -> (char, u32) {
+    match category {
+        c if c == pcba_code => ('E', ctx.series),
+        "008" | "009" => ('C', 9),
+        "003" | "004" | "005" | "006" | "007" => ('C', 0),
+        "002" if ctx.jig => ('J', 2),
+        _ if ctx.jig => ('J', 1),
+        _ => ('P', ctx.series),
+    }
+}
+
+/// 一组料号里出现不止一次的(空的不算): BOM / 零件库表格高亮用。
+pub fn duplicates<'a>(pns: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut dup = std::collections::HashSet::new();
+    for p in pns.into_iter().map(str::trim).filter(|p| !p.is_empty()) {
+        if !seen.insert(p.to_string()) {
+            dup.insert(p.to_string());
+        }
+    }
+    dup
 }
 
 /// 名字像 PCBA(电路板组件)。
@@ -263,7 +338,7 @@ pub fn import_csv(lib: &mut Library, text: &str, headers: &[(String, String)]) -
                 // 表里同一料号给了两个不同零件 → 后一个给新料号(同项目, 按名称猜类型, 猜不出用原类型码)
                 let n = pn.len().min(lib.pn_rule.prefix.len());
                 let typ = guess_category(&name, &model, &get(r, "material"), &get(r, "origin")).map(str::to_string).unwrap_or_else(|| pn.get(n..n + 3).unwrap_or("").to_string());
-                let new_pn = lib.next_pn_for(&pn[..n], &typ);
+                let new_pn = lib.auto_pn(&lib.ctx_of(&pn), &typ);
                 rep.renumbered.push((ri + 1, pn.clone(), new_pn.clone()));
                 Entry { pn: new_pn, category: typ, former: vec![pn.clone()], ..Default::default() }
             } else {
@@ -274,7 +349,7 @@ pub fn import_csv(lib: &mut Library, text: &str, headers: &[(String, String)]) -
         if !name.is_empty() {
             e.name = name;
         }
-        if e.category.is_empty() && pn.len() >= lib.pn_rule.prefix.len() + 3 {
+        if e.category.is_empty() && parse_typed(&pn).is_none() && pn.len() >= lib.pn_rule.prefix.len() + 3 {
             e.category = pn[lib.pn_rule.prefix.len()..lib.pn_rule.prefix.len() + 3].to_string();
         }
         for f in LIB_FIELDS {
@@ -425,6 +500,58 @@ impl Library {
         self.next_pn_for("", category)
     }
 
+    /// 新式: `<项目>-<类型>-<千位号段><3 位序号>` 的下一个(该项目、类型、号段里已有最大 + 1; 旧号 former 也算占用)。
+    pub fn next_typed(&self, project: &str, typ: char, series: u32) -> String {
+        let lo = series * 1000;
+        let max = self
+            .entries
+            .iter()
+            .flat_map(|e| std::iter::once(e.pn.as_str()).chain(e.former.iter().map(String::as_str)))
+            .filter_map(parse_typed)
+            .filter(|(p, t, n)| *p == project && *t == typ && *n > lo && *n < lo + 1000)
+            .map(|(_, _, n)| n)
+            .max()
+            .unwrap_or(lo);
+        format!("{project}-{typ}-{:04}", (max + 1).min(lo + 999))
+    }
+
+    /// 按文档上下文 + 分类自动给号: 新式项目编号 → next_typed(类型 / 号段见 pn_class); 老式 → next_pn_for。
+    pub fn auto_pn(&self, ctx: &PnCtx, category: &str) -> String {
+        let p = if ctx.project.trim().is_empty() { self.pn_rule.prefix.trim() } else { ctx.project.trim() };
+        if is_typed_project(p) {
+            let (t, s) = pn_class(category, &self.pn_rule.pcba_code(), ctx);
+            // 工具耗材走公共项目编号(MLX00000-C-9xxx)
+            let p = if (t, s) == ('C', 9) && !self.pn_rule.tools_project.trim().is_empty() { self.pn_rule.tools_project.trim() } else { p };
+            self.next_typed(p, t, s)
+        } else {
+            self.next_pn_for(p, category)
+        }
+    }
+
+    /// 同项目、同类型、同号段的下一个(手动挑了类型字母时用, 如 S 半成品 / A 装配)。
+    pub fn auto_pn_typed(&self, ctx: &PnCtx, typ: char) -> String {
+        let p = if ctx.project.trim().is_empty() { self.pn_rule.prefix.trim() } else { ctx.project.trim() };
+        let s = match typ {
+            'J' | 'C' => 0,
+            _ => ctx.series,
+        };
+        self.next_typed(p, typ, s)
+    }
+
+    /// 从已有料号反推它的上下文(改分类 / 导入重复号时按同项目重新给号)。
+    pub fn ctx_of(&self, pn: &str) -> PnCtx {
+        match parse_typed(pn) {
+            // 公共工具号(MLX00000)不是项目: 改分类时回到默认项目编号
+            Some((p, t, n)) => PnCtx { project: if p == self.pn_rule.tools_project { self.pn_rule.prefix.clone() } else { p.to_string() }, jig: t == 'J', series: if matches!(t, 'P' | 'A' | 'E' | 'S') { n / 1000 } else { 0 } },
+            None => PnCtx { project: pn.get(..pn.len().min(self.pn_rule.prefix.len())).unwrap_or("").to_string(), ..Default::default() },
+        }
+    }
+
+    /// 库里重复的料号(同一个号挂在两条上; 含"现料号 = 别条的旧号"不算)。
+    pub fn duplicate_pns(&self) -> std::collections::HashSet<String> {
+        duplicates(self.entries.iter().map(|e| e.pn.as_str()))
+    }
+
     /// 建议链接: 零件 key 精确命中 > 标准件规格相同 > 名字等于别名 / 采购名 > 名字互相包含。返回料号。
     /// 规格认出来了但库里没有同规格 → 不再按名字猜(名字像、规格不同 = 不同物料, 如改了长度的螺钉)。
     pub fn suggest(&self, name: &str, key: &str, spec: Option<&str>) -> Option<String> {
@@ -466,8 +593,12 @@ impl Library {
             self.find_mut(pn)?.category = category.to_string();
             return None;
         }
-        let n = pn.len().min(self.pn_rule.prefix.len());
-        let new_pn = self.next_pn_for(&pn[..n], category);
+        let new_pn = self.auto_pn(&self.ctx_of(pn), category);
+        if parse_typed(pn).zip(parse_typed(&new_pn)).is_some_and(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 / 1000 == b.2 / 1000) {
+            // 新式料号: 类型字母和号段都没变(如 003 → 004 都是 C-0xxx)→ 只改分类, 不换号
+            self.find_mut(pn)?.category = category.to_string();
+            return None;
+        }
         let e = self.find_mut(pn)?;
         e.former.push(pn.to_string());
         e.pn = new_pn.clone();
@@ -661,6 +792,165 @@ mod tests {
         assert_eq!((rep2.added.len(), rep2.updated.len(), rep2.renumbered.len()), (0, 6, 0), "{rep2:?}");
         assert_eq!(lib.entries.len(), 6);
         assert_eq!(lib.find("904004002").unwrap().suppliers.len(), 1);
+    }
+
+    /// 一次性迁移(用户 2026-12-18): 904CCCNNN → MLX40900-T-NNNN。
+    /// 001 → J-1NNN / 002 → J-2NNN(JIG 自制件, 后三位不变); 008 / 009 → C-9NNN(后三位取原 904009 号); 003–007 → C-0009 起(按原 904009 号排);
+    /// 再按 PLA_MIGRATE_ADD 的 CSV(pn,name,category,model,material,origin,unit,pcs_unit,notes; pn = 具体号 或 C0 / J1 = 该号段下一个)加条目;
+    /// 最后给标准件库(没料号的)按分类 + key 顺序给 C-0xxx, 旧 sku key 进 former。映射表写到 PLA_MIGRATE_MAP。
+    /// PLA_LIB_DIR=<dir> PLA_MIGRATE_ADD=<csv> PLA_MIGRATE_MAP=<csv> cargo test -p pla-ui --release --lib migrate_mlx40900 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn migrate_mlx40900() {
+        let Ok(dir) = std::env::var("PLA_LIB_DIR") else { return };
+        let dir = PathBuf::from(dir);
+        let mut lib = load_in(&dir);
+        const P: &str = "MLX40900";
+        let mut map: Vec<(String, String, String, String)> = Vec::new();
+        let orig9 = |e: &Entry| e.former.iter().find(|f| f.starts_with("904009")).cloned().unwrap_or_else(|| e.pn.clone());
+        let old_pns: Vec<String> = lib.entries.iter().filter(|e| e.pn.starts_with("904")).map(|e| e.pn.clone()).collect();
+        // 旧号互相占用的 former(如 904001018 既是 tip CF10 的现号又记在一颗螺钉的旧号里)→ 去掉, 免得旧号认错条目
+        for e in lib.entries.iter_mut() {
+            let me = e.pn.clone();
+            e.former.retain(|f| f == &me || !old_pns.contains(f));
+        }
+        let mut buy: Vec<usize> = Vec::new();
+        for i in 0..lib.entries.len() {
+            let e = &lib.entries[i];
+            if !e.pn.starts_with("904") {
+                continue;
+            }
+            let ser = &e.pn[e.pn.len() - 3..];
+            let new = match e.category.as_str() {
+                "001" => format!("{P}-J-1{ser}"),
+                "002" => format!("{P}-J-2{ser}"),
+                "008" | "009" => {
+                    let o = orig9(e);
+                    format!("{P}-C-9{}", &o[o.len() - 3..])
+                }
+                _ => {
+                    buy.push(i);
+                    continue;
+                }
+            };
+            map.push((e.pn.clone(), new.clone(), e.name.clone(), e.fields.get("model").cloned().unwrap_or_default()));
+            let e = &mut lib.entries[i];
+            e.former.insert(0, std::mem::replace(&mut e.pn, new));
+        }
+        buy.sort_by_key(|&i| {
+            let e = &lib.entries[i];
+            let o = orig9(e);
+            (if o.starts_with("904009") { o[6..].to_string() } else { "999".into() }, e.pn.clone())
+        });
+        for (n, i) in buy.into_iter().enumerate() {
+            let new = format!("{P}-C-{:04}", 9 + n);
+            let e = &mut lib.entries[i];
+            map.push((e.pn.clone(), new.clone(), e.name.clone(), e.fields.get("model").cloned().unwrap_or_default()));
+            e.former.insert(0, std::mem::replace(&mut e.pn, new));
+        }
+        // 新条目(产品三张装配图的 BOM + JIG 总成 + firmware JIG 的件)
+        if let Ok(add) = std::env::var("PLA_MIGRATE_ADD") {
+            let rows = parse_csv(&std::fs::read_to_string(add).unwrap());
+            for r in rows.iter().skip(1).filter(|r| r.len() >= 2 && !r[1].trim().is_empty()) {
+                let g = |i: usize| r.get(i).map(|s| s.trim().to_string()).unwrap_or_default();
+                let pn = match g(0).as_str() {
+                    "C0" => lib.next_typed(P, 'C', 0),
+                    "J1" => lib.next_typed(P, 'J', 1),
+                    p => p.to_string(),
+                };
+                assert!(lib.find_any(&pn).is_none(), "{pn} already taken");
+                let mut e = Entry { pn: pn.clone(), name: g(1), category: g(2), notes: g(8), ..Default::default() };
+                for (k, i) in [("model", 3), ("material", 4), ("origin", 5), ("unit", 6), ("pcs_unit", 7)] {
+                    if !g(i).is_empty() {
+                        e.fields.insert(k.into(), g(i));
+                    }
+                }
+                map.push((String::new(), pn, e.name.clone(), g(3)));
+                lib.upsert(e);
+            }
+        }
+        // 标准件库(还没料号的)
+        let mut std_idx: Vec<usize> = (0..lib.entries.len()).filter(|&i| lib.entries[i].pn.is_empty()).collect();
+        std_idx.sort_by_key(|&i| (lib.entries[i].category.clone(), lib.entries[i].key()));
+        for i in std_idx {
+            let new = lib.next_typed(P, 'C', 0);
+            let e = &mut lib.entries[i];
+            let old = e.key();
+            map.push((old.clone(), new.clone(), e.name.clone(), e.fields.get("model").cloned().unwrap_or_default()));
+            e.former.insert(0, old);
+            e.pn = new;
+        }
+        lib.pn_rule.prefix = P.into();
+        lib.entries.sort_by_key(|a| (a.pn.is_empty(), a.key()));
+        let dups = lib.duplicate_pns();
+        assert!(dups.is_empty(), "duplicates: {dups:?}");
+        save_in(&dir, &lib).unwrap();
+        if let Ok(out) = std::env::var("PLA_MIGRATE_MAP") {
+            let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            let body: String = map.iter().map(|(o, n, nm, m)| format!("{},{},{},{}\r\n", q(o), q(n), q(nm), q(m))).collect();
+            std::fs::write(out, format!("\u{feff}old,new,name,model\r\n{body}")).unwrap();
+        }
+        println!("entries {} · mapped {}", lib.entries.len(), map.len());
+    }
+
+    /// 一次性(用户 2026-12-18): 工具耗材 <项目>-C-9xxx → MLX00000-C-9xxx(后四位不变, 旧号进 former)。
+    /// PLA_LIB_DIR=<dir> PLA_MIGRATE_MAP=<csv> cargo test -p pla-ui --release --lib retag_tools_mlx00000 -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn retag_tools_mlx00000() {
+        let Ok(dir) = std::env::var("PLA_LIB_DIR") else { return };
+        let dir = PathBuf::from(dir);
+        let mut lib = load_in(&dir);
+        let tp = lib.pn_rule.tools_project.clone();
+        let mut map = String::from("\u{feff}old,new,name\r\n");
+        for e in lib.entries.iter_mut() {
+            let Some((p, 'C', n)) = parse_typed(&e.pn) else { continue };
+            if p == tp || n / 1000 != 9 {
+                continue;
+            }
+            let new = format!("{tp}-C-{n:04}");
+            map.push_str(&format!("{},{},\"{}\"\r\n", e.pn, new, e.name.replace('"', "\"\"")));
+            e.former.insert(0, std::mem::replace(&mut e.pn, new));
+        }
+        lib.entries.sort_by_key(|a| (a.pn.is_empty(), a.key()));
+        assert!(lib.duplicate_pns().is_empty());
+        save_in(&dir, &lib).unwrap();
+        if let Ok(out) = std::env::var("PLA_MIGRATE_MAP") {
+            std::fs::write(out, &map).unwrap();
+        }
+        print!("{map}");
+    }
+
+    #[test]
+    fn typed_pn_rule_mlx() {
+        let mut lib = Library::default();
+        let add = |lib: &mut Library, pn: &str, cat: &str| lib.upsert(Entry { pn: pn.into(), category: cat.into(), ..Default::default() });
+        for (pn, c) in [("MLX40900-P-2001", "001"), ("MLX40900-P-2004", "001"), ("MLX40900-C-0008", "004"), ("MLX40900-E-2002", "010"), ("MLX40900-J-1019", "001"), ("MLX00000-C-9041", "009")] {
+            add(&mut lib, pn, c);
+        }
+        assert_eq!(parse_typed("MLX40900-P-2004"), Some(("MLX40900", 'P', 2004)));
+        assert_eq!(parse_typed("904001001"), None);
+        let index = PnCtx { project: "MLX40900".into(), jig: false, series: 2 };
+        let jig = PnCtx { project: "MLX40900".into(), jig: true, series: 0 };
+        assert_eq!(lib.auto_pn(&index, "001"), "MLX40900-P-2005");
+        assert_eq!(lib.auto_pn(&index, "010"), "MLX40900-E-2003");
+        assert_eq!(lib.auto_pn(&index, "004"), "MLX40900-C-0009");
+        assert_eq!(lib.auto_pn(&index, "009"), "MLX00000-C-9042");
+        assert_eq!(lib.auto_pn(&jig, "008"), "MLX00000-C-9042");
+        assert_eq!(lib.auto_pn(&PnCtx { series: 1, ..index.clone() }, "001"), "MLX40900-P-1001");
+        assert_eq!(lib.auto_pn(&jig, "001"), "MLX40900-J-1020");
+        assert_eq!(lib.auto_pn(&jig, "002"), "MLX40900-J-2001");
+        assert_eq!(lib.auto_pn(&jig, "005"), "MLX40900-C-0009");
+        assert_eq!(lib.auto_pn_typed(&index, 'S'), "MLX40900-S-2001");
+        assert_eq!(lib.auto_pn_typed(&jig, 'J'), "MLX40900-J-0001");
+        // 老式项目编号照旧
+        assert_eq!(lib.auto_pn(&PnCtx { project: "904".into(), ..Default::default() }, "001"), "904001001");
+        // 改分类: 同类型同号段只改分类; 跨号段换号, 旧号进 former 且不再被分配
+        assert_eq!(lib.reclassify("MLX40900-C-0008", "005"), None);
+        assert_eq!(lib.reclassify("MLX40900-J-1019", "002").as_deref(), Some("MLX40900-J-2001"));
+        assert_eq!(lib.auto_pn(&jig, "001"), "MLX40900-J-1020");
+        assert_eq!(lib.ctx_of("MLX40900-P-3002").series, 3);
+        assert!(duplicates(["A", "B", "A", ""]).contains("A") && duplicates(["A", "B"]).is_empty());
     }
 
     #[test]

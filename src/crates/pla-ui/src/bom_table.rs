@@ -223,9 +223,18 @@ pub struct Edits {
     /// B4: 行(零件 key / "manual:<id>")→ 零件库料号。
     #[serde(default)]
     pub links: BTreeMap<String, String>,
-    /// 本文档的项目编号(料号前三位, 如 904 = OYM); 空 = 零件库规则里的默认前缀。
+    /// 本文档的项目编号(新式 MLX40900 → 料号 MLX40900-P-2001; 老式三位数字 904); 空 = 零件库规则里的默认前缀。
     #[serde(default)]
     pub project: String,
+    /// 项目名(如 OYM; 用户 2026-12-18: 打开文档先填项目名 + 项目编号)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    /// 文档类型: "jig" = 治具(自制件走 J-1xxx 塑胶 / J-2xxx 金属); 其它 = 产品。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doc_kind: String,
+    /// 产品文档的号段(千位): 0 通用 / 1 拇指 / 2 食指 / 3 小指。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub series: u32,
     /// 标成 PCBA 的组(组 id; 2026-12-16 早先的版本存的是组名, 照样认): 整组算一个零件(一行, key = GROUP_KEY + 组 id, 可链接料号),
     /// 组里的零件不再单列, 出图当外购。按 id 认 → 组改名后标记跟着走, 名称显示现在的组名。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -233,6 +242,17 @@ pub struct Edits {
     /// PCBA 组 id → 最近一次见到的组名(组不在当前范围时显示用)。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pcba_names: BTreeMap<String, String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Edits {
+    /// 自动给料号用的上下文。
+    pub fn pn_ctx(&self) -> crate::parts_lib::PnCtx {
+        crate::parts_lib::PnCtx { project: self.project.clone(), jig: self.doc_kind == "jig", series: self.series }
+    }
 }
 
 /// 整组算一个零件的行 key 前缀(PCBA)。

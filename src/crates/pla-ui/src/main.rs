@@ -202,6 +202,16 @@ struct PlaApp {
     bom_tpl_err: Option<String>,
     bom_edits: pla_ui::bom_table::Edits,
     bom_edits_doc: String,
+    /// 项目设置表单的输入(用户 2026-12-18: 打开文档先填项目名 + 项目编号, 之后按零件类型自动给料号)。
+    proj_buf: ProjBuf,
+    /// 本次会话里点了「稍后」的文档(不再自动弹)。
+    proj_skip: std::collections::HashSet<String>,
+    /// 未保存的新文档(untitled)填的项目: 文档第一次存盘、有了自己的 .pla 后写进它的 BOM 存档。
+    proj_pending: Option<ProjBuf>,
+    /// 零件库标签里点了「修改项目…」。
+    proj_edit: bool,
+    /// 「链接建议料号」确认表: (勾选, 行 key, 模型里的名字, 建议的库 key)。
+    lib_suggest_plan: Option<Vec<(bool, String, String, String)>>,
     bom_cell_buf: std::collections::HashMap<String, String>,
     /// BOM 多选(行 key)/ 上次点的行号(Shift 连选)/ 批量改的列 id 与值(用户 2026-12-15: BOM 里不能批量改)。
     bom_sel: std::collections::BTreeSet<String>,
@@ -2514,6 +2524,58 @@ thread_local! {
 /// R8b: 通用删除确认弹层 — 覆盖在面板视口顶部居中(egui::Area + 新 layer)。
 /// 不占内容流空间(行内确认条会被 auto_shrink 滚动区推出可视区, 实测不可见)。
 /// 返回 Some(true)=确认, Some(false)=取消, None=仍在展示。
+/// 文档的项目设置(项目名 / 项目编号 / 文档类型 / 号段), 料号自动生成用。最近用过的存在 prefs("pn_projects")。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProjBuf {
+    name: String,
+    code: String,
+    jig: bool,
+    series: u32,
+}
+
+const PN_PROJECTS_KEY: &str = "pn_projects";
+
+impl ProjBuf {
+    fn from_edits(e: &pla_ui::bom_table::Edits) -> Self {
+        ProjBuf { name: e.project_name.clone(), code: e.project.clone(), jig: e.doc_kind == "jig", series: e.series }
+    }
+
+    fn apply(&self, e: &mut pla_ui::bom_table::Edits) {
+        e.project_name = self.name.trim().to_string();
+        e.project = self.code.trim().to_string();
+        e.doc_kind = if self.jig { "jig".into() } else { String::new() };
+        e.series = if self.jig { 0 } else { self.series };
+    }
+
+    /// 最近用过的项目(新的在前): (项目名, 项目编号)。
+    fn recent() -> Vec<(String, String)> {
+        pla_ui::prefs::load_value(PN_PROJECTS_KEY)
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["code"].as_str()?.to_string())))
+            .collect()
+    }
+
+    /// 预填: 最近用过的项目(文档类型 / 号段回到默认)。
+    fn last_used() -> Self {
+        Self::recent().into_iter().next().map(|(name, code)| ProjBuf { name, code, ..Default::default() }).unwrap_or_default()
+    }
+
+    fn remember(&self) {
+        let mut v = Self::recent();
+        v.retain(|(_, c)| c != self.code.trim());
+        v.insert(0, (self.name.trim().to_string(), self.code.trim().to_string()));
+        v.truncate(8);
+        let _ = pla_ui::prefs::save_value(PN_PROJECTS_KEY, serde_json::json!(v.iter().map(|(n, c)| serde_json::json!({ "name": n, "code": c })).collect::<Vec<_>>()));
+    }
+}
+
+/// 重复料号的输入框: 红色描边(egui 0.29 的 TextEdit 不能改底色)。
+fn mark_dup(ui: &egui::Ui, r: &egui::Response) {
+    ui.painter().rect_stroke(r.rect.expand(1.0), egui::Rounding::same(3.0), egui::Stroke::new(1.5_f32, COL_RED));
+}
+
 fn confirm_popup(
     ctx: &egui::Context,
     id: &str,
@@ -2675,6 +2737,11 @@ impl PlaApp {
             bom_tpl_err: None,
             bom_edits: Default::default(),
             bom_edits_doc: String::new(),
+            proj_buf: ProjBuf::last_used(),
+            proj_skip: Default::default(),
+            proj_pending: None,
+            proj_edit: false,
+            lib_suggest_plan: None,
             bom_cell_buf: Default::default(),
             bom_sel: Default::default(),
             save_ask: None,
@@ -4373,9 +4440,96 @@ impl PlaApp {
         }
     }
 
-    /// B3: 本文档的编辑按需载入; 模板列表 / 当前模板每秒查一次修改时间, 改了重读(读错保留上一次能用的)。
-    fn bom_template_tick(&mut self) {
-        // 外部(pla-mcp 的 bom_edit / suppliers)改了存档 → 重读(按修改时间, 每秒最多查一次)
+    /// 每帧: 已连上 Plasticity、当前文档还没设项目编号、这次会话没点「稍后」→ 打开生产窗口, 顶部要求先填项目。
+    fn proj_check(&mut self) {
+        if self.snap_target.is_none() {
+            return;
+        }
+        self.bom_edits_sync();
+        if self.bom_edits.project.trim().is_empty() && !self.proj_skip.contains(&self.doc_key) && !self.show_bom {
+            self.show_bom = true;
+        }
+    }
+
+    /// 项目设置表单。返回 Some(true) = 确定, Some(false) = 稍后 / 取消。
+    fn proj_form(&mut self, ui: &mut egui::Ui, first: bool) -> Option<bool> {
+        let mut out = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new(if first { tr("先设置本文档的项目(料号按它自动生成)", "Set this document's project first (part numbers are generated from it)") } else { tr("本文档的项目", "This document's project") }).strong());
+            let recent = ProjBuf::recent();
+            let b = &mut self.proj_buf;
+            egui::Grid::new("proj-form").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.label(egui::RichText::new(tr("项目名", "Project name")).color(COL_MUTED));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut b.name).hint_text("OYM").desired_width(120.0));
+                    if !recent.is_empty() {
+                        egui::ComboBox::from_id_salt("proj-recent").width(150.0).selected_text(tr("最近的项目…", "Recent…")).show_ui(ui, |ui| {
+                            for (n, c) in &recent {
+                                if ui.selectable_label(false, format!("{n}  {c}")).clicked() {
+                                    b.name = n.clone();
+                                    b.code = c.clone();
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.end_row();
+                ui.label(egui::RichText::new(tr("项目编号", "Project code")).color(COL_MUTED));
+                ui.add(egui::TextEdit::singleline(&mut b.code).hint_text("MLX40900").desired_width(120.0)).on_hover_text(tr("料号 = 项目编号-类型-4 位, 如 MLX40900-P-2001; 三位数字(904)= 老规则", "Part no. = code-type-4 digits, e.g. MLX40900-P-2001; a 3-digit code (904) keeps the old rule"));
+                ui.end_row();
+                ui.label(egui::RichText::new(tr("文档类型", "Document type")).color(COL_MUTED));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut b.jig, false, tr("产品", "Product"));
+                    ui.radio_value(&mut b.jig, true, tr("JIG 治具", "JIG / fixture"));
+                });
+                ui.end_row();
+                if !b.jig {
+                    ui.label(egui::RichText::new(tr("号段", "Number block")).color(COL_MUTED));
+                    egui::ComboBox::from_id_salt("proj-series").width(150.0).selected_text(pla_ui::parts_lib::PRODUCT_SERIES.iter().find(|s| s.0 == b.series).map(|s| s.1.to_string()).unwrap_or(format!("{}xxx", b.series))).show_ui(ui, |ui| {
+                        for (n, l) in pla_ui::parts_lib::PRODUCT_SERIES {
+                            ui.selectable_value(&mut b.series, n, l);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            let tools_p = self.lib.pn_rule.tools_project.clone();
+            let ex = |t: char, s: u32| format!("{}-{t}-{s}001", if (t, s) == ('C', 9) { tools_p.as_str() } else if b.code.trim().is_empty() { "MLX40900" } else { b.code.trim() });
+            let hint = if b.jig {
+                t!("自制件 {} 塑胶 / {} 金属 · 外购件 {} · 工具耗材 {} · 治具总成 {}", "Made parts {} plastic / {} metal · bought {} · tools & consumables {} · jig assembly {}", ex('J', 1), ex('J', 2), ex('C', 0), ex('C', 9), ex('J', 0))
+            } else {
+                t!("零件 {} · 装配 {} · 半成品 {} · PCBA {} · 标准件 {}", "Part {} · assembly {} · semi-assembly {} · PCBA {} · standard part {}", ex('P', b.series), ex('A', b.series), ex('S', b.series), ex('E', b.series), ex('C', 0))
+            };
+            ui.label(egui::RichText::new(hint).size(11.0).color(COL_MUTED));
+            ui.horizontal(|ui| {
+                let ok = !b.code.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(egui::RichText::new(tr("确定", "OK")).strong())).clicked() {
+                    out = Some(true);
+                }
+                if ui.button(if first { tr("稍后", "Later") } else { tr("取消", "Cancel") }).clicked() {
+                    out = Some(false);
+                }
+            });
+        });
+        if out == Some(true) {
+            let b = self.proj_buf.clone();
+            b.apply(&mut self.bom_edits);
+            b.remember();
+            if self.doc_key == "untitled" {
+                // 还没存盘的新文档: 存盘后(文档名变了)写进它自己的存档
+                self.proj_pending = Some(b);
+            } else {
+                self.bom_edits_save();
+            }
+            self.bom_cell_buf.clear();
+        } else if out == Some(false) && first {
+            self.proj_skip.insert(self.doc_key.clone());
+        }
+        out
+    }
+
+    /// 本文档的 BOM 编辑存档: 外部改了重读, 换文档重读(未存盘新文档填的项目 → 写进存盘后的文档)。
+    fn bom_edits_sync(&mut self) {
         if self.bom_edits_doc == self.doc_key && self.bom_ext_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             self.bom_ext_checked = Some(Instant::now());
             let m = pla_ui::bom_table::edits_mtime(&self.doc_key);
@@ -4394,14 +4548,35 @@ impl PlaApp {
             self.suppliers_mtime = sm;
         }
         if self.bom_edits_doc != self.doc_key {
+            let was_untitled = self.bom_edits_doc == "untitled";
             self.bom_edits_doc = self.doc_key.clone();
             self.bom_edits = pla_ui::bom_table::load_edits(&self.doc_key);
             self.bom_cell_buf.clear();
+            if self.doc_key == "untitled" {
+                if let Some(p) = &self.proj_pending {
+                    p.apply(&mut self.bom_edits);
+                }
+            } else if let Some(p) = self.proj_pending.take().filter(|_| was_untitled) {
+                if self.bom_edits.project.trim().is_empty() {
+                    p.apply(&mut self.bom_edits);
+                    self.bom_edits_save();
+                }
+            }
+            self.proj_buf = if self.bom_edits.project.trim().is_empty() { ProjBuf::last_used() } else { ProjBuf::from_edits(&self.bom_edits) };
             if !self.bom_edits.template.is_empty() {
                 self.bom_tpl_name = self.bom_edits.template.clone();
                 self.bom_tpl_mtime = None;
             }
         }
+    }
+
+    /// B3: 本文档的编辑按需载入; 模板列表 / 当前模板每秒查一次修改时间, 改了重读(读错保留上一次能用的)。
+    fn bom_template_tick(&mut self) {
+        self.bom_edits_sync();
+        self.bom_template_files_tick();
+    }
+
+    fn bom_template_files_tick(&mut self) {
         if self.bom_tpl_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return;
         }
@@ -4495,7 +4670,7 @@ impl PlaApp {
         let mut tmp = self.lib.clone();
         let mut out = Vec::new();
         for (r, mn) in self.lib_unlinked_rows() {
-            let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.project, &self.bom_tpl, &r, &mn);
+            let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.pn_ctx(), &self.bom_tpl, &r, &mn);
             tmp.upsert(en.clone());
             out.push((true, en, r.key.clone()));
         }
@@ -4510,6 +4685,9 @@ impl PlaApp {
         let has = |id: &str| field_cols.iter().any(|c| c.id == id);
         ui.label(egui::RichText::new(t!("{} 个新零件(按名称 / 型号 / 材料推荐了类型、料号和供应商; 改好后存入)", "{} new part(s) (type, part number and supplier suggested from name / model / material; adjust, then save)", plan.len())).strong());
         let (mut save, mut cancel, mut detail) = (false, false, None::<usize>);
+        // 重复: 建议表里互相重复, 或库里已有(现号 / 旧号)
+        let dups = pla_ui::parts_lib::duplicates(plan.iter().filter(|p| p.0).map(|p| p.1.pn.as_str()));
+        let taken: std::collections::HashSet<String> = plan.iter().filter(|p| self.lib.find_any(p.1.pn.trim()).is_some()).map(|p| p.1.pn.trim().to_string()).collect();
         egui::ScrollArea::both().id_salt("lib-scan").max_height(460.0).show(ui, |ui| {
             egui::Grid::new("lib-scan-g").striped(true).spacing([6.0, 3.0]).show(ui, |ui| {
                 for h in ["", tr("料号", "Part no."), tr("名称", "Name"), tr("类型", "Type"), tr("材料", "Material"), tr("型号", "Model"), tr("供应商", "Supplier"), ""] {
@@ -4518,7 +4696,16 @@ impl PlaApp {
                 ui.end_row();
                 for (i, (on, e, _)) in plan.iter_mut().enumerate() {
                     ui.checkbox(on, "");
-                    ui.add(egui::TextEdit::singleline(&mut e.pn).desired_width(90.0));
+                    let bad = dups.contains(e.pn.trim()) || taken.contains(e.pn.trim());
+                    let mut te = egui::TextEdit::singleline(&mut e.pn).desired_width(130.0);
+                    if bad {
+                        te = te.text_color(COL_RED);
+                    }
+                    let r = ui.add(te);
+                    if bad {
+                        mark_dup(ui, &r);
+                        r.on_hover_text(tr("重复料号(存入时会自动换成下一个空号)", "Duplicate part number (it gets the next free number when saved)"));
+                    }
                     ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(150.0));
                     let before = e.category.clone();
                     egui::ComboBox::from_id_salt(("lib-scan-c", i)).width(120.0).selected_text(cats.iter().find(|c| c.0 == e.category).map(|c| format!("{} {}", c.0, c.1)).unwrap_or(e.category.clone())).show_ui(ui, |ui| {
@@ -4589,6 +4776,47 @@ impl PlaApp {
         self.bom_edits_save();
         self.bom_cell_buf.clear();
         self.set_notice((false, t!("已存入零件库 {n} 个, 并链接到 BOM", "Saved {n} part(s) to the library and linked them in the BOM")));
+    }
+
+    /// 「链接建议料号」确认表: 勾选 → 写进本文档的 links。
+    fn lib_suggest_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(mut plan) = self.lib_suggest_plan.take() else { return };
+        ui.label(egui::RichText::new(t!("{} 个零件在库里有匹配(取消勾选不对的)", "{} part(s) match a library entry (untick wrong ones)", plan.len())).strong());
+        let (mut apply, mut cancel) = (false, false);
+        egui::ScrollArea::vertical().id_salt("lib-sugg").max_height(460.0).show(ui, |ui| {
+            egui::Grid::new("lib-sugg-g").striped(true).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in ["", tr("模型里的名字", "Name in model"), tr("料号", "Part no."), tr("库里的名称 / 型号", "Library name / model")] {
+                    ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.5));
+                }
+                ui.end_row();
+                for (on, _, mn, k) in plan.iter_mut() {
+                    ui.checkbox(on, "");
+                    ui.label(mn.as_str());
+                    let e = self.lib.find(k);
+                    ui.label(egui::RichText::new(e.map(|e| e.pn.clone()).filter(|p| !p.is_empty()).unwrap_or(k.clone())).color(COL_ACCENT));
+                    ui.label(e.map(|e| format!("{}  {}", e.name, e.fields.get("model").cloned().unwrap_or_default())).unwrap_or_default());
+                    ui.end_row();
+                }
+            });
+        });
+        let n_on = plan.iter().filter(|p| p.0).count();
+        ui.horizontal(|ui| {
+            apply = ui.add_enabled(n_on > 0, egui::Button::new(egui::RichText::new(t!("链接勾选的 {n_on} 个", "Link {n_on} ticked")).strong())).clicked();
+            cancel = ui.button(tr("取消", "Cancel")).clicked();
+        });
+        if cancel {
+            return;
+        }
+        if !apply {
+            self.lib_suggest_plan = Some(plan);
+            return;
+        }
+        for (_, key, _, k) in plan.into_iter().filter(|p| p.0) {
+            self.bom_edits.links.insert(key, k);
+        }
+        self.bom_edits_save();
+        self.bom_cell_buf.clear();
+        self.set_notice((false, t!("已链接 {n_on} 个零件", "Linked {n_on} part(s)")));
     }
 
     /// B4: 从 CSV 导入零件库, 报告写进 lib_import_report。
@@ -4697,7 +4925,20 @@ impl PlaApp {
             self.lib_scan_ui(ui, &field_cols);
             return;
         }
+        if self.lib_suggest_plan.is_some() {
+            self.lib_suggest_ui(ui);
+            return;
+        }
         ui.horizontal(|ui| {
+            // 已在库里的零件(按名称 / 别名 / 规格认出来)→ 先链接, 不重复建条目
+            let sugg: Vec<(bool, String, String, String)> = self.lib_unlinked_rows().into_iter().filter_map(|(r, mn)| r.suggest.clone().map(|s| (true, r.key.clone(), if mn.is_empty() { r.key.clone() } else { mn }, s))).collect();
+            if ui
+                .add_enabled(!sugg.is_empty(), egui::Button::new(t!("链接建议料号({})", "Link suggested ({})", sugg.len())))
+                .on_hover_text(tr("BOM 里没链接、但库里已有同名 / 同规格条目的零件: 看过后一起链接(料号从库里带出)", "BOM rows not linked yet whose name / spec matches a library entry: review, then link them together (the part number comes from the library)"))
+                .clicked()
+            {
+                self.lib_suggest_plan = Some(sugg);
+            }
             let unlinked = self.lib_unlinked_rows().len();
             if ui
                 .add_enabled(unlinked > 0, egui::Button::new(egui::RichText::new(t!("扫描新零件({unlinked})", "Scan new parts ({unlinked})")).strong()))
@@ -4708,8 +4949,9 @@ impl PlaApp {
             }
             ui.add(egui::TextEdit::singleline(&mut self.lib_search).hint_text(tr("搜索料号 / 名称 / 型号…", "Search part number / name / model…")).desired_width(220.0));
             if ui.button(tr("＋ 新建", "+ New")).clicked() {
-                let pn = self.lib.next_pn_for(&self.bom_edits.project, "009");
-                self.lib_edit = Some(pla_ui::parts_lib::Entry { pn, category: "009".into(), ..Default::default() });
+                let cat = "001";
+                let pn = self.lib.auto_pn(&self.bom_edits.pn_ctx(), cat);
+                self.lib_edit = Some(pla_ui::parts_lib::Entry { pn, category: cat.into(), ..Default::default() });
                 self.lib_edit_orig = None;
                 self.lib_edit_aliases.clear();
             }
@@ -4732,18 +4974,42 @@ impl PlaApp {
                 let _ = std::process::Command::new("explorer").arg(&d).spawn();
             }
         });
-        // 本文档项目编号(料号前三位) + 分类表说明
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tr("本文档项目编号", "Project code (this doc)")).color(COL_MUTED));
-            let mut p = self.bom_edits.project.clone();
-            let hint = self.lib.pn_rule.prefix.clone();
-            if ui.add(egui::TextEdit::singleline(&mut p).hint_text(hint).desired_width(50.0)).on_hover_text(tr("料号前三位, 如 904 = OYM; 空 = 默认前缀", "First three digits of part numbers, e.g. 904 = OYM; empty = default prefix")).changed() {
-                self.bom_edits.project = p.trim().to_string();
-                self.bom_edits_save();
+        // 本文档项目(项目名 / 编号 / 文档类型 / 号段) + 料号规则说明
+        if self.proj_edit {
+            if self.proj_form(ui, false).is_some() {
+                self.proj_edit = false;
             }
-            let cats: String = self.lib.pn_rule.categories.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("\n");
-            ui.label(egui::RichText::new(tr("料号 = 项目 + 类型 + 序号 ⓘ", "Part no. = project + type + serial ⓘ")).size(11.0).color(COL_MUTED)).on_hover_text(cats);
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(tr("本文档项目", "Project (this doc)")).color(COL_MUTED));
+                let e = &self.bom_edits;
+                let kind = if e.doc_kind == "jig" {
+                    tr("JIG 治具", "JIG").to_string()
+                } else {
+                    pla_ui::parts_lib::PRODUCT_SERIES.iter().find(|s| s.0 == e.series).map(|s| t!("产品 · {}", "Product · {}", s.1)).unwrap_or_default()
+                };
+                let shown = if e.project.is_empty() { tr("(未设置)", "(not set)").to_string() } else { format!("{} {} · {kind}", e.project_name, e.project) };
+                ui.label(egui::RichText::new(shown).strong());
+                if ui.small_button(tr("修改项目…", "Change…")).clicked() {
+                    self.proj_buf = if self.bom_edits.project.is_empty() { ProjBuf::last_used() } else { ProjBuf::from_edits(&self.bom_edits) };
+                    self.proj_edit = true;
+                }
+                let types: String = pla_ui::parts_lib::PN_TYPES.iter().map(|(c, d)| format!("{c}  {d}")).collect::<Vec<_>>().join("\n");
+                let cats: String = self.lib.pn_rule.categories.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("\n");
+                let tp = self.lib.pn_rule.tools_project.clone();
+                let tip = t!(
+                    "料号 = 项目编号-类型-4 位(如 MLX40900-P-2001)\n\n类型:\n{types}\n\n后四位: 产品 0xxx 通用 / 1xxx 拇指 / 2xxx 食指 / 3xxx 小指;\nJIG 自制件 1xxx 塑胶 / 2xxx 金属, 治具总成 J-0xxx;\n外购标准件 C-0xxx; 工具耗材不分项目: {tp}-C-9xxx\n\n零件分类(决定类型 / 号段):\n{cats}",
+                    "Part no. = code-type-4 digits (e.g. MLX40900-P-2001)\n\nTypes:\n{types}\n\nLast four: product 0xxx global / 1xxx thumb / 2xxx index / 3xxx pinky;\njig made parts 1xxx plastic / 2xxx metal, jig assembly J-0xxx;\nbought standard parts C-0xxx; tools & consumables are project-independent: {tp}-C-9xxx\n\nCategories (pick type / block):\n{cats}"
+                );
+                ui.label(egui::RichText::new(tr("料号规则 ⓘ", "Numbering rule ⓘ")).size(11.0).color(COL_MUTED)).on_hover_text(tip);
+                let dups = self.lib.duplicate_pns();
+                if !dups.is_empty() {
+                    let mut v: Vec<&String> = dups.iter().collect();
+                    v.sort();
+                    ui.label(egui::RichText::new(t!("库里重复料号 {}", "Duplicate part numbers {}", dups.len())).color(COL_RED).size(11.5)).on_hover_text(v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
+                }
+            });
+        }
         // 从现有 BOM 表(CSV)导入
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.lib_import_path).hint_text(tr("BOM CSV 路径", "BOM CSV path")).desired_width(300.0));
@@ -4776,6 +5042,7 @@ impl PlaApp {
             return;
         }
         let mut edit: Option<pla_ui::parts_lib::Entry> = None;
+        let dups = self.lib.duplicate_pns();
         egui::ScrollArea::horizontal().id_salt("lib-h").show(ui, |ui| {
             egui::Grid::new("lib-grid").striped(true).num_columns(8).spacing([10.0, 3.0]).show(ui, |ui| {
                 for h in [tr("料号", "Part no."), tr("供应商料号", "Supplier P/N"), tr("名称", "Name"), tr("型号", "Model"), tr("单价", "Price"), tr("供应商", "Suppliers"), tr("本文档", "This doc"), ""] {
@@ -4785,7 +5052,9 @@ impl PlaApp {
                 for e in &entries {
                     // 点料号 / 名称就进编辑(用户 2026-12-15: 点击单个零件修改参数值); 还没给料号(标准件库)显示 —
                     let pn_txt = if e.pn.is_empty() { "—".to_string() } else { e.pn.clone() };
-                    if ui.add(egui::Label::new(egui::RichText::new(pn_txt).color(COL_ACCENT)).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
+                    let dup = dups.contains(&e.pn);
+                    let pn_rt = if dup { egui::RichText::new(pn_txt).color(COL_RED).strong().background_color(COL_RED.gamma_multiply(0.18)) } else { egui::RichText::new(pn_txt).color(COL_ACCENT) };
+                    if ui.add(egui::Label::new(pn_rt).sense(egui::Sense::click())).on_hover_text(if dup { tr("重复料号! 点击编辑", "Duplicate part number! Click to edit") } else { tr("点击编辑", "Click to edit") }).clicked() {
                         edit = Some(e.clone());
                     }
                     let sup = e.suppliers.iter().find(|s| s.sku == e.sku());
@@ -4831,9 +5100,30 @@ impl PlaApp {
         egui::Grid::new("lib-form").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
             ui.label(egui::RichText::new(tr("料号", "Part no.")).color(COL_MUTED));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut e.pn).desired_width(130.0));
-                if ui.small_button(tr("按分类自动", "Auto by category")).clicked() {
-                    e.pn = self.lib.next_pn_for(&self.bom_edits.project, &e.category);
+                // 和库里别的条目重名(现号或旧号)→ 红底
+                let orig = self.lib_edit_orig.clone();
+                let taken = !e.pn.trim().is_empty() && self.lib.find_any(e.pn.trim()).is_some_and(|x| Some(x.key()) != orig);
+                let mut te = egui::TextEdit::singleline(&mut e.pn).desired_width(150.0);
+                if taken {
+                    te = te.text_color(COL_RED);
+                }
+                let r = ui.add(te);
+                if taken {
+                    mark_dup(ui, &r);
+                    r.on_hover_text(tr("这个料号库里已有(现料号或旧料号)", "This part number is already in the library (current or former)"));
+                }
+                let ctx = self.bom_edits.pn_ctx();
+                if ui.small_button(tr("按分类自动", "Auto by category")).on_hover_text(tr("按本文档项目 + 零件分类给号", "Number from this doc's project + the category")).clicked() {
+                    e.pn = self.lib.auto_pn(&ctx, &e.category);
+                }
+                if pla_ui::parts_lib::is_typed_project(&ctx.project) {
+                    egui::ComboBox::from_id_salt("lib-pn-type").width(46.0).selected_text(tr("类型", "Type")).show_ui(ui, |ui| {
+                        for (c, d) in pla_ui::parts_lib::PN_TYPES {
+                            if ui.selectable_label(false, format!("{c}  {d}")).clicked() {
+                                e.pn = self.lib.auto_pn_typed(&ctx, c);
+                            }
+                        }
+                    });
                 }
             });
             ui.end_row();
@@ -4926,7 +5216,7 @@ impl PlaApp {
             }
             // 没料号也没供应商料号 → 按分类给号; 有供应商料号可以先不给料号(标准件库, 用户 2026-12-17)
             if e.pn.is_empty() && e.sku().is_empty() {
-                e.pn = self.lib.next_pn_for(&self.bom_edits.project, &e.category);
+                e.pn = self.lib.auto_pn(&self.bom_edits.pn_ctx(), &e.category);
             }
             let key = e.key();
             let orig = self.lib_edit_orig.clone();
@@ -7605,6 +7895,12 @@ impl PlaApp {
                 if let Some(why) = self.feature_block(Feature::Bom) {
                     ui.label(egui::RichText::new(why).small().color(COL_RED));
                 }
+                // ---- 先填项目(用户 2026-12-18): 没设项目编号、这次没点「稍后」→ 只显示项目表单 ----
+                self.bom_edits_sync();
+                if self.bom_edits.project.trim().is_empty() && !self.proj_skip.contains(&self.doc_key) {
+                    self.proj_form(ui, true);
+                    return;
+                }
                 // ---- 标签: 清单 / 零件库(B4) ----
                 self.lib_tick();
                 {
@@ -7942,6 +8238,9 @@ impl PlaApp {
                             .collect();
                         let ws0 = ws.clone();
                         const RH: f32 = 20.0;
+                        // 料号列: 两行用了同一个料号 → 红底高亮(用户 2026-12-18)
+                        let pn_ci = cols.iter().position(|c| c.id == "pn");
+                        let pn_dups = pla_ui::parts_lib::duplicates(rows.iter().filter_map(|r| pn_ci.map(|i| r.cells[i].as_str())));
                         let mut cell = |ui: &mut egui::Ui, r: &pla_ui::bom_table::Row, j: usize, w: f32| {
                             let c = &cols[j];
                             let val = &r.cells[j];
@@ -7953,7 +8252,12 @@ impl PlaApp {
                             let buf = buf_map.entry(key).or_insert_with(|| val.clone());
                             // 橙 = 本文档手工覆盖; 蓝 = 来自零件库
                             let col = if r.overridden[j] { COL_ACCENT } else if r.from_lib[j] { rgb_hex(pla_bridge::shim::HIGHLIGHT_CANDIDATE) } else { egui::Color32::WHITE };
-                            let te = ui.add_sized([w, RH], egui::TextEdit::singleline(buf).text_color(col));
+                            let dup = Some(j) == pn_ci && pn_dups.contains(val.trim());
+                            let te = ui.add_sized([w, RH], egui::TextEdit::singleline(buf).text_color(if dup { COL_RED } else { col }));
+                            if dup {
+                                mark_dup(ui, &te);
+                            }
+                            let te = if dup { te.on_hover_text(tr("重复料号: 别的行也用了这个号", "Duplicate part number: another row uses it too")) } else { te };
                             if c.source.as_deref() == Some("name") {
                                 if let Some(m) = members_of.get(&r.key) {
                                     te.clone().on_hover_text(m.as_str());
@@ -13297,6 +13601,7 @@ impl eframe::App for PlaApp {
         if !self.draw_idle() || self.draw_book.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        self.proj_check();
         if self.show_bom {
             self.show_bom_window(ctx);
         }

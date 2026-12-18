@@ -197,14 +197,15 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "description": "The BOM of a document as PLAhelper computes it (template columns with formulas, user entries, part library, part identity tracking): columns (id, header, editable, formula, default), rows (row key, cells by column id, which cells were overridden, supplier for release, drawing status), totals, excluded rows, document defaults, available templates and suppliers. doc = foreground (default, the document open in the user's Plasticity) / background. scope = a configuration name (default: currently visible). Use it before bom_edit to see row keys and column ids.",
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}}}},
         {"name": "bom_edit", "annotations": {"destructiveHint": true},
-         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project number prefix for part numbers. pcba: {mark: [group], unmark: [group]} (group name or group id; stored by id so a renamed group keeps the mark) = treat a whole group as one part (type PCBA): one row with key \"@grp:<group id>\" (qty = copies of the group), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
+         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. pcba: {mark: [group], unmark: [group]} (group name or group id; stored by id so a renamed group keeps the mark) = treat a whole group as one part (type PCBA): one row with key \"@grp:<group id>\" (qty = copies of the group), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"},
             "set": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "column": {"type": "string"}, "value": {}}, "required": ["part", "column"]}},
             "assign": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "supplier": {"type": "string"}}, "required": ["part", "supplier"]}},
             "exclude": {"type": "array", "items": {"type": "string"}}, "include": {"type": "array", "items": {"type": "string"}},
             "add_rows": {"type": "array", "items": {"type": "object"}}, "remove_rows": {"type": "array", "items": {"type": "string"}},
-            "defaults": {"type": "object"}, "template": {"type": "string"}, "project": {"type": "string"},
+            "defaults": {"type": "object"}, "template": {"type": "string"}, "project": {"type": "string"}, "project_name": {"type": "string"},
+            "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"},
             "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}}}}}},
         {"name": "assembly", "annotations": {"destructiveHint": true},
          "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
@@ -241,10 +242,11 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "action": {"type": "string", "enum": ["list", "set", "set_param"]},
             "changes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "number"}}, "required": ["name", "value"]}}, "name": {"type": "string"}, "expr": {}}, "required": ["action"]}},
         {"name": "parts_library", "annotations": {"destructiveHint": true},
-         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: project prefix + category code + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto by category + project), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row).",
+         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: <project>-<type>-<4 digits>, e.g. MLX40900-P-2001; types P part / A assembly / E electronic assembly / C standard or purchased component (C-0xxx; tools & consumables are project-independent: MLX00000-C-9xxx) / S semi-assembly / J jig (J-0xxx jig assemblies, J-1xxx plastic, J-2xxx metal jig parts); product blocks 0xxx global / 1xxx thumb / 2xxx index / 3xxx pinky; old 3-digit projects keep prefix + category + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto from category + project / doc_kind / series, or type? = a type letter such as S or A), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row).",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["search", "get", "add", "update", "remove", "link", "from_bom", "suggest"]},
             "query": {"type": "string"}, "category": {"type": "string"}, "limit": {"type": "integer"}, "pn": {"type": "string"}, "no_pn": {"type": "boolean"}, "name": {"type": "string"}, "project": {"type": "string"},
+            "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"}, "type": {"type": "string"},
             "fields": {"type": "object"}, "supplier": {"type": "object"}, "suppliers": {"type": "array", "items": {"type": "object"}}, "preferred": {}, "aliases": {"type": "array", "items": {"type": "string"}},
             "spec": {"type": "string"}, "notes": {"type": "string"}, "doc": {"type": "string", "enum": ["foreground", "background"]}, "part": {"type": "string"}, "scope": {"type": "string"}}, "required": ["action"]}},
         {"name": "bom_template", "annotations": {"destructiveHint": true},
@@ -1636,7 +1638,8 @@ fn table_json(d: &Doc, scan: &Value, st: &pla_ui::doc_jobs::DocState) -> Value {
         "document": d.label, "template": if st.edits.template.is_empty() { "(default)".to_string() } else { st.edits.template.clone() },
         "templates": pla_ui::bom_table::list_in(&pla_ui::bom_table::dir()), "columns": cols, "rows": rows_j,
         "totals": st.tpl.columns.iter().zip(&totals).filter(|(_, t)| !t.is_empty()).map(|(c, t)| json!({ c.id.clone(): t })).collect::<Vec<_>>(),
-        "excluded": st.edits.excluded, "defaults": st.edits.defaults, "project": st.edits.project,
+        "excluded": st.edits.excluded, "defaults": st.edits.defaults, "project": st.edits.project, "project_name": st.edits.project_name,
+        "doc_kind": if st.edits.doc_kind == "jig" { "jig" } else { "product" }, "series": st.edits.series,
         "suppliers": st.suppliers.list.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
         "processColumn": pla_ui::release::PROCESS_COL,
     })
@@ -1696,6 +1699,18 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
     if let Some(p) = a["project"].as_str() {
         st.edits.project = p.to_string();
         log.push(format!("project = {p}"));
+    }
+    if let Some(p) = a["project_name"].as_str() {
+        st.edits.project_name = p.to_string();
+        log.push(format!("project_name = {p}"));
+    }
+    if let Some(k) = a["doc_kind"].as_str() {
+        st.edits.doc_kind = if k == "jig" { "jig".into() } else { String::new() };
+        log.push(format!("doc_kind = {k}"));
+    }
+    if let Some(s) = a["series"].as_u64() {
+        st.edits.series = s.min(9) as u32;
+        log.push(format!("series = {s}"));
     }
     // PCBA 组: 整组一个零件
     // 组 (id, 名): 名字或 id 都认, 存 id(组改名后标记跟着走)
@@ -2280,7 +2295,17 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
                 (true, _) => existing.as_ref().map(|e| e.pn.clone()).unwrap_or_default(),
                 (false, Some(p)) if lib.find_any(p).is_some() => return Err(format!("part number {p} is taken")),
                 (false, Some(p)) => p.to_string(),
-                (false, None) => lib.next_pn_for(a["project"].as_str().unwrap_or(""), &category),
+                (false, None) => {
+                    let ctx = pl::PnCtx {
+                        project: a["project"].as_str().unwrap_or("").to_string(),
+                        jig: a["doc_kind"].as_str() == Some("jig"),
+                        series: a["series"].as_u64().unwrap_or(0) as u32,
+                    };
+                    match a["type"].as_str().and_then(|t| t.chars().next()) {
+                        Some(t) => lib.auto_pn_typed(&ctx, t.to_ascii_uppercase()),
+                        None => lib.auto_pn(&ctx, &category),
+                    }
+                }
             };
             if let Some(old) = &existing {
                 lib.remove(&old.key());
