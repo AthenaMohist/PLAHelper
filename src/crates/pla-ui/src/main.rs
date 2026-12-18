@@ -221,6 +221,8 @@ struct PlaApp {
     doc_saved_cache: Option<(String, Instant, bool)>,
     /// 零件库「扫描新零件」: 建议的条目 (勾选, 条目, BOM 行 key)(用户 2026-12-15: 一键扫描 + 推荐默认值)。
     lib_scan: Option<Vec<(bool, pla_ui::parts_lib::Entry, String)>>,
+    /// B5: 扫描新零件里高度相似(≥ 推荐线)的行: 行 key → (最佳候选, 是否改为"绑定为该料号新版本")。默认选绑定。
+    lib_scan_rev: std::collections::HashMap<String, (pla_ui::part_match::Candidate, bool)>,
     bom_sel_anchor: Option<usize>,
     bom_batch_col: String,
     bom_batch_val: String,
@@ -2747,6 +2749,7 @@ impl PlaApp {
             save_ask: None,
             doc_saved_cache: None,
             lib_scan: None,
+            lib_scan_rev: Default::default(),
             bom_sel_anchor: None,
             bom_batch_col: String::new(),
             bom_batch_val: String::new(),
@@ -4669,9 +4672,19 @@ impl PlaApp {
     fn lib_scan_start(&mut self) {
         let mut tmp = self.lib.clone();
         let mut out = Vec::new();
+        // B5: 和库里某料号高度相似(≥ 推荐线)→ 默认"绑定为它的新版本", 不建新料号
+        let pool = pla_ui::part_match::pool_of(&self.lib);
+        self.lib_scan_rev.clear();
         for (r, mn) in self.lib_unlinked_rows() {
+            if r.spec.is_none() && r.suggest.is_none() {
+                if let Some(c) = pla_ui::part_revs::row_candidates(&pool, &self.bom_edits, &r.key, &mn).into_iter().find(|c| c.score.kind != pla_ui::part_match::Kind::Mirror && c.score.score >= pla_ui::part_match::RECOMMEND) {
+                    self.lib_scan_rev.insert(r.key.clone(), (c, true));
+                }
+            }
             let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.pn_ctx(), &self.bom_tpl, &r, &mn);
-            tmp.upsert(en.clone());
+            if !self.lib_scan_rev.contains_key(&r.key) {
+                tmp.upsert(en.clone());
+            }
             out.push((true, en, r.key.clone()));
         }
         self.lib_scan = Some(out);
@@ -4694,17 +4707,38 @@ impl PlaApp {
                     ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.5));
                 }
                 ui.end_row();
-                for (i, (on, e, _)) in plan.iter_mut().enumerate() {
+                for (i, (on, e, key)) in plan.iter_mut().enumerate() {
                     ui.checkbox(on, "");
-                    let bad = dups.contains(e.pn.trim()) || taken.contains(e.pn.trim());
-                    let mut te = egui::TextEdit::singleline(&mut e.pn).desired_width(130.0);
-                    if bad {
-                        te = te.text_color(COL_RED);
-                    }
-                    let r = ui.add(te);
-                    if bad {
-                        mark_dup(ui, &r);
-                        r.on_hover_text(tr("重复料号(存入时会自动换成下一个空号)", "Duplicate part number (it gets the next free number when saved)"));
+                    // B5: 高度相似 → 默认绑定为该料号的新版本(取消勾选 = 照旧建新料号)
+                    let mut as_rev = false;
+                    ui.vertical(|ui| {
+                        if let Some((c, use_rev)) = self.lib_scan_rev.get_mut(key.as_str()) {
+                            let txt = t!("≈ {} 新版本 {:.0}%", "≈ {} new rev {:.0}%", c.pn, c.score.score);
+                            let tip = t!(
+                                "和零件库 {} {} 高度相似: {}\n勾选 = 绑定为它的新版本({}; 外发时与 ECN 一起定版)\n取消 = 建新料号",
+                                "Very similar to library {} {}: {}\nTicked = bind as its new revision ({}; set at release with the ECN)\nUnticked = new part number",
+                                c.pn, c.rev, c.diff, if c.score.suggest_major() { tr("建议大改", "major suggested") } else { tr("小改", "minor") }
+                            );
+                            ui.checkbox(use_rev, egui::RichText::new(txt).color(COL_YELLOW)).on_hover_text(tip);
+                            as_rev = *use_rev;
+                        }
+                        if !as_rev {
+                            let bad = dups.contains(e.pn.trim()) || taken.contains(e.pn.trim());
+                            let mut te = egui::TextEdit::singleline(&mut e.pn).desired_width(130.0);
+                            if bad {
+                                te = te.text_color(COL_RED);
+                            }
+                            let r = ui.add(te);
+                            if bad {
+                                mark_dup(ui, &r);
+                                r.on_hover_text(tr("重复料号(存入时会自动换成下一个空号)", "Duplicate part number (it gets the next free number when saved)"));
+                            }
+                        }
+                    });
+                    if as_rev {
+                        ui.label(egui::RichText::new(&e.name).color(COL_MUTED));
+                        ui.end_row();
+                        continue;
                     }
                     ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(150.0));
                     let before = e.category.clone();
@@ -4766,9 +4800,20 @@ impl PlaApp {
             return;
         }
         let mut n = 0;
+        let rev_binds = std::mem::take(&mut self.lib_scan_rev);
         for (on, e, key) in plan.into_iter() {
             if on {
-                pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, e, &key);
+                match rev_binds.get(&key).filter(|x| x.1) {
+                    Some((c, _)) => {
+                        let how = pla_ui::part_revs::Bind::NewRev { major: c.score.suggest_major(), note: String::new() };
+                        if let Err(err) = pla_ui::part_revs::bind(&mut self.lib, &mut self.bom_edits, &key, &c.pn, how) {
+                            self.set_notice((true, err));
+                        }
+                    }
+                    None => {
+                        pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, e, &key);
+                    }
+                }
                 n += 1;
             }
         }
@@ -5196,6 +5241,36 @@ impl PlaApp {
         }
         if ui.small_button(tr("＋ 供应商", "+ Supplier")).clicked() {
             e.suppliers.push(pla_ui::parts_lib::Supplier { currency: "CNY".into(), date: pla_ui::parts_lib::today(), ..Default::default() });
+        }
+        // ---- B5 版本(外发时与 ECN 一起定版; 这里只能改说明)----
+        ui.add_space(4.0);
+        if e.revs.is_empty() {
+            ui.label(egui::RichText::new(tr("版本: 还没定版(链接到 BOM 后首次外发定 A01)", "Revisions: none yet (A01 is set at the first release after linking in a BOM)")).color(COL_MUTED));
+        } else {
+            ui.label(egui::RichText::new(t!("版本(现行 {})", "Revisions (current {})", e.revs.last().map(|r| r.rev.as_str()).unwrap_or(""))).strong());
+            egui::Grid::new("lib-revs").num_columns(6).striped(true).spacing([8.0, 3.0]).show(ui, |ui| {
+                for h in [tr("版本", "Rev"), tr("日期", "Date"), tr("变更说明", "Change note"), tr("来源", "Source"), tr("图纸", "Drawing"), tr("几何", "Geometry")] {
+                    ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.0));
+                }
+                ui.end_row();
+                for r in e.revs.iter_mut().rev() {
+                    ui.label(egui::RichText::new(&r.rev).strong());
+                    ui.label(egui::RichText::new(&r.date).size(11.0).color(COL_MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut r.note).desired_width(220.0));
+                    ui.label(egui::RichText::new(&r.ecn).size(11.0));
+                    if r.drawing.is_empty() {
+                        ui.label("");
+                    } else {
+                        let exists = std::path::Path::new(&r.drawing).exists();
+                        let name = std::path::Path::new(&r.drawing).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        if ui.add_enabled(exists, egui::Button::new(name).small()).on_hover_text(&r.drawing).on_disabled_hover_text(t!("文件不在了: {}", "File not found: {}", r.drawing)).clicked() {
+                            let _ = std::process::Command::new("cmd").args(["/C", "start", "", &r.drawing]).spawn();
+                        }
+                    }
+                    ui.label(egui::RichText::new(t!("{} 个", "{}", r.keys.len())).size(11.0).color(COL_MUTED));
+                    ui.end_row();
+                }
+            });
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -6064,10 +6139,17 @@ impl PlaApp {
         if hist.open_by.trim().is_empty() {
             hist.open_by = self.prefs_get().title.get("designer").cloned().unwrap_or_default();
         }
-        let (ver, no) = hist.record(self.rel_snapshot(), &pla_ui::parts_lib::today(), self.rel_amend && hist.last().is_some());
+        // B5: 料号随外发定版(与 ECN 一起)
+        let sheets = if self.draw_doc == self.doc_key { self.draw_sheets.clone() } else { pla_ui::drawing::load_in(&pla_ui::drawing::dir(&self.doc_key)) };
+        let doc = self.doc_key.clone();
+        let (ver, no, revs) = pla_ui::doc_jobs::rel_record(&mut hist, self.rel_snapshot(), self.rel_amend, &doc, &doc, &mut self.lib, &mut self.bom_edits, &sheets);
         if let Err(e) = hist.save(&root) {
             self.set_notice((true, t!("版本记录保存失败: {e}", "Saving the version history failed: {e}")));
             return;
+        }
+        if !revs.is_empty() {
+            self.lib_save();
+            self.bom_edits_save();
         }
         let ecn = no.as_ref().and_then(|n| hist.ecns.iter().find(|e| &e.no == n).cloned());
         // 变更表要显示 ECN: 涉及的零件里出过图(没锁定)的重出; 没出过的本来就缺, 不在这里出
@@ -6086,9 +6168,10 @@ impl PlaApp {
             let parts = self.bom_parts();
             self.mcp_queue_draw(&keys, false, &parts);
         }
+        let rev_note = if revs.is_empty() { String::new() } else { t!("; 定版 {}", "; revisions set: {}", revs.iter().map(|(p, r)| format!("{p} {r}")).collect::<Vec<_>>().join(", ")) };
         self.set_notice((false, match &no {
-            Some(n) => t!("{ver}: {n} 已记录, 先重出 {} 张图", "{ver}: {n} recorded, redrawing {} sheet(s) first", keys.len()),
-            None => t!("{ver} 已记录", "{ver} recorded"),
+            Some(n) => t!("{ver}: {n} 已记录, 先重出 {} 张图{rev_note}", "{ver}: {n} recorded, redrawing {} sheet(s) first{rev_note}", keys.len()),
+            None => t!("{ver} 已记录{rev_note}", "{ver} recorded{rev_note}"),
         }));
         self.rel_wait = Some((ver, ecn, keys));
     }
@@ -8052,7 +8135,19 @@ impl PlaApp {
                         let (rows, totals) = pla_ui::bom_table::build(&v, &self.bom_tpl, &self.bom_edits, &self.lib);
                         let lib_list: Vec<(String, String)> = self.lib.entries.iter().map(|e| (e.key(), e.name.clone())).collect();
                         let model_names: std::collections::HashMap<String, String> = v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
-                        enum LibAct { Link(String, String), Unlink(String), Add(usize), Edit(String) }
+                        enum LibAct { Link(String, String), Unlink(String), Add(usize), Edit(String), Bind(String, String, pla_ui::part_revs::Bind), Ignore(String, String), Split(usize, String) }
+                        // B5: 相似候选(没链接的行)+ 版本状态(链接的行), 每次重画按当前库算(库不大, 纯数值比较)
+                        let match_pool = pla_ui::part_match::pool_of(&self.lib);
+                        let row_match: std::collections::HashMap<String, (pla_ui::part_revs::RowRev, Vec<pla_ui::part_match::Candidate>)> = rows
+                            .iter()
+                            .filter(|r| !r.manual)
+                            .map(|r| {
+                                let rev = pla_ui::part_revs::row_rev(&self.lib, &self.bom_edits, &r.key);
+                                let nm = model_names.get(&r.key).map(String::as_str).unwrap_or("");
+                                let c = if r.spec.is_some() || r.link.is_some() { Vec::new() } else { pla_ui::part_revs::row_candidates(&match_pool, &self.bom_edits, &r.key, nm) };
+                                (r.key.clone(), (rev, c))
+                            })
+                            .collect();
                         let mut lib_acts: Vec<LibAct> = Vec::new();
                         let link_search = &mut self.lib_link_search;
                         let (kinds, total) = pla_ui::bom::totals(&v);
@@ -8355,9 +8450,16 @@ impl PlaApp {
                                     }
                                     ui.horizontal(|ui| {
                                         // B4 "库"菜单: 链接 / 建议 / 存入零件库 / 取消链接 / 编辑条目
-                                        let label = match (&r.link, &r.suggest) {
-                                            (Some(_), _) => egui::RichText::new("库").color(rgb_hex(pla_bridge::shim::HIGHLIGHT_CANDIDATE)),
-                                            (None, Some(_)) => egui::RichText::new("库?").color(COL_ACCENT),
+                                        use pla_ui::part_revs::RowRev;
+                                        let (rrev, cands) = row_match.get(&r.key).map(|(a, b)| (a.clone(), b.clone())).unwrap_or((RowRev::None, Vec::new()));
+                                        let best = cands.first().filter(|c| c.score.kind != pla_ui::part_match::Kind::Mirror);
+                                        let label = match (&r.link, &r.suggest, &rrev, best) {
+                                            (Some(_), _, RowRev::Modified { .. }, _) => egui::RichText::new("库!").color(COL_YELLOW),
+                                            (Some(_), _, RowRev::At { rev, current }, _) if rev != current => egui::RichText::new("库!").color(COL_YELLOW),
+                                            (Some(_), ..) => egui::RichText::new("库").color(rgb_hex(pla_bridge::shim::HIGHLIGHT_CANDIDATE)),
+                                            (None, Some(_), ..) => egui::RichText::new("库?").color(COL_ACCENT),
+                                            (None, None, _, Some(c)) if c.score.score >= pla_ui::part_match::RECOMMEND => egui::RichText::new("库≈").color(COL_YELLOW),
+                                            (None, None, _, Some(_)) => egui::RichText::new("库≈").color(COL_MUTED),
                                             _ => egui::RichText::new("库").color(COL_MUTED),
                                         };
                                         let mut tip = match (&r.link, &r.suggest) {
@@ -8365,6 +8467,21 @@ impl PlaApp {
                                             (None, Some(pn)) => t!("零件库里可能是 {pn}", "Library suggests {pn}"),
                                             _ => tr("零件库: 存入 / 链接", "Parts library: save / link").to_string(),
                                         };
+                                        match &rrev {
+                                            RowRev::Unreleased => tip = t!("{tip}\n还没定版(首次外发定 A01)", "{tip}\nNo revision yet (A01 is set at the first release)"),
+                                            RowRev::At { rev, current } if rev == current => tip = t!("{tip}\n版本 {rev}", "{tip}\nRevision {rev}"),
+                                            RowRev::At { rev, current } => tip = t!("{tip}\n用的是旧版 {rev}(现行 {current})", "{tip}\nThis is old revision {rev} (current {current})"),
+                                            RowRev::Modified { current, next, diff, .. } => {
+                                                tip = t!("{tip}\n模型已改, 与 {current} 不同: {diff}", "{tip}\nModified vs {current}: {diff}");
+                                                if let Some(n) = next {
+                                                    tip = t!("{tip}\n待升版 → {n}(外发时定版)", "{tip}\nPending revision → {n} (set at release)");
+                                                }
+                                            }
+                                            RowRev::None => {}
+                                        }
+                                        if let (None, None, Some(c)) = (&r.link, &r.suggest, best) {
+                                            tip = t!("{tip}\n相似: {} {}({:.0}%){}", "{tip}\nSimilar: {} {} ({:.0}%){}", c.pn, c.rev, c.score.score, if c.diff.is_empty() { String::new() } else { format!(" · {}", c.diff) });
+                                        }
                                         if let Some(sp) = &r.spec {
                                             tip = t!("{tip}\n识别为标准件: {}", "{tip}\nRecognized standard part: {}", sp.text());
                                         }
@@ -8382,6 +8499,49 @@ impl PlaApp {
                                             match &r.link {
                                                 Some(pn) => {
                                                     ui.label(egui::RichText::new(t!("已链接 {pn}", "Linked {pn}")).strong());
+                                                    // B5: 版本状态 / 改过的零件: 标待升版(外发时定版)/ 仍是现行版 / 另起料号
+                                                    match &rrev {
+                                                        RowRev::At { rev, current } => {
+                                                            let s = if rev == current { t!("版本 {rev}", "Revision {rev}") } else { t!("旧版 {rev}(现行 {current})", "Old revision {rev} (current {current})") };
+                                                            ui.label(egui::RichText::new(s).color(if rev == current { COL_MUTED } else { COL_YELLOW }));
+                                                        }
+                                                        RowRev::Unreleased => {
+                                                            ui.label(egui::RichText::new(tr("还没定版: 首次外发定 A01", "No revision yet: A01 is set at the first release")).color(COL_MUTED));
+                                                        }
+                                                        RowRev::Modified { current, next, suggest_major, diff } => {
+                                                            ui.label(egui::RichText::new(t!("模型已改, 与 {current} 不同", "Modified vs revision {current}")).color(COL_YELLOW));
+                                                            if !diff.is_empty() {
+                                                                ui.label(egui::RichText::new(diff).color(COL_MUTED));
+                                                            }
+                                                            if let Some(n) = next {
+                                                                ui.label(t!("待升版 → {n}(外发时与 ECN 一起定版)", "Pending revision → {n} (set at release with the ECN)"));
+                                                            }
+                                                            if *suggest_major {
+                                                                ui.label(egui::RichText::new(tr("建议: 大改(升字母)", "Suggested: major change (next letter)")).color(COL_YELLOW));
+                                                            }
+                                                            let minor = pla_ui::part_match::next_rev(current, false);
+                                                            let major = pla_ui::part_match::next_rev(current, true);
+                                                            ui.horizontal(|ui| {
+                                                                if ui.button(t!("小改 → {minor}", "Minor → {minor}")).on_hover_text(tr("标为待升版(小改只加数字), 外发时定版", "Mark for a minor revision (number only); set at release")).clicked() {
+                                                                    lib_acts.push(LibAct::Bind(r.key.clone(), pn.clone(), pla_ui::part_revs::Bind::NewRev { major: false, note: String::new() }));
+                                                                    ui.memory_mut(|m| m.close_popup());
+                                                                }
+                                                                if ui.button(t!("大改 → {major}", "Major → {major}")).on_hover_text(tr("标为待升版(大改升字母), 外发时定版", "Mark for a major revision (next letter); set at release")).clicked() {
+                                                                    lib_acts.push(LibAct::Bind(r.key.clone(), pn.clone(), pla_ui::part_revs::Bind::NewRev { major: true, note: String::new() }));
+                                                                    ui.memory_mut(|m| m.close_popup());
+                                                                }
+                                                            });
+                                                            if ui.button(t!("仍是 {current}(不影响互换)", "Still {current} (interchangeable)")).clicked() {
+                                                                lib_acts.push(LibAct::Bind(r.key.clone(), pn.clone(), pla_ui::part_revs::Bind::Same { rev: String::new() }));
+                                                                ui.memory_mut(|m| m.close_popup());
+                                                            }
+                                                            if ui.button(tr("另起料号(新零件)", "New part number (new part)")).clicked() {
+                                                                lib_acts.push(LibAct::Split(i, t!("由 {pn} {current} 派生", "derived from {pn} {current}")));
+                                                                ui.memory_mut(|m| m.close_popup());
+                                                            }
+                                                        }
+                                                        RowRev::None => {}
+                                                    }
                                                     if ui.button(tr("在零件库里编辑", "Edit in the library")).clicked() {
                                                         lib_acts.push(LibAct::Edit(pn.clone()));
                                                         ui.memory_mut(|m| m.close_popup());
@@ -8398,6 +8558,39 @@ impl PlaApp {
                                                             lib_acts.push(LibAct::Link(r.key.clone(), pn.clone()));
                                                             ui.memory_mut(|m| m.close_popup());
                                                         }
+                                                    }
+                                                    // B5: 相似候选(可能是某料号的新 / 旧版本)
+                                                    if r.suggest.is_none() && !cands.is_empty() {
+                                                        ui.separator();
+                                                        ui.label(egui::RichText::new(tr("零件库里相似的", "Similar in the library")).color(COL_SECTION));
+                                                        for c in &cands {
+                                                            let nm = lib_list.iter().find(|x| x.0 == c.pn).map(|x| x.1.clone()).unwrap_or_default();
+                                                            let head = format!("{} {} {}  {:.0}% · {}", c.pn, c.rev, nm, c.score.score, pla_ui::part_match::tier(c));
+                                                            ui.label(egui::RichText::new(head).strong());
+                                                            if !c.diff.is_empty() {
+                                                                ui.label(egui::RichText::new(&c.diff).color(COL_MUTED));
+                                                            }
+                                                            ui.horizontal(|ui| {
+                                                                use pla_ui::part_match::Kind;
+                                                                if c.score.kind != Kind::Mirror && ui.button(tr("同一版本", "Same revision")).on_hover_text(tr("差异只是建模误差: 绑定并把这个几何记进该版", "Only modelling noise: bind and record this geometry under that revision")).clicked() {
+                                                                    lib_acts.push(LibAct::Bind(r.key.clone(), c.pn.clone(), pla_ui::part_revs::Bind::Same { rev: c.rev.clone() }));
+                                                                    ui.memory_mut(|m| m.close_popup());
+                                                                }
+                                                                if c.score.kind == Kind::Similar {
+                                                                    let major = c.score.suggest_major();
+                                                                    let txt = if major { tr("新版本(建议大改)", "New revision (major suggested)") } else { tr("新版本", "New revision") };
+                                                                    if ui.button(txt).on_hover_text(tr("绑定并标为待升版; 小改 / 大改可在链接后再改; 外发时与 ECN 一起定版", "Bind and mark for a new revision (minor / major can be changed after linking); set at release with the ECN")).clicked() {
+                                                                        lib_acts.push(LibAct::Bind(r.key.clone(), c.pn.clone(), pla_ui::part_revs::Bind::NewRev { major, note: String::new() }));
+                                                                        ui.memory_mut(|m| m.close_popup());
+                                                                    }
+                                                                }
+                                                                if ui.button(tr("忽略", "Ignore")).on_hover_text(tr("这一行不再推荐它", "Stop suggesting it for this row")).clicked() {
+                                                                    lib_acts.push(LibAct::Ignore(r.key.clone(), c.pn.clone()));
+                                                                    ui.memory_mut(|m| m.close_popup());
+                                                                }
+                                                            });
+                                                        }
+                                                        ui.separator();
                                                     }
                                                     if ui.button(tr("＋ 存入零件库(新料号)", "+ Save to the library (new part number)")).clicked() {
                                                         lib_acts.push(LibAct::Add(i));
@@ -8459,6 +8652,31 @@ impl PlaApp {
                                     if let Some(r) = rows.get(i).cloned() {
                                         let mn = model_names.get(&r.key).cloned().unwrap_or_default();
                                         self.lib_add_from_row(&r, &mn);
+                                    }
+                                }
+                                LibAct::Bind(rk, pn, how) => match pla_ui::part_revs::bind(&mut self.lib, &mut self.bom_edits, &rk, &pn, how) {
+                                    Ok(pn) => {
+                                        self.lib_save();
+                                        self.bom_cell_buf.clear();
+                                        edits_changed = true;
+                                        self.set_notice((false, t!("已绑定 {pn}", "Bound to {pn}")));
+                                    }
+                                    Err(e) => self.set_notice((true, e)),
+                                },
+                                LibAct::Ignore(rk, pn) => {
+                                    pla_ui::part_revs::ignore(&mut self.bom_edits, &rk, &pn);
+                                    edits_changed = true;
+                                }
+                                LibAct::Split(i, note) => {
+                                    if let Some(r) = rows.get(i).cloned() {
+                                        self.bom_edits.links.remove(&r.key);
+                                        self.bom_edits.rev_pending.remove(&r.key);
+                                        let mn = model_names.get(&r.key).cloned().unwrap_or_default();
+                                        self.lib_add_from_row(&r, &mn);
+                                        if let Some(e) = self.bom_edits.links.get(&r.key).cloned().and_then(|p| self.lib.find_mut(&p)) {
+                                            e.notes = if e.notes.trim().is_empty() { note } else { format!("{}; {note}", e.notes.trim()) };
+                                            self.lib_save();
+                                        }
                                     }
                                 }
                                 LibAct::Edit(pn) => {

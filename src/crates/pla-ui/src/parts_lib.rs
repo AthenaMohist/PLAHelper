@@ -61,6 +61,9 @@ pub struct Entry {
     /// 改号前用过的料号(旧表 / 旧 BOM 还写着它们; 搜索、导入、链接都认)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former: Vec<String>,
+    /// B5: 版本记录(A01, A02 … B01; 最后一个 = 现行版)。只在外发时与 ECN 一起定版(见 part_revs)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revs: Vec<crate::part_match::Rev>,
 }
 
 impl Entry {

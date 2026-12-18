@@ -266,6 +266,9 @@ pub struct PartSnap {
     /// 上传图纸(文件名 + 日期)。
     #[serde(default)]
     pub upload: String,
+    /// B5: 这次外发定下的料号版本(A01 / A02 / B01 …; 没链接料号 / 标准件 = 空)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rev: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -440,6 +443,10 @@ pub fn diff(old: &std::collections::BTreeMap<String, PartSnap>, now: &std::colle
         cmp("pn", "料号", &o.pn, &n.pn);
         cmp("name", "名称", &o.name, &n.name);
         cmp("supplier", "加工方", &o.supplier, &n.supplier);
+        // 旧快照没有版本(功能上线前外发的)→ 不报"版本 - → A01"
+        if !o.rev.is_empty() {
+            cmp("rev", "版本", &o.rev, &n.rev);
+        }
         if o.upload != n.upload {
             kinds.push("upload".into());
             desc.push("图纸更换".into());

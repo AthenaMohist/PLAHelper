@@ -242,9 +242,10 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "action": {"type": "string", "enum": ["list", "set", "set_param"]},
             "changes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "number"}}, "required": ["name", "value"]}}, "name": {"type": "string"}, "expr": {}}, "required": ["action"]}},
         {"name": "parts_library", "annotations": {"destructiveHint": true},
-         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: <project>-<type>-<4 digits>, e.g. MLX40900-P-2001; types P part / A assembly / E electronic assembly / C standard or purchased component (C-0xxx; tools & consumables are project-independent: MLX00000-C-9xxx) / S semi-assembly / J jig (J-0xxx jig assemblies, J-1xxx plastic, J-2xxx metal jig parts); product blocks 0xxx global / 1xxx thumb / 2xxx index / 3xxx pinky; old 3-digit projects keep prefix + category + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto from category + project / doc_kind / series, or type? = a type letter such as S or A), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row).",
+         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: <project>-<type>-<4 digits>, e.g. MLX40900-P-2001; types P part / A assembly / E electronic assembly / C standard or purchased component (C-0xxx; tools & consumables are project-independent: MLX00000-C-9xxx) / S semi-assembly / J jig (J-0xxx jig assemblies, J-1xxx plastic, J-2xxx metal jig parts); product blocks 0xxx global / 1xxx thumb / 2xxx index / 3xxx pinky; old 3-digit projects keep prefix + category + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto from category + project / doc_kind / series, or type? = a type letter such as S or A), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row) / match (doc?, part?: geometry-similarity candidates for unlinked rows - score 0-100, exact / mirror / similar, diff text, suggestMajor - plus each linked row's revision state: unreleased / current / old_revision / modified) / bind (doc?, part, pn, mode: same (geometry joins revision rev? or the current one) | new_rev (major?: true = letter bump B01, else A01->A02; note?) - revisions are only set at release together with the ECN, a human decides minor vs major) / ignore (doc?, part, pn: stop suggesting it for that row) / revs (pn: revision history A01, A02, B01... with date, note, drawing path, ECN) / rev_note (pn, rev, note).",
          "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["search", "get", "add", "update", "remove", "link", "from_bom", "suggest"]},
+            "action": {"type": "string", "enum": ["search", "get", "add", "update", "remove", "link", "from_bom", "suggest", "match", "bind", "ignore", "revs", "rev_note"]},
+            "mode": {"type": "string", "enum": ["same", "new_rev"]}, "major": {"type": "boolean"}, "rev": {"type": "string"}, "note": {"type": "string"},
             "query": {"type": "string"}, "category": {"type": "string"}, "limit": {"type": "integer"}, "pn": {"type": "string"}, "no_pn": {"type": "boolean"}, "name": {"type": "string"}, "project": {"type": "string"},
             "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"}, "type": {"type": "string"},
             "fields": {"type": "object"}, "supplier": {"type": "object"}, "suppliers": {"type": "array", "items": {"type": "object"}}, "preferred": {}, "aliases": {"type": "array", "items": {"type": "string"}},
@@ -1989,8 +1990,14 @@ fn release_tool(d: &Doc, a: &Value) -> Result<Value, String> {
         hist.open_by = prefs.title.get("designer").cloned().unwrap_or_default();
     }
     let amend = a["amend"].as_bool().unwrap_or(false) && hist.last().is_some();
-    let (ver, no) = hist.record(pla_ui::doc_jobs::rel_snapshot(&d.key, &parts, &st.sheets), &pla_ui::parts_lib::today(), amend);
+    // B5: 料号随外发定版(与 ECN 一起)
+    let snap = pla_ui::doc_jobs::rel_snapshot(&d.key, &parts, &st.sheets);
+    let (ver, no, revs) = pla_ui::doc_jobs::rel_record(&mut hist, snap, amend, &d.key, &d.key, &mut st.lib, &mut st.edits, &st.sheets);
     hist.save(&root).map_err(|e| format!("saving the version history: {e}"))?;
+    if !revs.is_empty() {
+        pla_ui::parts_lib::save_in(&pla_ui::parts_lib::dir(), &st.lib)?;
+        pla_ui::bom_table::save_edits(&d.key, &st.edits)?;
+    }
     let ecn = no.as_ref().and_then(|n| hist.ecns.iter().find(|e| &e.no == n).cloned());
     let redraw: Vec<String> = ecn
         .as_ref()
@@ -2025,6 +2032,7 @@ fn release_tool(d: &Doc, a: &Value) -> Result<Value, String> {
         "package": out.display().to_string(), "suppliers": packs.iter().map(|p| p.supplier.name.clone()).collect::<Vec<_>>(),
         "missingFiles": packs.iter().flat_map(|p| p.missing.iter().map(move |(part, m)| format!("{}: {} ({})", p.supplier.name, part, m.join(", ")))).collect::<Vec<_>>(),
         "unassignedParts": unassigned, "redrawn": redrawn, "redrawFailed": failed,
+        "revisionsSet": revs.iter().map(|(p, r)| format!("{p} {r}")).collect::<Vec<_>>(),
     }))
 }
 
@@ -2210,8 +2218,23 @@ fn lib_entry_json(e: &pla_ui::parts_lib::Entry, full: bool) -> Value {
         v["keys"] = json!(e.keys.len());
         v["notes"] = json!(e.notes);
         v["former"] = json!(e.former);
+        v["revs"] = json!(e.revs.iter().map(|r| json!({ "rev": r.rev, "date": r.date, "note": r.note, "drawing": r.drawing, "ecn": r.ecn, "keys": r.keys.len() })).collect::<Vec<_>>());
     }
+    v["rev"] = json!(e.revs.last().map(|r| r.rev.clone()));
     v
+}
+
+/// B5: 一行的版本状态 → JSON。
+fn row_rev_json(r: &pla_ui::part_revs::RowRev) -> Value {
+    use pla_ui::part_revs::RowRev;
+    match r {
+        RowRev::None => Value::Null,
+        RowRev::Unreleased => json!({ "state": "unreleased", "note": "linked; revision A01 is set at the first release" }),
+        RowRev::At { rev, current } => json!({ "state": if rev == current { "current" } else { "old_revision" }, "rev": rev, "current": current }),
+        RowRev::Modified { current, next, suggest_major, diff } => {
+            json!({ "state": "modified", "current": current, "pendingNext": next, "suggestMajor": suggest_major, "diff": diff })
+        }
+    }
 }
 
 fn lib_supplier(v: &Value, old: Option<&pla_ui::parts_lib::Supplier>) -> pla_ui::parts_lib::Supplier {
@@ -2383,8 +2406,25 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
             pl::save_in(&dir, &lib)?;
             Ok(json!({ "removed": pn }))
         }
+        // B5: 料号的版本记录
+        "revs" => {
+            let pn = need_pn(&lib)?;
+            let e = lib.find(&pn).unwrap();
+            Ok(json!({ "pn": pn, "name": e.name, "current": e.revs.last().map(|r| r.rev.clone()),
+                       "revs": e.revs.iter().map(|r| json!({ "rev": r.rev, "date": r.date, "note": r.note, "drawing": r.drawing, "ecn": r.ecn, "keys": r.keys })).collect::<Vec<_>>() }))
+        }
+        "rev_note" => {
+            let pn = need_pn(&lib)?;
+            let rv = a["rev"].as_str().ok_or("rev_note needs rev")?;
+            let e = lib.find_mut(&pn).unwrap();
+            let r = e.revs.iter_mut().find(|r| r.rev == rv).ok_or_else(|| format!("{pn} has no revision {rv}"))?;
+            r.note = a["note"].as_str().unwrap_or("").to_string();
+            pl::save_in(&dir, &lib)?;
+            Ok(json!({ "pn": pn, "rev": rv, "note": a["note"] }))
+        }
         // BOM 行 ↔ 库: link(pn; pn 为空 = 取消链接)/ from_bom(把这一行存成新条目并链接)/ suggest(库给的建议)
-        "link" | "from_bom" | "suggest" => {
+        // B5: match(相似候选 + 版本状态)/ bind(same | new_rev)/ ignore
+        "link" | "from_bom" | "suggest" | "match" | "bind" | "ignore" => {
             let d = doc_target(a)?;
             let (scan, _) = doc_scan(&d, a["scope"].as_str().filter(|s| !s.is_empty()))?;
             let mut st = pla_ui::doc_jobs::DocState::load(&d.key);
@@ -2394,9 +2434,57 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
                 let out: Vec<Value> = rows.iter().map(|r| json!({ "row": r.key, "linked": r.link, "suggest": r.suggest })).collect();
                 return Ok(json!({ "document": d.label, "rows": out }));
             }
+            if action == "match" {
+                use pla_ui::part_match as pm;
+                let pool = pm::pool_of(&st.lib);
+                let names: std::collections::HashMap<&str, &str> = scan["lines"].as_array().into_iter().flatten().filter_map(|l| Some((l["key"].as_str()?, l["name"].as_str().unwrap_or("")))).collect();
+                let only = a["part"].as_str().map(|q| find_row(&rows, &st.tpl, q)).transpose()?;
+                let out: Vec<Value> = rows
+                    .iter()
+                    .filter(|r| !r.manual && only.as_ref().is_none_or(|k| &r.key == k))
+                    .filter_map(|r| {
+                        let name = names.get(r.key.as_str()).copied().unwrap_or("");
+                        let rev = pla_ui::part_revs::row_rev(&st.lib, &st.edits, &r.key);
+                        let cands: Vec<Value> = if r.spec.is_some() {
+                            Vec::new()
+                        } else {
+                            pla_ui::part_revs::row_candidates(&pool, &st.edits, &r.key, name)
+                                .iter()
+                                .map(|c| json!({ "pn": c.pn, "rev": c.rev, "currentRev": c.current, "score": (c.score.score * 10.0).round() / 10.0,
+                                                 "kind": c.score.kind, "tier": pm::tier(c), "suggestMajor": c.score.suggest_major(), "diff": c.diff,
+                                                 "name": st.lib.find(&c.pn).map(|e| e.name.clone()) }))
+                                .collect()
+                        };
+                        if cands.is_empty() && rev == pla_ui::part_revs::RowRev::None {
+                            return None;
+                        }
+                        Some(json!({ "row": r.key, "name": name, "linked": r.link, "revision": row_rev_json(&rev), "candidates": cands }))
+                    })
+                    .collect();
+                return Ok(json!({ "document": d.label, "thresholds": { "recommend": pm::RECOMMEND, "candidate": pm::CANDIDATE }, "rows": out }));
+            }
             let q = a["part"].as_str().ok_or("needs part (row key / part number / name)")?;
             let k = find_row(&rows, &st.tpl, q)?;
             let row = rows.iter().find(|r| r.key == k).unwrap();
+            if action == "bind" || action == "ignore" {
+                let p = a["pn"].as_str().ok_or("needs pn")?;
+                let msg = if action == "ignore" {
+                    pla_ui::part_revs::ignore(&mut st.edits, &k, p);
+                    format!("{q}: no longer suggesting {p}")
+                } else {
+                    let how = match a["mode"].as_str().unwrap_or("same") {
+                        "same" => pla_ui::part_revs::Bind::Same { rev: a["rev"].as_str().unwrap_or("").to_string() },
+                        "new_rev" => pla_ui::part_revs::Bind::NewRev { major: a["major"].as_bool().unwrap_or(false), note: a["note"].as_str().unwrap_or("").to_string() },
+                        m => return Err(format!("mode must be same | new_rev (got {m})")),
+                    };
+                    let pn = pla_ui::part_revs::bind(&mut st.lib, &mut st.edits, &k, p, how)?;
+                    pl::save_in(&dir, &st.lib)?;
+                    format!("{q} → {pn}")
+                };
+                pla_ui::bom_table::save_edits(&d.key, &st.edits)?;
+                let rev = pla_ui::part_revs::row_rev(&st.lib, &st.edits, &k);
+                return Ok(json!({ "document": d.label, "changed": [msg], "row": k, "revision": row_rev_json(&rev) }));
+            }
             let pn = if action == "link" {
                 match a["pn"].as_str().filter(|p| !p.is_empty()) {
                     Some(p) => {
@@ -2424,7 +2512,7 @@ fn parts_library_tool(a: &Value) -> Result<Value, String> {
             }
             Ok(out)
         }
-        x => Err(format!("unknown action {x} (search / get / add / update / remove / link / from_bom / suggest)")),
+        x => Err(format!("unknown action {x} (search / get / add / update / remove / link / from_bom / suggest / match / bind / ignore / revs / rev_note)")),
     }
 }
 

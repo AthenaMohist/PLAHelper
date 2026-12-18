@@ -158,10 +158,60 @@ pub fn rel_snapshot(key: &str, parts: &[Part], sheets: &Sheets) -> BTreeMap<Stri
                 ids: ids.get(&p.key).cloned().unwrap_or_else(|| if member.0.is_empty() { vec![] } else { vec![member.0.clone()] }),
                 sheet: sh.map(release::sheet_hash).unwrap_or_default(),
                 upload: sh.and_then(|s| s.uploaded.as_ref()).map(|u| format!("{} {}", u.file, u.date)).unwrap_or_default(),
+                rev: String::new(),
             };
             (p.key.clone(), snap)
         })
         .collect()
+}
+
+/// 外发记录 + 料号定版(B5, 用户 2026-12-18: 只在外发时与 ECN 一起定版): 先算各零件这次的版本写进快照, 记外发(新外发冻结 ECN /
+/// 同一批补发重算), 再把新版本写进零件库(说明取 ECN, 图纸只记路径)。返回 (R 版本, ECN 号, 写进库的 (料号, 版本))。
+/// 不存盘: 调用方存 history / 零件库 / BOM 填写(清了待升版标记)。
+#[allow(clippy::too_many_arguments)]
+pub fn rel_record(
+    hist: &mut release::History,
+    mut snapshot: BTreeMap<String, PartSnap>,
+    amend: bool,
+    doc_key: &str,
+    doc_label: &str,
+    lib: &mut Library,
+    edits: &mut Edits,
+    sheets: &Sheets,
+) -> (String, Option<String>, Vec<(String, String)>) {
+    let amend = amend && hist.last().is_some();
+    let ver = match hist.last() {
+        Some(l) if amend => l.ver.clone(),
+        _ => hist.next_ver(),
+    };
+    let src = format!("{doc_key}#{ver}");
+    let plans = crate::part_revs::plan_release(lib, edits, snapshot.keys().map(String::as_str), &src);
+    for p in &plans {
+        if let Some(s) = snapshot.get_mut(&p.key) {
+            s.rev = p.rev.clone();
+        }
+    }
+    let date = parts_lib::today();
+    let (ver, no) = hist.record(snapshot, &date, amend);
+    let ecn = no.as_ref().and_then(|n| hist.ecns.iter().find(|e| &e.no == n));
+    let label = match &no {
+        Some(n) => format!("{doc_label} {ver} {n}"),
+        None => format!("{doc_label} {ver}"),
+    };
+    let dir = drawing::dir(doc_key);
+    let drawings: BTreeMap<String, String> = plans
+        .iter()
+        .filter_map(|p| {
+            let s = sheets.get(&p.key)?;
+            let f = match s.uploaded.as_ref().filter(|u| u.locked) {
+                Some(u) => dir.join(&u.file),
+                None => drawing::file(&dir, s, "pdf"),
+            };
+            Some((p.key.clone(), f.display().to_string()))
+        })
+        .collect();
+    let revs = crate::part_revs::apply_release(lib, edits, &plans, ecn, &label, &src, &date, &drawings);
+    (ver, no, revs)
 }
 
 /// 各家的包内容(按当前 BOM / 填写 / 图)+ 总 BOM 的 CSV。

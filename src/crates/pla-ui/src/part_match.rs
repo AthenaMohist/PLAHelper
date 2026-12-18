@@ -203,7 +203,7 @@ pub struct Candidate {
     pub diff: String,
 }
 
-/// 零件库 → 候选池。现在按条目的 `keys`(还没版本记录); 版本(revs)接上后每版各自的指纹进池。
+/// 零件库 → 候选池: 有版本记录的按每版各自的指纹(最后一版 = 现行), 还有不属于任何一版的 `keys`(还没定版)按现行进池。
 pub fn pool_of(lib: &crate::parts_lib::Library) -> Vec<PoolItem> {
     let mut out = Vec::new();
     for e in &lib.entries {
@@ -215,9 +215,18 @@ pub fn pool_of(lib: &crate::parts_lib::Library) -> Vec<PoolItem> {
         if pn.is_empty() {
             continue;
         }
-        for k in &e.keys {
+        let n = e.revs.len();
+        for (i, r) in e.revs.iter().enumerate() {
+            for k in &r.keys {
+                if let Some(print) = Print::parse(k) {
+                    out.push(PoolItem { pn: pn.clone(), rev: r.rev.clone(), current: i + 1 == n, name: e.name.clone(), print });
+                }
+            }
+        }
+        let cur = e.revs.last().map(|r| r.rev.clone()).unwrap_or_default();
+        for k in e.keys.iter().filter(|k| !e.revs.iter().any(|r| r.keys.contains(k))) {
             if let Some(print) = Print::parse(k) {
-                out.push(PoolItem { pn: pn.clone(), rev: String::new(), current: true, name: e.name.clone(), print });
+                out.push(PoolItem { pn: pn.clone(), rev: cur.clone(), current: true, name: e.name.clone(), print });
             }
         }
     }
@@ -281,6 +290,9 @@ pub struct Rev {
     /// 来源: "<文档> R3 ECN-002"; 首次外发定 A01 时只有 "<文档> R1"。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ecn: String,
+    /// 机器用: 定版的那次外发 `<文档 key>#<R 版本>`(同一批补发认它, 改这一版而不是再升一版)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub src: String,
 }
 
 const REV_LETTERS: &str = "ABCDEFGHJKLMNPRSTUVWXYZ";

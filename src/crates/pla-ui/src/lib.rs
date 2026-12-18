@@ -23,6 +23,7 @@ pub mod notes_table;
 pub mod notes_ui;
 pub mod params;
 pub mod part_match;
+pub mod part_revs;
 pub mod parts_lib;
 pub mod plasticity_config;
 pub mod prefs;

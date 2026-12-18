@@ -242,6 +242,12 @@ pub struct Edits {
     /// PCBA 组 id → 最近一次见到的组名(组不在当前范围时显示用)。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pcba_names: BTreeMap<String, String>,
+    /// B5: 行 key → 待升版(人点了「新版本」或「升版」; 外发时与 ECN 一起定版)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rev_pending: BTreeMap<String, crate::part_revs::RevPending>,
+    /// B5: 行 key → 不再推荐的料号(相似匹配点了「忽略」)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub match_ignore: BTreeMap<String, Vec<String>>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -366,6 +372,14 @@ impl Edits {
         }
         if let Some(pn) = self.links.remove(old) {
             self.links.entry(new.into()).or_insert(pn);
+            changed = true;
+        }
+        if let Some(p) = self.rev_pending.remove(old) {
+            self.rev_pending.entry(new.into()).or_insert(p);
+            changed = true;
+        }
+        if let Some(v) = self.match_ignore.remove(old) {
+            self.match_ignore.entry(new.into()).or_insert(v);
             changed = true;
         }
         if let Some(i) = self.excluded.iter().position(|k| k == old) {
