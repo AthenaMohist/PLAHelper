@@ -29,8 +29,8 @@ pub struct RevPending {
 pub enum RowRev {
     /// 没链接 / 条目找不到 / 标准件 / 手动行。
     None,
-    /// 链接了, 条目还没有版本记录(首次外发定 A01)。
-    Unreleased,
+    /// 链接了, 条目还没有版本记录(首次外发定 A01)。pending = 标了新版本(Some(大改?)): 同一批里有原版时在 A01 之上升版。
+    Unreleased { pending: Option<bool> },
     /// 指纹属于某一版(rev ≠ current = 用的是旧版)。
     At { rev: String, current: String },
     /// 指纹不在任何一版: 绑定后模型改过, 或绑成了新版本。next = 已标待升版时外发会定的版本。
@@ -48,7 +48,7 @@ pub fn row_rev(lib: &Library, edits: &Edits, key: &str) -> RowRev {
     if !e.spec.is_empty() {
         return RowRev::None;
     }
-    let Some(cur) = e.revs.last() else { return RowRev::Unreleased };
+    let Some(cur) = e.revs.last() else { return RowRev::Unreleased { pending: edits.rev_pending.get(key).map(|p| p.major) } };
     if let Some(r) = pm::rev_of(&e.revs, key) {
         return RowRev::At { rev: r.rev.clone(), current: cur.rev.clone() };
     }
@@ -125,8 +125,13 @@ pub struct RevPlan {
 }
 
 /// 外发前: 算出每个已链接零件这次的版本(写进外发快照)。`src` = `<文档 key>#<R 版本>`。
+/// 同一料号在这一批里有几种几何: 没标待升版的(原版)先定, 标了的在它之上升版; 同一批里同类的并进同一版。
 pub fn plan_release<'a>(lib: &Library, edits: &Edits, keys: impl IntoIterator<Item = &'a str>, src: &str) -> Vec<RevPlan> {
+    let mut keys: Vec<&str> = keys.into_iter().collect();
+    keys.sort_by_key(|k| edits.rev_pending.contains_key(*k));
     let mut out: Vec<RevPlan> = Vec::new();
+    // 这一批里每个料号: (没标的定的版, 标了的定的版)
+    let mut batch: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for key in keys {
         if Print::parse(key).is_none() {
             continue;
@@ -140,17 +145,30 @@ pub fn plan_release<'a>(lib: &Library, edits: &Edits, keys: impl IntoIterator<It
             out.push(RevPlan { key: key.into(), pn, rev: r.rev.clone(), set: false });
             continue;
         }
-        // 同一料号在这批里已经定了新版(两个指纹绑到同一料号)→ 并进去
-        if let Some(p) = out.iter().find(|p| p.pn == pn && p.set) {
-            let rev = p.rev.clone();
-            out.push(RevPlan { key: key.into(), pn, rev, set: true });
-            continue;
-        }
-        let rev = match e.revs.last() {
-            None => pm::FIRST_REV.to_string(),
-            Some(last) if last.src == src => last.rev.clone(),
-            Some(last) => pm::next_rev(&last.rev, edits.rev_pending.get(key).is_some_and(|p| p.major)),
+        let pending = edits.rev_pending.get(key);
+        let b = batch.entry(pn.clone()).or_default();
+        let rev = match pending {
+            // 没标: 这批里已有原版 → 并进; 否则 首版 / 同一批补发改这一版 / 小改
+            None => match (&b.0, e.revs.last()) {
+                (Some(r), _) => r.clone(),
+                (None, None) => pm::FIRST_REV.to_string(),
+                (None, Some(last)) if last.src == src => last.rev.clone(),
+                (None, Some(last)) => pm::next_rev(&last.rev, false),
+            },
+            // 标了: 这批里已有标过的 → 并进; 否则在(这批的原版 / 库里现行版)之上升; 库里没有任何版本 → 首版
+            Some(p) => match (&b.1, &b.0, e.revs.last()) {
+                (Some(r), ..) => r.clone(),
+                (None, Some(base), _) => pm::next_rev(base, p.major),
+                (None, None, None) => pm::FIRST_REV.to_string(),
+                (None, None, Some(last)) if last.src == src => last.rev.clone(),
+                (None, None, Some(last)) => pm::next_rev(&last.rev, p.major),
+            },
         };
+        if pending.is_some() {
+            b.1 = Some(rev.clone());
+        } else {
+            b.0 = Some(rev.clone());
+        }
         out.push(RevPlan { key: key.into(), pn, rev, set: true });
     }
     out
@@ -186,7 +204,7 @@ pub fn apply_release(
             e.keys.push(p.key.clone());
         }
         let drawing = drawings.get(&p.key).cloned().unwrap_or_default();
-        match e.revs.last_mut().filter(|r| r.src == src && r.rev == p.rev) {
+        match e.revs.iter_mut().rev().find(|r| r.src == src && r.rev == p.rev) {
             // 同一批(补发, 或这批里同料号的另一个指纹): 改这一版
             Some(r) => {
                 if !r.keys.iter().any(|k| k == &p.key) {
@@ -231,7 +249,7 @@ mod tests {
         let mut lib = lib_with("P-1", &k1);
         let mut ed = Edits::default();
         ed.links.insert(k1.clone(), "P-1".into());
-        assert_eq!(row_rev(&lib, &ed, &k1), RowRev::Unreleased);
+        assert_eq!(row_rev(&lib, &ed, &k1), RowRev::Unreleased { pending: None });
         // R1: 定 A01
         let plans = plan_release(&lib, &ed, [k1.as_str()], "doc#R1");
         assert_eq!(plans[0].rev, "A01");
@@ -292,6 +310,29 @@ mod tests {
         let r = lib.entries[0].revs.last().unwrap();
         assert_eq!((r.rev.as_str(), r.note.as_str(), r.ecn.as_str()), ("B01", "模型修改; 加安装孔; 客户要求", "doc R3 ECN-002"));
         assert!(ed.rev_pending.is_empty());
+    }
+
+    #[test]
+    fn first_release_with_old_and_new_geometry() {
+        // model1 演示的情形: 库里只有原版(还没定版), 同文档里另一个零件绑成"新版本(大改)" → 首次外发 原版 A01、新的 B01
+        let old = key(100.0, "Plane6");
+        let new = key(100.0, "Cylinder1.Plane7");
+        let mut lib = lib_with("P-1", &old);
+        let mut ed = Edits::default();
+        ed.links.insert(old.clone(), "P-1".into());
+        bind(&mut lib, &mut ed, &new, "P-1", Bind::NewRev { major: true, note: String::new() }).unwrap();
+        assert_eq!(row_rev(&lib, &ed, &new), RowRev::Unreleased { pending: Some(true) });
+        // 顺序无关: 标了的排在原版之后
+        let plans = plan_release(&lib, &ed, [new.as_str(), old.as_str()], "doc#R1");
+        let rev_of_key = |k: &str| plans.iter().find(|p| p.key == k).unwrap().rev.clone();
+        assert_eq!((rev_of_key(&old), rev_of_key(&new)), ("A01".to_string(), "B01".to_string()));
+        apply_release(&mut lib, &mut ed, &plans, None, "doc R1", "doc#R1", "d", &BTreeMap::new());
+        assert_eq!(lib.entries[0].revs.iter().map(|r| r.rev.as_str()).collect::<Vec<_>>(), vec!["A01", "B01"]);
+        assert_eq!(row_rev(&lib, &ed, &old), RowRev::At { rev: "A01".into(), current: "B01".into() }, "原版现在是旧版");
+        assert_eq!(row_rev(&lib, &ed, &new), RowRev::At { rev: "B01".into(), current: "B01".into() });
+        // 同一批补发: 不变, 不重复建版
+        let plans = plan_release(&lib, &ed, [old.as_str(), new.as_str()], "doc#R1");
+        assert!(plans.iter().all(|p| !p.set));
     }
 
     #[test]

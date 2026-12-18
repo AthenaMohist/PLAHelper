@@ -2229,7 +2229,9 @@ fn row_rev_json(r: &pla_ui::part_revs::RowRev) -> Value {
     use pla_ui::part_revs::RowRev;
     match r {
         RowRev::None => Value::Null,
-        RowRev::Unreleased => json!({ "state": "unreleased", "note": "linked; revision A01 is set at the first release" }),
+        RowRev::Unreleased { pending: None } => json!({ "state": "unreleased", "note": "linked; revision A01 is set at the first release" }),
+        RowRev::Unreleased { pending: Some(major) } => json!({ "state": "unreleased", "pendingMajor": major,
+            "note": format!("marked as a new {} revision: at the first release the original geometry gets A01 and this one {}", if *major { "major" } else { "minor" }, if *major { "B01" } else { "A02" }) }),
         RowRev::At { rev, current } => json!({ "state": if rev == current { "current" } else { "old_revision" }, "rev": rev, "current": current }),
         RowRev::Modified { current, next, suggest_major, diff } => {
             json!({ "state": "modified", "current": current, "pendingNext": next, "suggestMajor": suggest_major, "diff": diff })

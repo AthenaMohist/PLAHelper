@@ -126,12 +126,16 @@ fn size_score(a: &Print, b: &Print) -> f64 {
     (-3.0 * m).exp()
 }
 
-/// 拓扑分 T = 1 − Σ|各类面数差| / max(总面数)。
+/// 小零件加一个孔就多 1–3 个面: 分母加这个数, 免得 6 面的方块打一个孔就算"四分之一的面变了"
+/// (model1 实测 2026-12-18: 方块 Box.002 → 加一个孔的 Box.006, 不加时只有 89 分, 掉出推荐档)。
+const TOPO_SLACK: f64 = 6.0;
+
+/// 拓扑分 T = 1 − Σ|各类面数差| / (max(总面数) + TOPO_SLACK)。
 fn topo_score(a: &Print, b: &Print) -> f64 {
     let keys: std::collections::BTreeSet<&String> = a.faces.keys().chain(b.faces.keys()).collect();
     let d: u32 = keys.iter().map(|k| a.faces.get(*k).copied().unwrap_or(0).abs_diff(b.faces.get(*k).copied().unwrap_or(0))).sum();
-    let n = a.face_total().max(b.face_total()).max(1);
-    (1.0 - d as f64 / n as f64).max(0.0)
+    let n = a.face_total().max(b.face_total()) as f64 + TOPO_SLACK;
+    (1.0 - d as f64 / n).max(0.0)
 }
 
 /// 模型里的 `now` 对库里的 `lib` 打分。
@@ -393,6 +397,20 @@ mod tests {
         assert!(s.score >= CANDIDATE, "{s:?}");
         assert!(s.suggest_major());
         assert!(diff_text(&b, &a).contains("+1"));
+    }
+
+    #[test]
+    fn real_model1_box_plus_hole_is_recommended() {
+        // model1 实测(2026-12-18): Box.002 方块 → Box.006 同尺寸多一个孔
+        let old = Print::parse("447040|35087|21.755/21.755/22.723|Plane6|0").unwrap();
+        let new = Print::parse("446960|35190|21.757/21.757/22.72|Cylinder1.Plane7|0").unwrap();
+        let s = score(&new, &old);
+        assert!(s.score >= RECOMMEND, "{s:?}");
+        assert!(s.suggest_major(), "多了孔 = 拓扑变了 → 建议大改");
+        // 同文档里厚度差 15 mm 的另一块板(Box.001): 只是候选, 不推荐
+        let other = Print::parse("355920|30353|17.321/21.755/22.723|Plane6|-1").unwrap();
+        let s = score(&other, &old);
+        assert!(s.score >= CANDIDATE && s.score < RECOMMEND, "{s:?}");
     }
 
     #[test]

@@ -8468,7 +8468,11 @@ impl PlaApp {
                                             _ => tr("零件库: 存入 / 链接", "Parts library: save / link").to_string(),
                                         };
                                         match &rrev {
-                                            RowRev::Unreleased => tip = t!("{tip}\n还没定版(首次外发定 A01)", "{tip}\nNo revision yet (A01 is set at the first release)"),
+                                            RowRev::Unreleased { pending: None } => tip = t!("{tip}\n还没定版(首次外发定 A01)", "{tip}\nNo revision yet (A01 is set at the first release)"),
+                                            RowRev::Unreleased { pending: Some(major) } => {
+                                                let n = if *major { "B01" } else { "A02" };
+                                                tip = t!("{tip}\n标为新版本: 首次外发时原版定 A01、这个定 {n}", "{tip}\nMarked as a new revision: at the first release the original gets A01 and this one {n}");
+                                            }
                                             RowRev::At { rev, current } if rev == current => tip = t!("{tip}\n版本 {rev}", "{tip}\nRevision {rev}"),
                                             RowRev::At { rev, current } => tip = t!("{tip}\n用的是旧版 {rev}(现行 {current})", "{tip}\nThis is old revision {rev} (current {current})"),
                                             RowRev::Modified { current, next, diff, .. } => {
@@ -8505,8 +8509,29 @@ impl PlaApp {
                                                             let s = if rev == current { t!("版本 {rev}", "Revision {rev}") } else { t!("旧版 {rev}(现行 {current})", "Old revision {rev} (current {current})") };
                                                             ui.label(egui::RichText::new(s).color(if rev == current { COL_MUTED } else { COL_YELLOW }));
                                                         }
-                                                        RowRev::Unreleased => {
-                                                            ui.label(egui::RichText::new(tr("还没定版: 首次外发定 A01", "No revision yet: A01 is set at the first release")).color(COL_MUTED));
+                                                        RowRev::Unreleased { pending } => {
+                                                            let s = match pending {
+                                                                None => tr("还没定版: 首次外发定 A01", "No revision yet: A01 is set at the first release").to_string(),
+                                                                Some(true) => tr("标为新版本(大改): 首次外发原版 A01、这个 B01", "Marked new revision (major): first release gives the original A01, this one B01").to_string(),
+                                                                Some(false) => tr("标为新版本(小改): 首次外发原版 A01、这个 A02", "Marked new revision (minor): first release gives the original A01, this one A02").to_string(),
+                                                            };
+                                                            ui.label(egui::RichText::new(s).color(if pending.is_some() { COL_YELLOW } else { COL_MUTED }));
+                                                            if pending.is_some() {
+                                                                ui.horizontal(|ui| {
+                                                                    if ui.button(tr("改为小改", "Make it minor")).clicked() {
+                                                                        lib_acts.push(LibAct::Bind(r.key.clone(), pn.clone(), pla_ui::part_revs::Bind::NewRev { major: false, note: String::new() }));
+                                                                        ui.memory_mut(|m| m.close_popup());
+                                                                    }
+                                                                    if ui.button(tr("改为大改", "Make it major")).clicked() {
+                                                                        lib_acts.push(LibAct::Bind(r.key.clone(), pn.clone(), pla_ui::part_revs::Bind::NewRev { major: true, note: String::new() }));
+                                                                        ui.memory_mut(|m| m.close_popup());
+                                                                    }
+                                                                    if ui.button(tr("就是原版", "It is the original")).clicked() {
+                                                                        lib_acts.push(LibAct::Bind(r.key.clone(), pn.clone(), pla_ui::part_revs::Bind::Same { rev: String::new() }));
+                                                                        ui.memory_mut(|m| m.close_popup());
+                                                                    }
+                                                                });
+                                                            }
                                                         }
                                                         RowRev::Modified { current, next, suggest_major, diff } => {
                                                             ui.label(egui::RichText::new(t!("模型已改, 与 {current} 不同", "Modified vs revision {current}")).color(COL_YELLOW));
