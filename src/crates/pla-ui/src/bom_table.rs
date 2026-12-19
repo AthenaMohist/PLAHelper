@@ -303,26 +303,115 @@ pub fn member_groups(member: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 一个实例(bom.scan 的 member)在哪个 PCBA 组里(路径上第一个标过的组) → (标记, 现在的组名, 在路径里第几层)。
-/// 标记 = kits 里认出它的那一项(组 id; 老标记是组名)。
-pub fn kit_of(member: &Value, kits: &[String]) -> Option<(String, String, usize)> {
+/// 标记的组件 + 内容相同的组(用户 2026-12-20: testjig 里 index1/newindex.001 与 index2/newindex 是同一个模组,
+/// 不该标两次)。内容 = 组里各零件 key 及个数(含子组里的); 与某个标记的组内容完全一样、又不是它的上 / 下级的组, 算这个组件的另一份。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kits {
+    marks: Vec<String>,
+    /// 组 id → 它是哪个标记的另一份。
+    alias: BTreeMap<String, String>,
+}
+
+impl Kits {
+    pub fn resolve(scan: &Value, marks: &[String]) -> Kits {
+        let mut k = Kits { marks: marks.to_vec(), alias: BTreeMap::new() };
+        if marks.is_empty() {
+            return k;
+        }
+        // 各组的内容 + 上级组
+        let mut content: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut names: BTreeMap<String, String> = BTreeMap::new();
+        let mut ancestors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let has_ids = scan["lines"].as_array().into_iter().flatten().flat_map(|l| l["members"].as_array().into_iter().flatten()).any(|m| m["gpath"].is_array());
+        if !has_ids {
+            return k; // 老扫描没有组 id: 认不出"另一份"
+        }
+        for line in scan["lines"].as_array().into_iter().flatten() {
+            let key = line["key"].as_str().unwrap_or("");
+            for m in line["members"].as_array().into_iter().flatten() {
+                let gs = member_groups(m);
+                for (i, (id, name)) in gs.iter().enumerate() {
+                    *content.entry(id.clone()).or_default().entry(key.to_string()).or_default() += 1;
+                    names.insert(id.clone(), name.clone());
+                    let a = ancestors.entry(id.clone()).or_default();
+                    for (up, _) in &gs[..i] {
+                        if !a.contains(up) {
+                            a.push(up.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let related = |a: &str, b: &str| ancestors.get(a).is_some_and(|v| v.iter().any(|x| x == b)) || ancestors.get(b).is_some_and(|v| v.iter().any(|x| x == a));
+        // 标记 → 实际的组(按 id; 老标记按组名, 可能几个)
+        for mark in marks {
+            let ids: Vec<&String> = names.iter().filter(|(id, n)| *id == mark || *n == mark).map(|(id, _)| id).collect();
+            for mid in ids {
+                let Some(c) = content.get(mid) else { continue };
+                for (gid, gc) in &content {
+                    if gid == mid || gc != c || marks.contains(gid) || names.get(gid) == Some(mark) || k.alias.contains_key(gid) || related(gid, mid) {
+                        continue;
+                    }
+                    // 已经在别的标记里面的组不另算(套在另一份里的同内容组 = 包装, 下面只留最里层)
+                    if ancestors.get(gid).is_some_and(|v| v.iter().any(|x| marks.contains(x))) {
+                        continue;
+                    }
+                    k.alias.insert(gid.clone(), mark.clone());
+                }
+            }
+        }
+        // 同内容的组一层套一层(外面只是包装, 如 index 2 里只有 newIndex): 留最里层, 与标记的那一份对应
+        let wrappers: Vec<String> = k.alias.keys().filter(|g| k.alias.keys().any(|x| x != *g && ancestors.get(x).is_some_and(|v| v.contains(g)))).cloned().collect();
+        for g in wrappers {
+            k.alias.remove(&g);
+        }
+        k
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    /// 自动认出的另一份: (组 id, 对应的标记)。
+    pub fn aliases(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.alias.iter()
+    }
+
+    /// 某个组 id(或老标记的组名)属于哪个标记。
+    pub fn mark_of(&self, id: &str, name: &str) -> Option<String> {
+        self.marks.iter().find(|k| *k == id || *k == name).cloned().or_else(|| self.alias.get(id).cloned())
+    }
+}
+
+/// 一个实例(bom.scan 的 member)在哪个组件里(路径上第一个标过的组或其另一份) → (标记, 现在的组名, 在路径里第几层, 这一份的组 id)。
+/// 标记 = 认出它的那一项(组 id; 老标记是组名)。
+pub fn kit_of(member: &Value, kits: &Kits) -> Option<(String, String, usize)> {
+    kit_copy_of(member, kits).map(|(k, n, i, _)| (k, n, i))
+}
+
+fn kit_copy_of(member: &Value, kits: &Kits) -> Option<(String, String, usize, String)> {
     if kits.is_empty() {
         return None;
     }
-    member_groups(member).into_iter().enumerate().find_map(|(i, (id, name))| kits.iter().find(|k| **k == id || **k == name).map(|k| (k.clone(), name, i)))
+    member_groups(member).into_iter().enumerate().find_map(|(i, (id, name))| kits.mark_of(&id, &name).map(|k| (k, name, i, id)))
 }
 
-/// 一个 PCBA 组: 标记(行 key = group_key(id))、现在的组名、套数(组里各零件实例数的最小值 = 组复制了几份)、路径到这个组为止。
+/// 一个组件: 标记(行 key = group_key(id))、现在的组名、套数、路径到这个组为止、各份(组 id, 组名, 路径)。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kit {
     pub id: String,
     pub name: String,
     pub qty: u64,
     pub path: String,
+    pub copies: Vec<(String, String, String)>,
 }
 
-/// 当前扫描里出现的 PCBA 组。
-pub fn kit_counts(scan: &Value, kits: &[String]) -> Vec<Kit> {
+/// 当前扫描里出现的组件。套数 = 认出的份数(各份组 id 不同); 老扫描没有组 id 时 = 组里各零件实例数的最小值。
+pub fn kit_counts(scan: &Value, marks: &[String]) -> Vec<Kit> {
+    kit_counts_in(scan, &Kits::resolve(scan, marks))
+}
+
+pub fn kit_counts_in(scan: &Value, kits: &Kits) -> Vec<Kit> {
     let mut out: Vec<(Kit, BTreeMap<String, u64>)> = Vec::new();
     if kits.is_empty() {
         return Vec::new();
@@ -330,28 +419,39 @@ pub fn kit_counts(scan: &Value, kits: &[String]) -> Vec<Kit> {
     for line in scan["lines"].as_array().into_iter().flatten() {
         let key = line["key"].as_str().unwrap_or("");
         for m in line["members"].as_array().into_iter().flatten() {
-            if let Some((id, name, depth)) = kit_of(m, kits) {
+            if let Some((id, name, depth, copy)) = kit_copy_of(m, kits) {
+                let path: Vec<&str> = m["path"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
+                let upto = path.get(..=depth).map(|p| p.join(" / ")).unwrap_or_else(|| name.clone());
                 let i = match out.iter().position(|o| o.0.id == id) {
                     Some(i) => i,
                     None => {
-                        let path: Vec<&str> = m["path"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
-                        let upto = path.get(..=depth).map(|p| p.join(" / ")).unwrap_or_else(|| name.clone());
-                        out.push((Kit { id, name, qty: 1, path: upto }, BTreeMap::new()));
+                        out.push((Kit { id: id.clone(), name: name.clone(), qty: 1, path: upto.clone(), copies: Vec::new() }, BTreeMap::new()));
                         out.len() - 1
                     }
                 };
+                let kit = &mut out[i].0;
+                if !kit.copies.iter().any(|c| c.0 == copy) {
+                    kit.copies.push((copy.clone(), name.clone(), upto.clone()));
+                }
+                // 名称 / 路径取标记的那一份(不是自动认出的另一份)
+                if copy == id {
+                    kit.name = name;
+                    kit.path = upto;
+                }
                 *out[i].1.entry(key.to_string()).or_default() += 1;
             }
         }
     }
-    out.into_iter().map(|(mut k, c)| {
-        k.qty = c.values().copied().min().unwrap_or(1).max(1);
-        k
-    }).collect()
+    out.into_iter()
+        .map(|(mut k, c)| {
+            k.qty = if k.copies.len() > 1 { k.copies.len() as u64 } else { c.values().copied().min().unwrap_or(1).max(1) };
+            k
+        })
+        .collect()
 }
 
-/// 这一行在 PCBA 组外还有几个实例(全部在组里 = 0)。
-pub fn qty_outside_kits(line: &Value, kits: &[String]) -> u64 {
+/// 这一行在组件外还有几个实例(全部在组件里 = 0)。
+pub fn qty_outside_kits(line: &Value, kits: &Kits) -> u64 {
     let qty = line["qty"].as_u64().unwrap_or(0);
     if kits.is_empty() {
         return qty;
@@ -550,12 +650,13 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
         Row { key, cells: t.columns.iter().map(|c| vals.get(&c.id).cloned().unwrap_or_default()).collect(), overridden, from_lib, manual, link, suggest, spec }
     };
     // PCBA 组: 整组一行, 放在组里第一个零件原来的位置; 组里的零件只按组外剩下的数量列
-    let kits = kit_counts(scan, &e.pcba);
+    let kset = Kits::resolve(scan, &e.pcba);
+    let kits = kit_counts_in(scan, &kset);
     let mut kit_done: Vec<String> = Vec::new();
     for line in scan["lines"].as_array().into_iter().flatten() {
         let key = line["key"].as_str().unwrap_or("").to_string();
         for m in line["members"].as_array().into_iter().flatten() {
-            let Some((id, _, _)) = kit_of(m, &e.pcba) else { continue };
+            let Some((id, _, _)) = kit_of(m, &kset) else { continue };
             if kit_done.contains(&id) {
                 continue;
             }
@@ -579,7 +680,7 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
         if e.excluded.contains(&key) {
             continue;
         }
-        let outside = qty_outside_kits(line, &e.pcba);
+        let outside = qty_outside_kits(line, &kset);
         if outside == 0 && line["qty"].as_u64().unwrap_or(0) > 0 {
             continue;
         }
@@ -745,7 +846,7 @@ mod tests {
         e.pcba = vec!["Main PCBA".into()];
         let (rows, _) = build(&scan, &t, &e, &crate::parts_lib::Library::default());
         assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["plate", "@grp:Main PCBA", "screw"]);
-        assert_eq!(rows[1].cells[col("per_set")], "1", "老 board / board2 是不同 key, 套数取最小值 1");
+        assert_eq!(rows[1].cells[col("per_set")], "2", "老标记按组名认出两个组(id 7 / 8)= 2 份");
         // 取消标记 → 回到逐个零件
         e.pcba.clear();
         assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 4);
@@ -753,6 +854,40 @@ mod tests {
         e.pcba.push("7".into());
         e.excluded.push(group_key("7"));
         assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 3);
+    }
+
+    #[test]
+    fn identical_groups_are_copies_of_one_kit() {
+        // testjig: index1/newindex.001 与 index2/newindex 内容一样(名字不同)→ 只标一个, 一行 ×2
+        let t = builtin();
+        let m = |id: &str, gp: &[(&str, &str)]| json!({ "id": id, "name": "x", "path": gp.iter().map(|g| g.1).collect::<Vec<_>>(), "gpath": gp.iter().map(|g| g.0).collect::<Vec<_>>() });
+        let a = [("1", "index1"), ("11", "newindex.001")];
+        let b = [("2", "index2"), ("12", "newindex")];
+        let c = [("3", "other")];
+        let scan = json!({ "lines": [
+            { "key": "arm", "name": "Arm", "qty": 2, "material": "", "path": "", "members": [m("a1", &a), m("a2", &b)] },
+            { "key": "pin", "name": "Pin", "qty": 5, "material": "", "path": "", "members": [m("p1", &a), m("p2", &a), m("p3", &b), m("p4", &b), m("p5", &c)] },
+        ]});
+        let mut e = Edits::default();
+        e.pcba.push("11".into());
+        let k = kit_counts(&scan, &e.pcba);
+        assert_eq!(k.len(), 1);
+        assert_eq!((k[0].name.as_str(), k[0].qty, k[0].copies.len()), ("newindex.001", 2, 2));
+        assert_eq!(k[0].copies[1].0, "12", "另一份取里层的 newindex, 不是只包着它的 index2");
+        let (rows, _) = build(&scan, &t, &e, &crate::parts_lib::Library::default());
+        let col = |id: &str| t.columns.iter().position(|c| c.id == id).unwrap();
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["@grp:11", "pin"], "外层 index1 / index2 内容也一样, 但它们是另一份的上级, 不另算");
+        assert_eq!(rows[0].cells[col("per_set")], "2");
+        assert_eq!(rows[1].cells[col("per_set")], "1", "组件外只剩 other 里的 1 个销");
+        // 内容不同(少一个销)→ 不算另一份
+        let scan2 = json!({ "lines": [
+            { "key": "arm", "name": "Arm", "qty": 2, "material": "", "path": "", "members": [m("a1", &a), m("a2", &b)] },
+            { "key": "pin", "name": "Pin", "qty": 3, "material": "", "path": "", "members": [m("p1", &a), m("p2", &a), m("p3", &b)] },
+        ]});
+        assert_eq!(kit_counts(&scan2, &e.pcba)[0].qty, 1);
+        // 两个都标了 → 各自一行(不互相合并)
+        e.pcba.push("12".into());
+        assert_eq!(kit_counts(&scan, &e.pcba).len(), 2);
     }
 
     #[test]

@@ -696,6 +696,8 @@ pub fn units_from(scan: &Value, geom: &Value, pcba: &[String]) -> Vec<Unit> {
     };
     let mut out: Vec<Unit> = Vec::new();
     let mut groups: BTreeMap<String, Unit> = BTreeMap::new();
+    // 标记的组件 + 内容相同的另一份(各份分别是一个单元, 分别装)
+    let kset = crate::bom_table::Kits::resolve(scan, pcba);
     for l in scan["lines"].as_array().into_iter().flatten() {
         let spec = crate::std_parts::classify(&l["shape"]);
         for m in l["members"].as_array().into_iter().flatten() {
@@ -709,7 +711,7 @@ pub fn units_from(scan: &Value, geom: &Value, pcba: &[String]) -> Vec<Unit> {
             let Some(bb) = g.and_then(|g| bbox_of(&g["bbox"])).or_else(|| bbox_of(&m["bbox"])) else { continue };
             // PCBA 组成员 → 并进组单元
             let gpath: Vec<String> = m["gpath"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from).or_else(|| x.as_u64().map(|n| n.to_string()))).collect();
-            if let Some(gid) = gpath.iter().find(|g| pcba.contains(g)) {
+            if let Some(gid) = gpath.iter().find(|g| kset.mark_of(g, "").is_some()) {
                 let gname = m["path"].as_array().and_then(|p| p.get(gpath.iter().position(|x| x == gid).unwrap_or(0))).and_then(|x| x.as_str()).unwrap_or("PCBA").to_string();
                 let e = groups.entry(gid.clone()).or_insert_with(|| Unit { id: format!("g:{gid}"), name: gname, bbox: bb, axis: None, fastener: false, spec: String::new() });
                 for j in 0..3 {

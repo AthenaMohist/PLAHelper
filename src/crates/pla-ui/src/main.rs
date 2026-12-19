@@ -6707,11 +6707,18 @@ impl PlaApp {
             let cols = &self.bom_tpl.columns;
             let whole_import = pla_ui::drawing::import_is_whole_model(&v["lines"]);
             let bought_groups = pla_ui::doc_jobs::bought_groups(&self.draw_sheets.purchased, &self.bom_edits, v);
+            let kset = pla_ui::bom_table::Kits::resolve(v, &self.bom_edits.pcba);
             for r in rows.iter().filter(|r| !r.manual) {
                 let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
-                if r.key.starts_with(pla_ui::bom_table::GROUP_KEY) {
-                    // PCBA 组: 不出零件图; 料号 / 名称给装配图明细那一行
-                    infos.insert(r.key.clone(), pla_ui::drawing::RowInfo { pn: get("pn"), name: get("name"), material: get("material"), finish: get("finish") });
+                if let Some(mark) = r.key.strip_prefix(pla_ui::bom_table::GROUP_KEY) {
+                    // 组件: 不出零件图; 料号 / 名称给装配图明细那一行(自动认出的另一份也用这一行)
+                    let info = pla_ui::drawing::RowInfo { pn: get("pn"), name: get("name"), material: get("material"), finish: get("finish") };
+                    for (gid, m) in kset.aliases() {
+                        if m == mark {
+                            infos.insert(pla_ui::bom_table::group_key(gid), info.clone());
+                        }
+                    }
+                    infos.insert(r.key.clone(), info);
                     continue;
                 }
                 let line = v["lines"].as_array().into_iter().flatten().find(|l| l["key"].as_str() == Some(r.key.as_str()));
@@ -6725,7 +6732,7 @@ impl PlaApp {
                         title.insert(id.to_string(), x);
                     }
                 }
-                let qty = line.map(|l| pla_ui::bom_table::qty_outside_kits(l, &self.bom_edits.pcba)).unwrap_or(1);
+                let qty = line.map(|l| pla_ui::bom_table::qty_outside_kits(l, &kset)).unwrap_or(1);
                 title.insert("qty".into(), qty.to_string());
                 // 外购 / 标准件(螺钉 / 销 / 轴承 …): 同外购一样不进批量, 单张还能出; BOM「来源」列人填过就按它
                 let nm = if get("name").is_empty() { member.1.clone() } else { get("name") };
@@ -8196,8 +8203,8 @@ impl PlaApp {
                             egui::CollapsingHeader::new(t!("组件(已标 {})", "Kits ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "在 Plasticity 大纲里选组(可多选), 选好类别后点「标记」: 整组算一个零件 —— BOM 里一行(名称 = 组名, 数量 = 套数, 备注 = 类别, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件。组改名后标记跟着走",
-                                        "Select groups in Plasticity's outliner (several at once is fine), pick a category, then click Mark: each counts as one part - one BOM row (name = group name, qty = number of copies, remark = category, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased. Renaming the group keeps the mark",
+                                        "在 Plasticity 大纲里选组(可多选), 选好类别后点「标记」: 整组算一个零件 —— BOM 里一行(名称 = 组名, 数量 = 套数, 备注 = 类别, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件。组改名后标记跟着走。内容完全相同的其它组(同样的零件、同样的个数)自动算同一个组件的另一份, 只标一个就行",
+                                        "Select groups in Plasticity's outliner (several at once is fine), pick a category, then click Mark: each counts as one part - one BOM row (name = group name, qty = number of copies, remark = category, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased. Renaming the group keeps the mark. Other groups with exactly the same contents (same parts, same counts) count as more copies of the same kit automatically - mark just one",
                                     ))
                                     .size(11.0)
                                     .color(COL_MUTED),
@@ -8243,7 +8250,14 @@ impl PlaApp {
                                         match kits_now.iter().find(|k| &k.id == id) {
                                             Some(k) => {
                                                 ui.label(egui::RichText::new(&k.name).strong());
-                                                ui.label(egui::RichText::new(format!("×{}  {}", k.qty, k.path)).size(11.0).color(COL_MUTED));
+                                                let r = ui.label(egui::RichText::new(format!("×{}  {}", k.qty, k.path)).size(11.0).color(COL_MUTED));
+                                                // 自动认出的另一份(内容相同的组)
+                                                let others: Vec<&str> = k.copies.iter().filter(|c| c.0 != *id).map(|c| c.2.as_str()).collect();
+                                                if !others.is_empty() {
+                                                    let tip = format!("{}\n{}", tr("内容相同的组自动算同一个组件(BOM 一行, 数量 = 份数):", "Groups with identical contents count as the same kit (one BOM row, qty = copies):"), others.join("\n"));
+                                                    r.on_hover_text(tip.clone());
+                                                    ui.label(egui::RichText::new(t!("+{} 份相同", "+{} identical", others.len())).size(11.0).color(COL_ACCENT)).on_hover_text(tip);
+                                                }
                                             }
                                             None => {
                                                 let nm = self.bom_edits.pcba_names.get(id).cloned().unwrap_or_else(|| id.clone());

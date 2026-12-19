@@ -55,6 +55,12 @@ pub fn origin_override(r: &bom_table::Row, cols: &[bom_table::Col]) -> Option<St
 pub fn bought_groups(purchased: &[String], edits: &Edits, scan: &Value) -> Vec<String> {
     let mut v = purchased.to_vec();
     for k in bom_table::kit_counts(scan, &edits.pcba) {
+        // 每一份(含自动认出的同内容组)的组名都算外购
+        for (_, name, _) in k.copies {
+            if !v.contains(&name) {
+                v.push(name);
+            }
+        }
         if !v.contains(&k.name) {
             v.push(k.name);
         }
@@ -69,7 +75,8 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
     let whole = drawing::import_is_whole_model(&scan["lines"]);
     let bought_groups = bought_groups(purchased, edits, scan);
     let purchased = bought_groups.as_slice();
-    let kit_qty = bom_table::kit_counts(scan, &edits.pcba);
+    let kset = bom_table::Kits::resolve(scan, &edits.pcba);
+    let kit_qty = bom_table::kit_counts_in(scan, &kset);
     let mut out = Vec::new();
     for r in rows.iter().filter(|r| !r.manual) {
         let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
@@ -80,7 +87,7 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
         let kit = r.key.strip_prefix(bom_table::GROUP_KEY);
         let qty = match kit {
             Some(k) => kit_qty.iter().find(|x| x.id == k).map(|x| x.qty).unwrap_or(1),
-            None => line.map(|l| bom_table::qty_outside_kits(l, &edits.pcba)).unwrap_or(1),
+            None => line.map(|l| bom_table::qty_outside_kits(l, &kset)).unwrap_or(1),
         };
         let mut title = BTreeMap::new();
         for id in ["pn", "name", "material", "finish"] {
