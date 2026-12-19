@@ -8189,6 +8189,7 @@ impl PlaApp {
                             let mut lib_kinds = self.lib.kit_kinds.clone();
                             let kind_names: Vec<String> = lib_kinds.iter().map(|k| k.name.clone()).collect();
                             let mut renames: Vec<(String, String)> = Vec::new();
+                            let mut new_names: Vec<(String, String)> = Vec::new();
                             let mark_id = egui::Id::new("bom-kit-mark-kind");
                             let mut mark_kind: String = ui.data(|d| d.get_temp::<String>(mark_id)).filter(|k| kind_names.contains(k)).or_else(|| kind_names.first().cloned()).unwrap_or_default();
                             egui::CollapsingHeader::new(t!("组件(已标 {})", "Kits ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
@@ -8214,9 +8215,10 @@ impl PlaApp {
                                         sel_groups.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ")
                                     };
                                     if ui.add_enabled(!new.is_empty(), egui::Button::new(lbl)).on_hover_text(hover).on_disabled_hover_text(tr("Plasticity 里没有选中还没标记的组", "No unmarked group is selected in Plasticity")).clicked() {
-                                        for (id, _) in new {
+                                        for (id, name) in new {
                                             kits.push(id.clone());
                                             kinds.insert(id.clone(), mark_kind.clone());
+                                            new_names.push((id.clone(), name.clone()));
                                         }
                                     }
                                     if kits.len() > 1 && ui.small_button(tr("全部清除", "Clear all")).clicked() {
@@ -8245,7 +8247,7 @@ impl PlaApp {
                                             None => {
                                                 let nm = self.bom_edits.pcba_names.get(id).cloned().unwrap_or_else(|| id.clone());
                                                 ui.label(nm);
-                                                ui.label(egui::RichText::new(tr("(不在当前范围)", "(not in the current scope)")).size(11.0).color(COL_MUTED));
+                                                ui.label(egui::RichText::new(tr("(这次扫描里没有: 组被隐藏 / 不在当前范围, 或扫描后才加的 → 点「重新扫描」)", "(not in this scan: hidden / outside the scope, or added after the scan → click Rescan)")).size(11.0).color(COL_MUTED));
                                             }
                                         }
                                         if ui.small_button(tr("清除标记", "Unmark")).clicked() {
@@ -8329,13 +8331,19 @@ impl PlaApp {
                                 edits_changed = true;
                             }
                             if kits != self.bom_edits.pcba {
-                                let added = kits.iter().any(|k| !self.bom_edits.pcba.contains(k));
+                                // 新标的组不在这次扫描结果里(扫描之后才显示 / 导入 / 移进来的组; 或老扫描没有组 id)→ 重扫一次, 标记才认得出
+                                // (用户 2026-12-20: 标了「浮动接头」后显示成「28(不在当前范围)」, 其实是扫描结果旧了)
+                                let in_scan = |k: &String| {
+                                    v["lines"].as_array().into_iter().flatten().flat_map(|l| l["members"].as_array().into_iter().flatten()).any(|m| pla_ui::bom_table::member_groups(m).iter().any(|(id, _)| id == k))
+                                };
+                                let unseen = kits.iter().any(|k| !self.bom_edits.pcba.contains(k) && !in_scan(k));
+                                for (id, name) in new_names {
+                                    self.bom_edits.pcba_names.insert(id, name);
+                                }
                                 self.bom_edits.pcba_names.retain(|k, _| kits.contains(k));
                                 self.bom_edits.pcba = kits;
                                 edits_changed = true;
-                                // 旧的扫描结果没有组 id(gpath) → 重扫一次, 标记才认得出
-                                let has_gpath = v["lines"].as_array().into_iter().flatten().flat_map(|l| l["members"].as_array().into_iter().flatten()).any(|m| m["gpath"].is_array());
-                                if added && !has_gpath && !self.bom_busy {
+                                if unseen && !self.bom_busy {
                                     pending_rescan = true;
                                 }
                             }
