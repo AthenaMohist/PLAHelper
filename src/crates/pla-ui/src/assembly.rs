@@ -78,11 +78,20 @@ pub struct Step {
     /// 步骤本身(成员 / 位置)是人定的: 重新自动规划时原样保留。
     #[serde(default)]
     pub manual: bool,
+    /// 绑定 BOM 配置时(docs/DESIGN-kit-tree-bom-configs.md): 这一步属于哪个工序(组件名, 几份时带 #n)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    /// 搬运步: 把一个装好的下级组件整体装进上级(自己没有零件; 值 = 组件实例 "<组件 id>#<第几份>")。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<String>,
+    /// 所在组件这一份的搬运步 id: 那一步还没装时, 本步(即使已装进下级组件)跟着它整体偏移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<String>,
 }
 
 impl Step {
     pub fn new(id: String, items: Vec<String>, names: Vec<String>) -> Self {
-        Step { id, title: String::new(), items, names, path: Vec::new(), follows: None, confirmed: false, trail: true, note: String::new(), manual: true }
+        Step { id, title: String::new(), items, names, path: Vec::new(), follows: None, confirmed: false, trail: true, note: String::new(), manual: true, stage: String::new(), kit: None, carrier: None }
     }
     /// 本步自己的总偏移(各段之和)。
     pub fn own(&self) -> [f64; 3] {
@@ -125,11 +134,14 @@ pub struct Assembly {
     pub trails_on_top: bool,
     #[serde(default)]
     pub next_id: u32,
+    /// 绑定的 BOM 配置(Some("") = 模型视图; None = 不绑定, 全局按接触规划)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bom_config: Option<String>,
 }
 
 impl Default for Assembly {
     fn default() -> Self {
-        Assembly { version: 1, steps: Vec::new(), explode_scale: 1.0, trails: true, only_current_trail: false, trails_on_top: false, next_id: 0 }
+        Assembly { version: 1, steps: Vec::new(), explode_scale: 1.0, trails: true, only_current_trail: false, trails_on_top: false, next_id: 0, bom_config: None }
     }
 }
 
@@ -230,7 +242,7 @@ impl Assembly {
             s.items = keep.iter().map(|x| x.0.clone()).collect();
             s.names = keep.iter().map(|x| x.1.clone()).collect();
         }
-        self.steps.retain(|s| !s.items.is_empty());
+        self.steps.retain(|s| !s.items.is_empty() || s.kit.is_some());
         let id = self.new_id();
         let st = Step::new(id, items.iter().map(|x| x.0.clone()).collect(), items.iter().map(|x| x.1.clone()).collect());
         let at = at.unwrap_or(self.steps.len()).min(self.steps.len());
@@ -259,7 +271,7 @@ impl Assembly {
             }
             s.manual = true;
         }
-        self.steps.retain(|s| !s.items.is_empty());
+        self.steps.retain(|s| !s.items.is_empty() || s.kit.is_some());
         self.fix_follows();
     }
 
@@ -272,7 +284,7 @@ impl Assembly {
             }
             s.manual = true;
         }
-        self.steps.retain(|s| !s.items.is_empty());
+        self.steps.retain(|s| !s.items.is_empty() || s.kit.is_some());
         self.fix_follows();
     }
 
@@ -374,9 +386,29 @@ impl Assembly {
         (carry, add(carry, own))
     }
 
+    /// 同上, 再加上搬运步(所在下级组件整体还没装进上级时跟着它走; 可多层)。显示 / 爆炸 STEP 都用这个。
+    pub fn offset_full(&self, i: usize, cursor: usize, k: f64) -> ([f64; 3], [f64; 3]) {
+        let (mut carry, mut total) = self.offset_of(i, cursor, k);
+        let mut seen = BTreeSet::new();
+        let mut cur = self.steps[i].carrier.clone();
+        while let Some(c) = cur {
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            let Some(j) = self.index_of(&c) else { break };
+            if j >= cursor {
+                let (_, t) = self.offset_of(j, cursor, k);
+                carry = add(carry, t);
+                total = add(total, t);
+            }
+            cur = self.steps[j].carrier.clone();
+        }
+        (carry, total)
+    }
+
     /// 第 i 步的虚线点(件中心的偏移): 跟随偏移 → 逐段累加。
     pub fn trail_of(&self, i: usize, cursor: usize, k: f64) -> Vec<[f64; 3]> {
-        let (carry, _) = self.offset_of(i, cursor, k);
+        let (carry, _) = self.offset_full(i, cursor, k);
         let mut pts = vec![carry];
         let mut p = carry;
         for s in &self.steps[i].path {
@@ -418,7 +450,7 @@ pub fn show_args(a: &Assembly, o: &ViewOpts) -> Value {
     let mut parts = Vec::new();
     for (i, s) in a.steps.iter().enumerate() {
         let hide = o.hide_after && i > o.cursor;
-        let (_, total) = a.offset_of(i, o.cursor, o.k);
+        let (_, total) = a.offset_full(i, o.cursor, o.k);
         let trail = if !hide && a.trail_visible(i, o.cursor) { Some(a.trail_of(i, o.cursor, o.k)) } else { None };
         for item in &s.items {
             let mut p = json!({ "id": item });
@@ -732,13 +764,364 @@ pub fn units_from(scan: &Value, geom: &Value, pcba: &[String]) -> Vec<Unit> {
 }
 
 // ---------------------------------------------------------------------
+// 绑定 BOM 配置(docs/DESIGN-kit-tree-bom-configs.md P3): 树的根 = 成品; 每个可展开组件的每一份 = 一个工序
+// (把它的直接下级装成它); 工序从最深一层往上排, 同层并行; 工序里仍按接触 / 包围盒自动规划。
+
+/// 配置能不能绑定: 根下恰好一个组件(成品)、没有散件、成品可展开。返回成品节点。
+pub fn bind_check(tree: &crate::bom_table::KitTree) -> Result<usize, String> {
+    let roots = tree.roots();
+    let kits = roots.iter().filter(|&&i| tree.nodes[i].kit).count();
+    let parts = roots.len() - kits;
+    if kits == 1 && parts == 0 {
+        let r = roots[0];
+        if tree.nodes[r].leaf {
+            return Err(format!("成品「{}」是底层组件, 没有下级可装 / The product {} is a leaf kit - nothing to assemble", tree.nodes[r].name, tree.nodes[r].name));
+        }
+        return Ok(r);
+    }
+    Err(format!(
+        "装配要一棵树: 根下恰好一个组件(成品)、没有散件; 现在根下 {kits} 个组件 / {parts} 行零件 / An assembly needs one tree: exactly one kit (the product) at the top and no loose parts; now {kits} kit(s) / {parts} part row(s) at the top"
+    ))
+}
+
+/// 一个实体(零件实例)。
+struct Solid {
+    id: String,
+    name: String,
+    key: String,
+    bbox: [[f64; 3]; 2],
+    axis: Option<[f64; 3]>,
+    spec: String,
+}
+
+fn bb_union(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> [[f64; 3]; 2] {
+    [[a[0][0].min(b[0][0]), a[0][1].min(b[0][1]), a[0][2].min(b[0][2])], [a[1][0].max(b[1][0]), a[1][1].max(b[1][1]), a[1][2].max(b[1][2])]]
+}
+
+fn center_of(b: &[[f64; 3]; 2]) -> [f64; 3] {
+    scale(add(b[0], b[1]), 0.5)
+}
+
+/// 绑定配置的自动规划 → 全部步骤(含搬运步)。cfg = 配置(None = 模型视图)。
+pub fn plan_bound(scan: &Value, geom: &Value, e: &crate::bom_table::Edits, lib: &crate::parts_lib::Library, cfg: Option<&crate::bom_table::BomConfig>, next_id: &mut u32) -> Result<Vec<Step>, String> {
+    use crate::bom_table::{kit_tree, member_groups, Kits};
+    let tree = kit_tree(scan, e, lib, cfg);
+    let product = bind_check(&tree)?;
+    let nn = tree.nodes.len();
+    // ---- 实体 + 模型里的归属(路径上最里层的组件, 哪一份) ----
+    let mut geo: BTreeMap<String, &Value> = BTreeMap::new();
+    for g in geom["solids"].as_array().into_iter().flatten() {
+        if let Some(id) = g["id"].as_str() {
+            geo.insert(id.to_string(), g);
+        }
+    }
+    let v3 = |x: &Value| -> Option<[f64; 3]> {
+        let b = x.as_array()?;
+        Some([b.first()?.as_f64()?, b.get(1)?.as_f64()?, b.get(2)?.as_f64()?])
+    };
+    let bbox_of = |v: &Value| -> Option<[[f64; 3]; 2]> {
+        let a = v.as_array()?;
+        Some([v3(a.first()?)?, v3(a.get(1)?)?])
+    };
+    let kset = Kits::resolve(scan, &e.pcba);
+    let mut solids: Vec<Solid> = Vec::new();
+    // 实体 → (节点, 第几份)
+    let mut at: Vec<(usize, usize)> = Vec::new();
+    // 组件节点每一份的上级(节点, 第几份); 模型里的
+    let mut inst_parent: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+    for l in scan["lines"].as_array().into_iter().flatten() {
+        let key = l["key"].as_str().unwrap_or("").to_string();
+        if e.excluded.contains(&key) {
+            continue;
+        }
+        let spec = crate::std_parts::classify(&l["shape"]).map(|s| s.key).unwrap_or_default();
+        for m in l["members"].as_array().into_iter().flatten() {
+            let id = match &m["id"] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            let g = geo.get(&id);
+            let Some(bb) = g.and_then(|g| bbox_of(&g["bbox"])).or_else(|| bbox_of(&m["bbox"])) else { continue };
+            // 路径上的组件链(外 → 内): (节点, 第几份)
+            let mut chain: Vec<(usize, usize)> = Vec::new();
+            let mut last = String::new();
+            for (gid, gname) in member_groups(m) {
+                let Some(mk) = kset.mark_of(&gid, &gname) else { continue };
+                if mk == last {
+                    continue;
+                }
+                last = mk.clone();
+                let Some(ni) = tree.kit(&mk) else { continue };
+                let ci = tree.nodes[ni].copies.iter().position(|c| c.0 == gid).unwrap_or(0);
+                chain.push((ni, ci));
+            }
+            for w in chain.windows(2) {
+                inst_parent.entry(w[1]).or_insert(w[0]);
+            }
+            let here = chain.last().copied().unwrap_or((0, 0));
+            // 这个 key 在配置里不挂在这个组件下(被挪走了)→ 先留在原处, 下面按移动重新分
+            at.push(here);
+            solids.push(Solid { id, name: m["name"].as_str().unwrap_or("").to_string(), key: key.clone(), bbox: bb, axis: g.and_then(|g| v3(&g["axis"])), spec: spec.clone() });
+        }
+    }
+    // ---- 各组件节点有几份; 每份的上级 ----
+    let inst_count = |i: usize| -> usize { tree.nodes[i].copies.len().max(1) };
+    // 一份的包围盒(它和下级的实体)— 先按模型归属算, 给"最近的"用
+    let inst_bbox = |at: &[(usize, usize)], inst_parent: &BTreeMap<(usize, usize), (usize, usize)>, k: (usize, usize)| -> Option<[[f64; 3]; 2]> {
+        let mut out: Option<[[f64; 3]; 2]> = None;
+        for (s, &a) in solids.iter().zip(at) {
+            // a 在 k 下面(a == k 或沿上级链能到 k)
+            let mut cur = Some(a);
+            let mut guard = 0;
+            while let Some(c) = cur {
+                if c == k {
+                    out = Some(out.map(|o| bb_union(o, s.bbox)).unwrap_or(s.bbox));
+                    break;
+                }
+                cur = inst_parent.get(&c).copied().or_else(|| tree.nodes[c.0].parent.map(|p| (p, 0)).filter(|_| c.0 != 0));
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    // 配置改挂的组件 / 虚拟组件: 每份挂到上级里离它最近的那份(虚拟组件: 上级每份一个)
+    for i in 1..nn {
+        let n = &tree.nodes[i];
+        if !n.kit {
+            continue;
+        }
+        let Some(p) = n.parent else { continue };
+        let virt = n.copies.is_empty();
+        for ci in 0..inst_count(i) {
+            let ok = inst_parent.get(&(i, ci)).is_some_and(|q| q.0 == p) || (p == 0 && !inst_parent.contains_key(&(i, ci)));
+            if ok && !virt {
+                continue;
+            }
+            let target = if p == 0 {
+                (0, 0)
+            } else if virt {
+                (p, ci.min(inst_count(p) - 1))
+            } else {
+                let me = inst_bbox(&at, &inst_parent, (i, ci)).map(|b| center_of(&b)).unwrap_or([0.0; 3]);
+                let best = (0..inst_count(p))
+                    .min_by(|&a, &b| {
+                        let da = inst_bbox(&at, &inst_parent, (p, a)).map(|x| norm(sub(center_of(&x), me))).unwrap_or(f64::MAX);
+                        let db = inst_bbox(&at, &inst_parent, (p, b)).map(|x| norm(sub(center_of(&x), me))).unwrap_or(f64::MAX);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(0);
+                (p, best)
+            };
+            if target.0 == 0 {
+                inst_parent.remove(&(i, ci));
+            } else {
+                inst_parent.insert((i, ci), target);
+            }
+        }
+    }
+    // ---- 配置里挪的零件: 按个数, 挑离目标那份最近的实例 ----
+    if let Some(c) = cfg {
+        for mv in &c.moves {
+            let from = if mv.from.is_empty() { Some(0) } else { tree.kit(&mv.from) };
+            let to = if mv.to.is_empty() { Some(0) } else { tree.kit(&mv.to) };
+            let (Some(from), Some(to)) = (from, to) else { continue };
+            let targets: Vec<(usize, [f64; 3])> = (0..inst_count(to)).map(|ti| (ti, inst_bbox(&at, &inst_parent, (to, ti)).map(|b| center_of(&b)).unwrap_or([0.0; 3]))).collect();
+            let mut cands: Vec<(f64, usize, usize)> = solids
+                .iter()
+                .enumerate()
+                .filter(|(si, s)| s.key == mv.key && at[*si].0 == from)
+                .map(|(si, s)| {
+                    let c = center_of(&s.bbox);
+                    let (ti, d) = targets.iter().map(|(ti, tc)| (*ti, norm(sub(c, *tc)))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or((0, 0.0));
+                    (d, si, ti)
+                })
+                .collect();
+            cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, si, ti) in cands.into_iter().take(mv.qty as usize) {
+                at[si] = (to, ti);
+            }
+        }
+    }
+    // 实体实际挂在哪个节点(底层组件里的实体算到那个底层组件; 可展开组件的直接下级)
+    // ---- 工序: 可展开组件的每一份 ----
+    struct Stage {
+        node: usize,
+        inst: usize,
+        depth: usize,
+    }
+    let mut stages: Vec<Stage> = Vec::new();
+    fn collect(tree: &crate::bom_table::KitTree, i: usize, out: &mut Vec<usize>) {
+        out.push(i);
+        for &c in &tree.nodes[i].children {
+            if tree.nodes[c].kit && !tree.nodes[c].leaf {
+                collect(tree, c, out);
+            }
+        }
+    }
+    let mut order = Vec::new();
+    collect(&tree, product, &mut order);
+    for &i in &order {
+        for ci in 0..inst_count(i) {
+            stages.push(Stage { node: i, inst: ci, depth: tree.depth(i) });
+        }
+    }
+    // 最深的在前(同深度保持树的顺序 = 并行)
+    stages.sort_by(|a, b| b.depth.cmp(&a.depth));
+    // 一个实例 (节点, 份) 的上级实例
+    let up_of = |k: (usize, usize)| -> (usize, usize) { inst_parent.get(&k).copied().unwrap_or_else(|| (tree.nodes[k.0].parent.unwrap_or(0), 0)) };
+    // 实体最终属于哪个"直接下级单元": 从实体所在实例往上走, 直到上级是 stage 实例
+    let mut out: Vec<Step> = Vec::new();
+    let mut carrier_of: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut stage_steps: Vec<((usize, usize), Vec<usize>)> = Vec::new(); // 工序实例 → 它的步骤下标
+    for st in &stages {
+        let me = (st.node, st.inst);
+        let multi = inst_count(st.node) > 1;
+        let stage_name = if multi { format!("{} #{}", tree.nodes[st.node].name, st.inst + 1) } else { tree.nodes[st.node].name.clone() };
+        // 单元: 直接挂在这份下的实体; 下级组件的每一份(底层 = 整体一个单元; 可展开 = 搬运)
+        let mut units: Vec<Unit> = Vec::new();
+        let mut unit_items: BTreeMap<String, (Vec<String>, Vec<String>, Option<(usize, usize)>)> = BTreeMap::new();
+        let mut sub: BTreeMap<(usize, usize), [[f64; 3]; 2]> = BTreeMap::new();
+        let mut sub_items: BTreeMap<(usize, usize), Vec<(String, String)>> = BTreeMap::new();
+        for (si, s) in solids.iter().enumerate() {
+            // 往上走到 me 的直接下级
+            let mut cur = at[si];
+            let mut child: Option<(usize, usize)> = None;
+            let mut guard = 0;
+            while cur != me && cur.0 != 0 && guard < 64 {
+                child = Some(cur);
+                cur = up_of(cur);
+                guard += 1;
+            }
+            if cur != me {
+                continue;
+            }
+            match child {
+                None => units.push(Unit { id: s.id.clone(), name: s.name.clone(), bbox: s.bbox, axis: s.axis, fastener: !s.spec.is_empty(), spec: s.spec.clone() }),
+                Some(c) => {
+                    sub.entry(c).and_modify(|b| *b = bb_union(*b, s.bbox)).or_insert(s.bbox);
+                    sub_items.entry(c).or_default().push((s.id.clone(), s.name.clone()));
+                }
+            }
+        }
+        for (c, bb) in sub {
+            let n = &tree.nodes[c.0];
+            let uid = format!("@kit:{}#{}", n.id, c.1);
+            let name = if inst_count(c.0) > 1 { format!("{} #{}", n.name, c.1 + 1) } else { n.name.clone() };
+            let items = sub_items.remove(&c).unwrap_or_default();
+            let (ids, names): (Vec<String>, Vec<String>) = if n.leaf {
+                // 底层组件整体: 标记的组 → 组引用; 虚拟组件 → 逐个实体
+                match n.copies.get(c.1) {
+                    Some(copy) => (vec![format!("g:{}", copy.0)], vec![name.clone()]),
+                    None => items.into_iter().unzip(),
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            unit_items.insert(uid.clone(), (ids, names, (!n.leaf).then_some(c)));
+            units.push(Unit { id: uid, name, bbox: bb, axis: None, fastener: false, spec: String::new() });
+        }
+        if units.is_empty() {
+            continue;
+        }
+        let steps = plan(&units, &[], next_id);
+        let mut idx = Vec::new();
+        for mut s in steps {
+            s.stage = stage_name.clone();
+            // 合成单元 → 组引用 / 实体 / 搬运步
+            let mut items = Vec::new();
+            let mut names = Vec::new();
+            for (it, nm) in s.items.iter().zip(s.names.iter().chain(std::iter::repeat(&String::new()))) {
+                match unit_items.get(it) {
+                    Some((ids, ns, carry)) => {
+                        if let Some(c) = carry {
+                            s.kit = Some(format!("{}#{}", tree.nodes[c.0].id, c.1));
+                            s.title = format!("装入 {nm} / Install {nm}");
+                            carrier_of.insert(*c, s.id.clone());
+                        }
+                        items.extend(ids.iter().cloned());
+                        names.extend(ns.iter().cloned());
+                    }
+                    None => {
+                        items.push(it.clone());
+                        names.push(nm.clone());
+                    }
+                }
+            }
+            s.items = items;
+            s.names = names;
+            idx.push(out.len());
+            out.push(s);
+        }
+        stage_steps.push((me, idx));
+    }
+    // 下级组件工序里的步骤(含它自己的搬运步)跟着它在上级里的搬运步走
+    for (inst, idx) in stage_steps {
+        if let Some(c) = carrier_of.get(&inst) {
+            for i in idx {
+                if out[i].id != *c {
+                    out[i].carrier = Some(c.clone());
+                }
+            }
+        }
+    }
+    let mut a = Assembly { steps: out, ..Default::default() };
+    a.fix_follows();
+    Ok(a.steps)
+}
+
+/// 自动规划(界面 / MCP 共用)。绑定了 BOM 配置 → 按层重排全部步骤(plan_bound); 否则全局按接触规划、保留人工步骤。
+/// 新步骤按零件(和搬运的组件)对上旧步骤, 带过去确定 / 虚线开关 / 说明 / 标题。返回 (步数, 保留的人工步数)。
+pub fn replan(data: &mut Assembly, scan: &Value, geom: &Value, edits: &crate::bom_table::Edits, lib: &crate::parts_lib::Library) -> Result<(usize, usize), String> {
+    let mut nid = data.next_id;
+    let (steps, kept) = match &data.bom_config {
+        Some(name) => {
+            let cfg = edits.config_named(name);
+            if !name.is_empty() && cfg.is_none() {
+                return Err(format!("绑定的 BOM 配置「{name}」不存在了 / The bound BOM configuration {name} no longer exists"));
+            }
+            (plan_bound(scan, geom, edits, lib, cfg, &mut nid)?, 0)
+        }
+        None => {
+            let units = units_from(scan, geom, &edits.pcba);
+            if units.is_empty() {
+                return Err("没有可见零件 / No visible parts".into());
+            }
+            let keep: Vec<(usize, Step)> = data.steps.iter().enumerate().filter(|(_, s)| s.locked()).map(|(i, s)| (i, s.clone())).collect();
+            (plan(&units, &keep, &mut nid), keep.len())
+        }
+    };
+    let old = std::mem::take(&mut data.steps);
+    data.steps = steps
+        .into_iter()
+        .map(|mut s| {
+            if let Some(o) = old.iter().find(|o| o.items == s.items && o.kit == s.kit) {
+                s.confirmed = o.confirmed;
+                s.trail = o.trail;
+                s.note = o.note.clone();
+                if !o.title.is_empty() {
+                    s.title = o.title.clone();
+                }
+            }
+            s
+        })
+        .collect();
+    data.next_id = nid;
+    data.fix_follows();
+    Ok((data.steps.len(), kept))
+}
+
+// ---------------------------------------------------------------------
 // 爆炸 STEP(P5): 每个实体的真实平移(文档单位)。组引用由调用方按 bom.scan 展开。
 
 /// 全拆开(光标 0)、系数 k 时每个零件引用的平移。
 pub fn moves(a: &Assembly, k: f64) -> Vec<(String, [f64; 3])> {
     let mut out = Vec::new();
     for (i, s) in a.steps.iter().enumerate() {
-        let (_, t) = a.offset_of(i, 0, k);
+        let (_, t) = a.offset_full(i, 0, k);
         if norm(t) < 1e-9 {
             continue;
         }
@@ -898,6 +1281,74 @@ pub fn book_file(doc_key: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 成品 P(组 1): 底板 + 4 个螺钉 + 两份模组 M(组 11 / 12, 各: 支架 + PCBA 组 21 / 22 + 2 个螺钉)。
+    fn bound_scan() -> Value {
+        let m = |id: &str, gp: &[(&str, &str)], lo: [f64; 3], hi: [f64; 3]| json!({ "id": id, "name": id, "path": gp.iter().map(|g| g.1).collect::<Vec<_>>(), "gpath": gp.iter().map(|g| g.0).collect::<Vec<_>>(), "bbox": [lo, hi] });
+        let p = [("1", "P")];
+        let m1 = [("1", "P"), ("11", "M")];
+        let m2 = [("1", "P"), ("12", "M copy")];
+        let b1 = [("1", "P"), ("11", "M"), ("21", "Board")];
+        let b2 = [("1", "P"), ("12", "M copy"), ("22", "Board")];
+        json!({ "lines": [
+            { "key": "base", "name": "Base", "qty": 1, "members": [m("base", &p, [0.0, 0.0, 0.0], [100.0, 100.0, 10.0])] },
+            { "key": "arm", "name": "Arm", "qty": 2, "members": [m("arm1", &m1, [10.0, 10.0, 10.0], [30.0, 30.0, 40.0]), m("arm2", &m2, [60.0, 10.0, 10.0], [80.0, 30.0, 40.0])] },
+            { "key": "chip", "name": "Chip", "qty": 2, "members": [m("chip1", &b1, [12.0, 12.0, 40.0], [28.0, 28.0, 42.0]), m("chip2", &b2, [62.0, 12.0, 40.0], [78.0, 28.0, 42.0])] },
+            { "key": "nut", "name": "Nut", "qty": 8, "members": [
+                m("n1", &m1, [11.0, 11.0, 42.0], [13.0, 13.0, 44.0]), m("n2", &m1, [27.0, 27.0, 42.0], [29.0, 29.0, 44.0]),
+                m("n3", &m2, [61.0, 11.0, 42.0], [63.0, 13.0, 44.0]), m("n4", &m2, [77.0, 27.0, 42.0], [79.0, 29.0, 44.0]),
+                m("n5", &p, [0.0, 0.0, 10.0], [2.0, 2.0, 12.0]), m("n6", &p, [98.0, 0.0, 10.0], [100.0, 2.0, 12.0]),
+                m("n7", &p, [0.0, 98.0, 10.0], [2.0, 100.0, 12.0]), m("n8", &p, [98.0, 98.0, 10.0], [100.0, 100.0, 12.0])] },
+        ]})
+    }
+
+    #[test]
+    fn bound_plan_goes_deepest_first_and_carries_subassemblies() {
+        let scan = bound_scan();
+        let lib = crate::parts_lib::Library::default();
+        let mut e = crate::bom_table::Edits::default();
+        e.pcba = vec!["1".into(), "11".into(), "21".into()];
+        e.kit_kind.insert("1".into(), "模组".into());
+        e.kit_kind.insert("11".into(), "模组".into());
+        let mut nid = 0;
+        let steps = plan_bound(&scan, &json!({}), &e, &lib, None, &mut nid).unwrap();
+        let stages: Vec<&str> = steps.iter().map(|s| s.stage.as_str()).collect();
+        let first_p = stages.iter().position(|s| *s == "P").unwrap();
+        assert!(stages[..first_p].iter().all(|s| s.starts_with("M")), "两份模组的工序在成品前面: {stages:?}");
+        assert!(stages[first_p..].iter().all(|s| *s == "P"));
+        assert!(stages.contains(&"M #1") && stages.contains(&"M #2"));
+        // 模组里: PCBA(外购底层)整体一个单元(组引用), 支架 / 螺钉各自
+        let m1: Vec<&Step> = steps.iter().filter(|s| s.stage == "M #1").collect();
+        assert!(m1.iter().any(|s| s.items == vec!["g:21".to_string()]));
+        assert!(m1.iter().any(|s| s.items.contains(&"arm1".to_string())));
+        // 成品工序: 两个搬运步(没有零件), 模组工序的步骤都跟着各自的搬运步
+        let carriers: Vec<&Step> = steps.iter().filter(|s| s.kit.is_some()).collect();
+        assert_eq!(carriers.len(), 2);
+        assert!(carriers.iter().all(|s| s.items.is_empty() && s.stage == "P"));
+        let c1 = carriers.iter().find(|s| s.kit.as_deref() == Some("11#0")).unwrap();
+        assert!(m1.iter().all(|s| s.carrier.as_deref() == Some(c1.id.as_str())));
+        // 显示: 模组 #1 装好了(光标过了它的工序)、但还没装进成品 → 它的零件跟着搬运步偏
+        let a = Assembly { steps: steps.clone(), ..Default::default() };
+        let ci = a.index_of(&c1.id).unwrap();
+        let arm = a.steps.iter().position(|s| s.items.contains(&"arm1".to_string())).unwrap();
+        let cursor = first_p; // 模组工序都装完, 成品工序还没开始
+        let carried = a.offset_full(arm, cursor, 1.0).1;
+        assert_eq!(carried, a.offset_of(ci, cursor, 1.0).1);
+        if !a.steps[ci].path.is_empty() {
+            assert!(norm(carried) > 0.0, "子装配整体还在外面");
+        }
+        assert_eq!(a.offset_full(arm, a.steps.len(), 1.0).1, [0.0; 3], "全装好 = 原位");
+        // 两个根 → 不能绑定
+        let mut c = crate::bom_table::BomConfig { name: "x".into(), ..Default::default() };
+        c.parent.insert("21".into(), String::new());
+        assert!(plan_bound(&scan, &json!({}), &e, &lib, Some(&c), &mut nid).unwrap_err().contains("2"));
+        // 配置: 成品里的 4 个螺钉挪 2 个进模组 M → 离 M 最近的那两个(按每份分)
+        let mut c = crate::bom_table::BomConfig { name: "y".into(), ..Default::default() };
+        c.moves.push(crate::bom_table::PartMove { key: "nut".into(), from: "1".into(), to: "11".into(), qty: 2 });
+        let steps = plan_bound(&scan, &json!({}), &e, &lib, Some(&c), &mut nid).unwrap();
+        let in_m: usize = steps.iter().filter(|s| s.stage.starts_with('M')).map(|s| s.items.iter().filter(|i| ["n5", "n6", "n7", "n8"].contains(&i.as_str())).count()).sum();
+        assert_eq!(in_m, 2);
+    }
 
     #[test]
     fn book_page_has_image_and_table() {

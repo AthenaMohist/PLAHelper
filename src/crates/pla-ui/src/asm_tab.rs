@@ -383,37 +383,25 @@ impl PlaApp {
             }
             None => return,
         };
-        let pcba = pla_ui::bom_table::load_edits(&self.doc_key).pcba;
-        let units = asm::units_from(&scan, &geom, &pcba);
-        if units.is_empty() {
-            self.set_notice((true, tr("自动规划: 没有可见零件", "Auto plan: no visible parts").to_string()));
-            return;
-        }
-        let keep: Vec<(usize, asm::Step)> = self.asm.data.steps.iter().enumerate().filter(|(_, s)| s.locked()).map(|(i, s)| (i, s.clone())).collect();
-        let mut nid = self.asm.data.next_id;
-        let steps = asm::plan(&units, &keep, &mut nid);
-        // 自动出来的步骤保留原来的确定 / 虚线开关(按零件对上)
-        let old = std::mem::take(&mut self.asm.data.steps);
-        self.asm.data.steps = steps
-            .into_iter()
-            .map(|mut s| {
-                if let Some(o) = old.iter().find(|o| o.items == s.items) {
-                    s.confirmed = o.confirmed;
-                    s.trail = o.trail;
-                    s.note = o.note.clone();
-                    s.title = o.title.clone();
-                }
-                s
-            })
-            .collect();
-        self.asm.data.next_id = nid;
-        self.asm.data.fix_follows();
+        // 绑定了 BOM 配置 → 按组件树分层(最深一层先装); 否则全局按接触规划
+        let edits = pla_ui::bom_table::load_edits(&self.doc_key);
+        let (n, kept) = match asm::replan(&mut self.asm.data, &scan, &geom, &edits, &self.lib) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_notice((true, t!("自动规划: {e}", "Auto plan: {e}")));
+                return;
+            }
+        };
         self.asm.cursor = 0;
         self.asm.sel = None;
-        let n = self.asm.data.steps.len();
         self.asm_save();
         self.asm_push(ANIM_MS);
-        self.set_notice((false, t!("自动规划: {n} 步(保留人工 {} 步)", "Auto plan: {n} steps ({} manual kept)", keep.len())));
+        let stages = self.asm.data.steps.iter().map(|s| s.stage.as_str()).filter(|s| !s.is_empty()).collect::<std::collections::BTreeSet<_>>().len();
+        if self.asm.data.bom_config.is_some() {
+            self.set_notice((false, t!("自动规划: {n} 步, {stages} 个工序(按 BOM 配置分层, 最深一层先装)", "Auto plan: {n} steps in {stages} stages (layered by the BOM configuration, deepest first)")));
+        } else {
+            self.set_notice((false, t!("自动规划: {n} 步(保留人工 {kept} 步)", "Auto plan: {n} steps ({kept} manual kept)")));
+        }
     }
 
     // ---------------- 作业指导书 ----------------
@@ -556,6 +544,47 @@ impl PlaApp {
                 ui.spinner();
             }
         });
+        // ---- 绑定 BOM 配置(用户 2026-12-20): 配置是一棵树(根 = 成品), 每层一个工序, 最深的先装, 同层并行 ----
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(tr("绑定 BOM 配置", "Bind BOM configuration")).color(COL_MUTED));
+            let model = tr("模型(按标记的层级)", "Model (marked levels)");
+            let none = tr("不绑定(按接触规划)", "Not bound (plan by contact)");
+            let cur = self.asm.data.bom_config.clone();
+            let lbl = match &cur {
+                None => none.to_string(),
+                Some(s) if s.is_empty() => model.to_string(),
+                Some(s) => s.clone(),
+            };
+            let mut pick = cur.clone();
+            egui::ComboBox::from_id_salt("asm-bom-cfg").selected_text(lbl).width(170.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, None, none);
+                ui.selectable_value(&mut pick, Some(String::new()), model);
+                for c in &self.bom_edits.configs {
+                    ui.selectable_value(&mut pick, Some(c.name.clone()), &c.name);
+                }
+            });
+            if pick != cur && !busy {
+                // 先查是不是一棵树(有扫描结果时; 没有就等规划时再查)
+                let why = match (&pick, &self.bom_result) {
+                    (Some(name), Some(Ok(scan))) => {
+                        let tree = pla_ui::bom_table::kit_tree(scan, &self.bom_edits, &self.lib, self.bom_edits.config_named(name));
+                        asm::bind_check(&tree).err()
+                    }
+                    _ => None,
+                };
+                match why {
+                    Some(e) => self.set_notice((true, t!("不能绑定: {e}", "Can't bind: {e}"))),
+                    None => {
+                        self.asm.data.bom_config = pick;
+                        self.asm_save();
+                        self.set_notice((false, tr("已绑定: 点「自动规划」按层重排步骤", "Bound: click Auto plan to lay the steps out by levels").to_string()));
+                    }
+                }
+            }
+            if self.asm.data.bom_config.is_some() {
+                ui.label(egui::RichText::new(tr("自动规划按层: 最深一层先装, 同层并行; 下级组件装好后整体装进上级(「装入 …」步)", "Auto plan by levels: deepest first, same level in parallel; a finished sub-kit goes into its parent as a whole (\"Install …\" steps)")).size(11.0).color(COL_MUTED));
+            }
+        });
         ui.add_space(4.0);
         // ---- 光标 / 播放 / 爆炸系数 ----
         ui.horizontal(|ui| {
@@ -648,9 +677,15 @@ impl PlaApp {
         let mut click: Option<usize> = None;
         let mut toggles: Vec<(usize, bool)> = Vec::new();
         egui::ScrollArea::vertical().id_salt("asm-steps").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            let mut prev_stage = "";
             for (i, s) in self.asm.data.steps.iter().enumerate() {
                 let selected = self.asm.sel == Some(i);
                 let installed = i < self.asm.cursor;
+                // 工序标题(绑定 BOM 配置时)
+                if !s.stage.is_empty() && s.stage != prev_stage {
+                    ui.label(egui::RichText::new(t!("工序: {}", "Stage: {}", s.stage)).strong().color(COL_ACCENT));
+                }
+                prev_stage = s.stage.as_str();
                 ui.horizontal(|ui| {
                     let mut tr_on = s.trail;
                     if ui.add_enabled(s.confirmed && !s.path.is_empty(), egui::Checkbox::without_text(&mut tr_on)).on_hover_text(tr("这一步的路径虚线", "Path line of this step")).changed() {

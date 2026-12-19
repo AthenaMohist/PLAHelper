@@ -208,10 +208,10 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"},
             "kits": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "config": {"type": "object"}}}},
         {"name": "assembly", "annotations": {"destructiveHint": true},
-         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
+         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps; when bound to a BOM configuration: one stage per expandable kit copy, deepest level first, same level in parallel, a finished sub-kit installed as a whole by an \"installs_kit\" step that carries its parts - all steps are re-laid out) / bind {config: BOM configuration name, \"\" = model view, null = unbind; the configuration must be one tree: exactly one kit (the product) at the top, no loose parts} / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]},
-            "action": {"type": "string", "enum": ["get", "plan", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet", "export_step"]},
+            "action": {"type": "string", "enum": ["get", "plan", "bind", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet", "export_step"]},
             "replan_all": {"type": "boolean"}, "step": {}, "to": {"type": "integer"}, "at": {"type": "integer"},
             "items": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}},
             "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {},
@@ -1348,10 +1348,11 @@ fn asm_json(a: &pla_ui::assembly::Assembly) -> Value {
             json!({ "index": i + 1, "id": s.id, "label": s.label(), "title": s.title, "items": s.items, "names": s.names,
                 "path": s.path, "path_text": asm::path_text(&s.path), "follows": s.follows.as_ref().and_then(|f| a.index_of(f)).map(|j| j + 1),
                 "confirmed": s.confirmed, "trail": s.trail, "manual": s.locked(), "note": s.note,
-                "offset_exploded": a.offset_of(i, 0, 1.0).1 })
+                "stage": s.stage, "installs_kit": s.kit, "carried_by": s.carrier.as_ref().and_then(|c| a.index_of(c)).map(|j| j + 1),
+                "offset_exploded": a.offset_full(i, 0, 1.0).1 })
         })
         .collect();
-    json!({ "steps": steps, "explode_scale": a.explode_scale, "trails": a.trails, "only_current_trail": a.only_current_trail, "trails_on_top": a.trails_on_top })
+    json!({ "steps": steps, "explode_scale": a.explode_scale, "trails": a.trails, "only_current_trail": a.only_current_trail, "trails_on_top": a.trails_on_top, "bom_config": a.bom_config })
 }
 
 fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
@@ -1370,30 +1371,31 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             }
             let (scan, _) = doc_scan(d, None)?;
             let geom = call(pla_bridge::shim::api::ASM_GEOM, &json!({}))?;
-            let pcba = pla_ui::bom_table::load_edits(&d.key).pcba;
-            let units = asm::units_from(&scan, &geom, &pcba);
-            if units.is_empty() {
-                return Err("no visible parts to plan".into());
-            }
-            let keep: Vec<(usize, asm::Step)> = data.steps.iter().enumerate().filter(|(_, s)| s.locked()).map(|(i, s)| (i, s.clone())).collect();
-            let mut nid = data.next_id;
-            let old = std::mem::take(&mut data.steps);
-            data.steps = asm::plan(&units, &keep, &mut nid)
-                .into_iter()
-                .map(|mut s| {
-                    if let Some(o) = old.iter().find(|o| o.items == s.items) {
-                        s.confirmed = o.confirmed;
-                        s.trail = o.trail;
-                        s.note = o.note.clone();
-                        s.title = o.title.clone();
-                    }
-                    s
-                })
-                .collect();
-            data.next_id = nid;
-            data.fix_follows();
+            let edits = pla_ui::bom_table::load_edits(&d.key);
+            let lib = pla_ui::parts_lib::load_in(&pla_ui::parts_lib::dir());
+            let (n, kept) = asm::replan(&mut data, &scan, &geom, &edits, &lib)?;
             save(&data)?;
-            Ok(json!({ "planned": data.steps.len(), "kept_manual": keep.len(), "assembly": asm_json(&data) }))
+            Ok(json!({ "planned": n, "kept_manual": kept, "bound_bom_config": data.bom_config, "assembly": asm_json(&data) }))
+        }
+        "bind" => {
+            // config: BOM 配置名 / "" = 模型视图 / null = 不绑定
+            let pick = match &a["config"] {
+                Value::Null => None,
+                v => Some(v.as_str().ok_or("config is a BOM configuration name, \"\" (model view) or null (unbind)")?.to_string()),
+            };
+            if let Some(name) = &pick {
+                let edits = pla_ui::bom_table::load_edits(&d.key);
+                if !name.is_empty() && edits.config_named(name).is_none() {
+                    return Err(format!("no BOM configuration {name:?} (configurations: {})", edits.configs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
+                }
+                let (scan, _) = doc_scan(d, None)?;
+                let lib = pla_ui::parts_lib::load_in(&pla_ui::parts_lib::dir());
+                let tree = pla_ui::bom_table::kit_tree(&scan, &edits, &lib, edits.config_named(name));
+                asm::bind_check(&tree)?;
+            }
+            data.bom_config = pick;
+            save(&data)?;
+            Ok(json!({ "bound_bom_config": data.bom_config, "note": "run action plan to lay the steps out by levels (deepest kit first)" }))
         }
         "add_step" => {
             let items: Vec<String> = a["items"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
