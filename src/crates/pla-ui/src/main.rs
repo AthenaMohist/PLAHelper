@@ -11806,6 +11806,28 @@ impl FloatWin {
     }
 }
 
+/// 浮窗外框(逻辑点 [x, y, w, h])的标题行是否落在某个显示器上: 标题行左右两处有一处在屏幕上就算(能抓住拖回来)。
+fn rect_on_screen(r: &[f32; 4], ppp: f32) -> bool {
+    if !r.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+        let y = r[1] + 11.0;
+        [r[0] + 30.0, r[0] + (r[2] - 30.0).max(30.0)].iter().any(|&x| {
+            let pt = POINT { x: (x * ppp).round() as i32, y: (y * ppp).round() as i32 };
+            unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) }.0 != 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ppp;
+        true
+    }
+}
+
 /// 独立浮窗的外观与行为参数。
 struct FloatSpec<'a> {
     id: &'static str,
@@ -11825,7 +11847,9 @@ struct FloatSpec<'a> {
 /// 标题行 = 拖动柄 + 标题 + 副标题 + ×; resizable 时四边四角可调大小。返回是否仍打开。
 fn floating_window(ctx: &egui::Context, spec: FloatSpec, st: &mut FloatWin, body: impl FnOnce(&mut egui::Ui)) -> bool {
     let id = spec.id;
-    let saved = st.saved_rect;
+    // 记住的位置已经不在任何显示器上(用户 2026-12-20: 拔了上方的副屏后生产 / 参数化窗口开在屏幕外, 看着像打不开)→ 用默认位置
+    let ppp = ctx.pixels_per_point();
+    let saved = st.saved_rect.filter(|r| rect_on_screen(r, ppp));
     let open_rect = *st.open_rect.get_or_insert_with(|| saved.unwrap_or(spec.default_rect));
     let (hide, reveal) = viewport_reveal(ctx, id);
     let mut builder = egui::ViewportBuilder::default()
