@@ -299,6 +299,102 @@ pub struct PartMove {
     pub qty: u64,
 }
 
+impl BomConfig {
+    /// 组件改挂到 to("" = 根)。to 就是模型里的上级时也记下(简单、可预期)。
+    pub fn reparent(&mut self, kit: &str, to: &str) {
+        self.parent.insert(kit.to_string(), to.to_string());
+    }
+
+    /// 恢复组件在模型里的上级。
+    pub fn restore_kit(&mut self, kit: &str) {
+        self.parent.remove(kit);
+    }
+
+    /// 挪 qty 个零件(一套里的总数)从 from 到 to; 紧接着的同向移动合并。
+    pub fn move_part(&mut self, key: &str, from: &str, to: &str, qty: u64) {
+        if qty == 0 || from == to {
+            return;
+        }
+        if let Some(m) = self.moves.last_mut().filter(|m| m.key == key && m.from == from && m.to == to) {
+            m.qty += qty;
+            return;
+        }
+        self.moves.push(PartMove { key: key.into(), from: from.into(), to: to.into(), qty });
+    }
+
+    /// 撤掉挪到 at 下的这个零件(放回原处)。
+    pub fn restore_part(&mut self, key: &str, at: &str) {
+        self.moves.retain(|m| !(m.key == key && m.to == at));
+    }
+
+    pub fn add_virtual(&mut self, id: &str, name: &str, parent: &str) {
+        self.virtual_kits.push(VirtualKit { id: id.into(), name: name.into() });
+        self.parent.insert(id.into(), parent.into());
+    }
+
+    /// 删掉虚拟组件: 挪进它的零件放回原处, 挂在它下面的组件回到模型里的上级(虚拟组件挂回它的上级)。
+    pub fn remove_virtual(&mut self, id: &str) {
+        let up = self.parent.get(id).cloned().unwrap_or_default();
+        self.virtual_kits.retain(|v| v.id != id);
+        self.parent.remove(id);
+        self.moves.retain(|m| m.to != id && m.from != id);
+        let vks: Vec<String> = self.virtual_kits.iter().map(|v| v.id.clone()).collect();
+        self.parent.retain(|_, p| p != id);
+        for v in vks {
+            self.parent.entry(v).or_insert_with(|| up.clone());
+        }
+        self.leaf.remove(id);
+    }
+}
+
+impl Edits {
+    /// 新建配置(名字「配置 N」), from = 复制这个配置(None = 从模型视图: 带上模型视图的底层设置)。切到新配置, 返回名字。
+    pub fn add_config(&mut self, from: Option<&str>) -> String {
+        let mut n = self.configs.len() + 1;
+        let mut name = format!("配置 {n}");
+        while self.configs.iter().any(|c| c.name == name) {
+            n += 1;
+            name = format!("配置 {n}");
+        }
+        let mut c = from.and_then(|f| self.config_named(f)).cloned().unwrap_or_else(|| BomConfig { leaf: self.leaf.clone(), ..Default::default() });
+        c.name = name.clone();
+        self.configs.push(c);
+        self.active_config = name.clone();
+        name
+    }
+
+    pub fn rename_config(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let new = new.trim();
+        if new.is_empty() {
+            return Err("名字不能空 / Name is empty".into());
+        }
+        if new != old && self.configs.iter().any(|c| c.name == new) {
+            return Err(format!("已有配置「{new}」 / A configuration named {new} exists"));
+        }
+        let Some(c) = self.configs.iter_mut().find(|c| c.name == old) else { return Err(format!("没有配置「{old}」 / No configuration {old}")) };
+        c.name = new.to_string();
+        if self.active_config == old {
+            self.active_config = new.to_string();
+        }
+        Ok(())
+    }
+
+    pub fn remove_config(&mut self, name: &str) {
+        self.configs.retain(|c| c.name != name);
+        if self.active_config == name {
+            self.active_config.clear();
+        }
+    }
+
+    /// 当前配置的可写引用; 在模型视图时新建一个配置并切过去(第二项 = 新建的名字)。
+    pub fn config_for_edit(&mut self) -> (&mut BomConfig, Option<String>) {
+        let created = if self.config().is_none() { Some(self.add_config(None)) } else { None };
+        let name = self.active_config.clone();
+        let c = self.configs.iter_mut().find(|c| c.name == name).expect("active config exists");
+        (c, created)
+    }
+}
+
 /// 虚拟组件 id 前缀(也是它的行 key)。
 pub const VKIT_PREFIX: &str = "@vk:";
 
@@ -933,6 +1029,10 @@ pub struct Row {
     pub node: String,
     pub up: String,
     pub per_parent: String,
+    /// 上级组件 id("" = 根; 配置里拖拽 / 移动用)。
+    pub parent_kit: String,
+    /// 一套里的总数(树形: 挂在这个上级下的)。
+    pub total: u64,
     /// 进合计(零件行 + 底层组件行; 可展开的组件行不计, 它的下级已经算了)。build() 的行都计。
     pub counted: bool,
     /// 组件行: 组件 id; 可展开(不是底层); 外购(强制底层)。
@@ -1192,6 +1292,8 @@ pub fn build_tree(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib:
         r.depth = depth;
         r.node = node;
         r.up = up;
+        r.parent_kit = n.parent.map(|p| tree.nodes[p].id.clone()).unwrap_or_default();
+        r.total = n.total;
         r.per_parent = if depth == 0 { String::new() } else { per_parent_text(tree.per_parent(i)) };
         r.expandable = n.kit && !n.leaf;
         r.forced_leaf = n.forced_leaf;
@@ -1470,6 +1572,51 @@ mod tests {
         c.moves[1].qty = 99;
         let tree = kit_tree(&scan, &e, &lib, Some(&c));
         assert!(!tree.nodes[p].children.iter().any(|&i| tree.nodes[i].id == "screw"));
+    }
+
+    #[test]
+    fn config_editing_ops() {
+        let lib = crate::parts_lib::Library::default();
+        let scan = tree_scan();
+        let mut e = Edits::default();
+        e.pcba = vec!["1".into(), "11".into(), "21".into()];
+        e.leaf.insert("11".into(), false);
+        // 模型视图里改结构 → 自动新建配置并切过去, 带上模型视图的底层设置
+        let (c, created) = e.config_for_edit();
+        assert_eq!(created.as_deref(), Some("配置 1"));
+        assert_eq!(c.leaf.get("11"), Some(&false));
+        c.move_part("screw", "1", "11", 1);
+        c.move_part("screw", "1", "11", 1);
+        assert_eq!(c.moves.len(), 1, "紧接着的同向移动合并");
+        assert_eq!(c.moves[0].qty, 2);
+        let vk = e.new_vkit_id();
+        let (c, created) = e.config_for_edit();
+        assert!(created.is_none());
+        c.add_virtual(&vk, "底座", "1");
+        c.move_part("base", "1", &vk, 1);
+        c.reparent("21", &vk);
+        let tree = kit_tree(&scan, &e, &lib, e.config());
+        let v = tree.kit(&vk).unwrap();
+        assert_eq!(tree.nodes[tree.kit("21").unwrap()].parent, Some(v));
+        // 删掉虚拟组件: 底板放回, PCBA 回到模型里的上级(M)
+        e.config_for_edit().0.remove_virtual(&vk);
+        let tree = kit_tree(&scan, &e, &lib, e.config());
+        assert!(tree.kit(&vk).is_none());
+        assert_eq!(tree.nodes[tree.kit("21").unwrap()].parent, tree.kit("11"));
+        assert!(tree.nodes[tree.kit("1").unwrap()].children.iter().any(|&i| tree.nodes[i].id == "base"));
+        // 复制 / 改名 / 删除
+        let copy = e.add_config(Some("配置 1"));
+        assert_eq!((copy.as_str(), e.active_config.as_str()), ("配置 2", "配置 2"));
+        assert_eq!(e.config().unwrap().moves.len(), 1);
+        assert!(e.rename_config("配置 2", "配置 1").is_err());
+        e.rename_config("配置 2", "治具").unwrap();
+        assert_eq!(e.active_config, "治具");
+        e.remove_config("治具");
+        assert!(e.config().is_none() && e.configs.len() == 1);
+        // 放回原处
+        e.active_config = "配置 1".into();
+        e.config_for_edit().0.restore_part("screw", "11");
+        assert!(e.config().unwrap().moves.is_empty());
     }
 
     #[test]

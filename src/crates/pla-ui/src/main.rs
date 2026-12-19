@@ -224,6 +224,13 @@ struct PlaApp {
     /// B5: 扫描新零件里高度相似(≥ 推荐线)的行: 行 key → (最佳候选, 是否改为"绑定为该料号新版本")。默认选绑定。
     lib_scan_rev: std::collections::HashMap<String, (pla_ui::part_match::Candidate, bool)>,
     bom_sel_anchor: Option<usize>,
+    /// BOM 配置: 拖零件到别的组件下时问个数(key, 原上级, 目标, 一套里共几个, 要挪几个)。
+    bom_move_dlg: Option<(String, String, String, u64, u64)>,
+    /// 新建虚拟组件的名字 / 类别(批量栏里)。
+    bom_vk_name: String,
+    bom_vk_kind: String,
+    /// 配置改名的输入框(Some = 正在改)。
+    bom_cfg_rename: Option<String>,
     bom_batch_col: String,
     bom_batch_val: String,
     /// B4 零件库: BOM 窗口标签(0 清单 / 1 零件库); 库内容 + 修改时间 / 上次检查(外部改了热生效);
@@ -1103,6 +1110,17 @@ fn section_header(ui: &mut egui::Ui, text: &str) {
 // 步进数值两侧 −/+。说明文字不占面板空间, 悬停时在面板旁弹出三级面板。
 
 /// 三级面板的一行。
+/// BOM 配置里拖动的一行(组件 / 零件)。
+#[derive(Clone, Debug)]
+struct BomDrag {
+    key: String,
+    kit: Option<String>,
+    /// 原上级组件 id("" = 根)。
+    from: String,
+    /// 一套里的总数(挂在原上级下的)。
+    total: u64,
+}
+
 #[derive(Clone)]
 enum InfoLine {
     /// 普通说明(自动换行)。
@@ -2751,6 +2769,10 @@ impl PlaApp {
             lib_scan: None,
             lib_scan_rev: Default::default(),
             bom_sel_anchor: None,
+            bom_move_dlg: None,
+            bom_vk_name: String::new(),
+            bom_vk_kind: String::new(),
+            bom_cfg_rename: None,
             bom_batch_col: String::new(),
             bom_batch_val: String::new(),
             bom_tab: 0,
@@ -8180,6 +8202,129 @@ impl PlaApp {
                                 self.bom_cols_dirty = true;
                             }
                         });
+                        // ---- BOM 配置(用户 2026-12-20): 模型视图(按标记的组件嵌套)+ 自建配置(各自的层级 / 底层设置 / 虚拟组件; 只在 BOM 里, 不动模型树) ----
+                        {
+                            let names: Vec<String> = self.bom_edits.configs.iter().map(|c| c.name.clone()).collect();
+                            let mut act = self.bom_edits.active_config.clone();
+                            if !names.contains(&act) {
+                                act.clear();
+                            }
+                            let model_lbl = tr("模型(按标记的层级)", "Model (marked levels)");
+                            let mut rename_err: Option<String> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(tr("配置", "Configuration")).strong());
+                                egui::ComboBox::from_id_salt("bom-cfg").selected_text(if act.is_empty() { model_lbl.to_string() } else { act.clone() }).width(170.0).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut act, String::new(), model_lbl);
+                                    for n in &names {
+                                        ui.selectable_value(&mut act, n.clone(), n);
+                                    }
+                                });
+                                if ui.small_button(tr("新建(复制当前)", "New (copy current)")).on_hover_text(tr("新建一个配置, 层级 / 底层设置从当前视图复制; 之后拖拽改层级、多选新建组件, 只在这个配置里生效", "New configuration copying the current view's levels / leaf settings; then drag rows or group selected rows into new kits - only in that configuration")).clicked() {
+                                    let from = if act.is_empty() { None } else { Some(act.clone()) };
+                                    act = self.bom_edits.add_config(from.as_deref());
+                                }
+                                if !act.is_empty() {
+                                    match &mut self.bom_cfg_rename {
+                                        Some(buf) => {
+                                            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(120.0));
+                                            if ui.small_button(tr("确定", "OK")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                                let new = buf.clone();
+                                                match self.bom_edits.rename_config(&act, &new) {
+                                                    Ok(()) => {
+                                                        act = new.trim().to_string();
+                                                        self.bom_cfg_rename = None;
+                                                        edits_changed = true;
+                                                    }
+                                                    Err(e) => rename_err = Some(e),
+                                                }
+                                            } else if ui.small_button(tr("取消", "Cancel")).clicked() {
+                                                self.bom_cfg_rename = None;
+                                            }
+                                        }
+                                        None => {
+                                            if ui.small_button(tr("改名", "Rename")).clicked() {
+                                                self.bom_cfg_rename = Some(act.clone());
+                                            }
+                                        }
+                                    }
+                                    // 删除要点两下(第二下确认)
+                                    let del_id = egui::Id::new(("bom-cfg-del", act.clone()));
+                                    let armed = ui.data(|d| d.get_temp::<bool>(del_id)).unwrap_or(false);
+                                    if armed {
+                                        if ui.small_button(egui::RichText::new(t!("确认删除「{act}」", "Really delete {act}")).color(COL_RED)).clicked() {
+                                            self.bom_edits.remove_config(&act);
+                                            act.clear();
+                                            edits_changed = true;
+                                        }
+                                        if ui.small_button(tr("不删", "Keep")).clicked() {
+                                            ui.data_mut(|d| d.insert_temp(del_id, false));
+                                        }
+                                    } else if ui.small_button(tr("删除", "Delete")).on_hover_text(tr("删除这个配置(模型和零件填写不受影响)", "Delete this configuration (the model and row data are unaffected)")).clicked() {
+                                        ui.data_mut(|d| d.insert_temp(del_id, true));
+                                    }
+                                }
+                                let hint = if act.is_empty() {
+                                    tr("按标记的组件嵌套; 拖行左边的 ⠿ 到组件上改层级、或多选后新建组件, 会自动新建一个配置", "Kits nest as marked; drag a row's ⠿ onto a kit to change levels, or group selected rows into a new kit - a configuration is created automatically")
+                                } else {
+                                    tr("拖行左边的 ⠿ 到组件名上 = 放到它下面; 拖到「放到最上层」= 根下; 多选后可新建组件; 右键 = 放回原处", "Drag a row's ⠿ onto a kit name to put it under that kit; onto \"Top level\" for the root; group selected rows into a new kit; right-click = put back")
+                                };
+                                ui.label(egui::RichText::new(hint).size(11.0).color(COL_MUTED));
+                            });
+                            if let Some(e) = rename_err {
+                                // (link_search 还借着 self 的一个字段: 直接写提示字段)
+                                self.notice = Some((true, e));
+                                self.notice_at = Instant::now();
+                            }
+                            if act != self.bom_edits.active_config {
+                                self.bom_edits.active_config = act;
+                                self.bom_cell_buf.clear();
+                                edits_changed = true;
+                            }
+                            // 拖零件后问挪几个
+                            let mut close_dlg = false;
+                            let mut created_notice: Option<String> = None;
+                            if let Some((key, from, to, max, qty)) = &mut self.bom_move_dlg {
+                                let nm = |id: &str| -> String {
+                                    if id.is_empty() {
+                                        tr("最上层", "top level").to_string()
+                                    } else {
+                                        rows.iter().find(|r| r.kit_id.as_deref() == Some(id)).and_then(|r| cols.iter().position(|c| c.source.as_deref() == Some("name")).map(|i| r.cells[i].clone())).unwrap_or_else(|| id.to_string())
+                                    }
+                                };
+                                let pname = rows.iter().find(|r| r.key == *key).and_then(|r| cols.iter().position(|c| c.source.as_deref() == Some("name")).map(|i| r.cells[i].clone())).unwrap_or_default();
+                                let (fname, tname) = (nm(from), nm(to));
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(egui::RichText::new(t!("把「{pname}」从「{fname}」挪到「{tname}」", "Move \"{pname}\" from \"{fname}\" to \"{tname}\"")).strong().color(COL_ACCENT));
+                                        ui.add(egui::DragValue::new(qty).range(1..=*max));
+                                        ui.label(t!("个(一套里共 {max} 个)", "(of {max} per set)"));
+                                        if ui.button(tr("确定", "OK")).clicked() {
+                                            let (k, f, t_, q) = (key.clone(), from.clone(), to.clone(), *qty);
+                                            let (c, created) = self.bom_edits.config_for_edit();
+                                            c.move_part(&k, &f, &t_, q);
+                                            if !t_.is_empty() {
+                                                c.leaf.insert(t_, false);
+                                            }
+                                            if let Some(n) = created {
+                                                created_notice = Some(n);
+                                            }
+                                            edits_changed = true;
+                                            close_dlg = true;
+                                        }
+                                        if ui.button(tr("取消", "Cancel")).clicked() {
+                                            close_dlg = true;
+                                        }
+                                    });
+                                });
+                            }
+                            if close_dlg {
+                                self.bom_move_dlg = None;
+                            }
+                            if let Some(n) = created_notice {
+                                self.notice = Some((false, t!("模型视图不改层级 —— 已新建配置「{n}」", "The model view keeps its levels - created configuration {n}")));
+                                self.notice_at = Instant::now();
+                            }
+                        }
                         // ---- PCBA 组: 整组算一个零件(一行, 有自己的料号), 组里的零件不单列; 出图当外购 ----
                         // 用户 2026-12-16: 不在候选里勾(组太多找不到) → 在 Plasticity 里选组(可多选)再点按钮标记; 这里只列已标的; 按组 id 存, 组改名跟着走
                         {
@@ -8396,6 +8541,8 @@ impl PlaApp {
                         // ---- 批量改(多选的行): 某一列统一填一个值 / 一起排除 ----
                         self.bom_sel.retain(|k| rows.iter().any(|r| &r.key == k));
                         let mut excl_sel = false;
+                        let mut vk_create = false;
+                        let vk_kinds: Vec<String> = self.lib.kit_kinds.iter().map(|k| k.name.clone()).collect();
                         // ---- 搜索(用户 2026-12-20): 关键字筛选行, 空格分开的几个词都要命中; 查所有列 + 实例名 / 所在组 ----
                         let search_id = egui::Id::new("bom-search");
                         let mut query: String = ui.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
@@ -8438,6 +8585,11 @@ impl PlaApp {
                         };
                         let mut tree_toggle: Option<String> = None;
                         let mut leaf_set: Option<(String, bool)> = None;
+                        // 放下: (拖的行, 目标组件 id, 目标节点路径, 目标是外购); 右键: (0 恢复层级 / 1 删虚拟组件 / 2 放回原处, id 或 key, 上级)
+                        let mut drop_act: Option<(BomDrag, String, String, bool)> = None;
+                        let mut ctx_act: Option<(u8, String, String)> = None;
+                        let cfg_parented: std::collections::BTreeSet<String> = self.bom_edits.config().map(|c| c.parent.keys().cloned().collect()).unwrap_or_default();
+                        let cfg_moved: std::collections::BTreeSet<(String, String)> = self.bom_edits.config().map(|c| c.moves.iter().map(|m| (m.key.clone(), m.to.clone())).collect()).unwrap_or_default();
                         ui.horizontal(|ui| {
                             if !expandables.is_empty() {
                                 if ui.small_button(tr("全部展开", "Expand all")).clicked() {
@@ -8506,6 +8658,20 @@ impl PlaApp {
                                     if ui.button(tr("取消选择", "Clear selection")).clicked() {
                                         self.bom_sel.clear();
                                     }
+                                    // 配置: 把所选放进一个新的(虚拟)组件 —— 模型里没有这个组, 只在配置里
+                                    ui.separator();
+                                    ui.add(egui::TextEdit::singleline(&mut self.bom_vk_name).desired_width(100.0).hint_text(tr("新组件名", "New kit name")));
+                                    if !vk_kinds.contains(&self.bom_vk_kind) {
+                                        self.bom_vk_kind = vk_kinds.first().cloned().unwrap_or_default();
+                                    }
+                                    egui::ComboBox::from_id_salt("bom-vk-kind").selected_text(self.bom_vk_kind.clone()).width(70.0).show_ui(ui, |ui| {
+                                        for k in &vk_kinds {
+                                            ui.selectable_value(&mut self.bom_vk_kind, k.clone(), k);
+                                        }
+                                    });
+                                    if ui.add_enabled(!self.bom_vk_name.trim().is_empty(), egui::Button::new(tr("把所选放进新组件", "Put selected into a new kit"))).on_hover_text(tr("新建一个组件(模型里没有这个组, 只在当前配置里; 模型视图时自动新建配置), 所选的行挪进去; 来源默认 自制", "Creates a kit that exists only in the current configuration (one is created from the model view) and moves the selected rows into it; origin defaults to in-house")).clicked() {
+                                        vk_create = true;
+                                    }
                                 });
                             });
                         } else {
@@ -8546,6 +8712,17 @@ impl PlaApp {
                                 // 名称格: 缩进 + ▸/▾(可展开的组件)/ ■(底层组件)+ 名称 + ×n(每上级几个)
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
+                                    // 拖拽手柄(手动行没有): 拖到组件名上 = 放到它下面
+                                    if !r.manual {
+                                        let payload = BomDrag { key: r.key.clone(), kit: r.kit_id.clone(), from: r.parent_kit.clone(), total: r.total };
+                                        ui.dnd_drag_source(egui::Id::new(("bom-dnd", r.node.clone())), payload, |ui| {
+                                            ui.add_sized([10.0, RH], egui::Label::new(egui::RichText::new("⠿").size(11.0).color(COL_MUTED)));
+                                        })
+                                        .response
+                                        .on_hover_text(tr("拖到组件名上 = 放到它下面(多选时一起挪)", "Drag onto a kit name to put it under that kit (selected rows move together)"));
+                                    } else {
+                                        ui.add_space(10.0);
+                                    }
                                     let ind = r.depth as f32 * 14.0;
                                     ui.add_space(ind);
                                     const TW: f32 = 14.0;
@@ -8560,7 +8737,7 @@ impl PlaApp {
                                         ui.add_space(TW);
                                     }
                                     let pp = if r.per_parent.is_empty() { 0.0 } else { 30.0 };
-                                    let tw = (w - ind - TW - 4.0 - pp).max(40.0);
+                                    let tw = (w - 12.0 - ind - TW - 4.0 - pp).max(40.0);
                                     let te = ui.add_sized([tw, RH], egui::TextEdit::singleline(buf).text_color(if dup { COL_RED } else { col }));
                                     if pp > 0.0 {
                                         ui.add_sized([pp, RH], egui::Label::new(egui::RichText::new(&r.per_parent).size(11.0).color(COL_MUTED))).on_hover_text(tr("每个上级里几个(一套用量 = 一套成品里的总数)", "How many per parent (qty per set = total in one finished set)"));
@@ -8571,15 +8748,41 @@ impl PlaApp {
                             } else {
                                 ui.add_sized([w, RH], egui::TextEdit::singleline(buf).text_color(if dup { COL_RED } else { col }))
                             };
-                            // 组件行右键: 作为底层(外购组件不能改)
                             if tree_name {
+                                // 放下: 组件名格是放置目标(拖着东西经过时描边)
                                 if let Some(kid) = &r.kit_id {
+                                    if te.dnd_hover_payload::<BomDrag>().is_some() {
+                                        ui.painter().rect_stroke(te.rect.expand(1.0), 2.0, egui::Stroke::new(1.5_f32, if r.forced_leaf { COL_RED } else { COL_ACCENT }));
+                                    }
+                                    if let Some(p) = te.dnd_release_payload::<BomDrag>() {
+                                        drop_act = Some(((*p).clone(), kid.clone(), r.node.clone(), r.forced_leaf));
+                                    }
+                                }
+                                // 右键: 组件 = 作为底层(外购不能改)/ 恢复模型里的层级 / 删除虚拟组件; 零件 = 放回原处
+                                let is_vk = r.kit_id.as_deref().is_some_and(|k| k.starts_with(pla_ui::bom_table::VKIT_PREFIX));
+                                let reparented = r.kit_id.as_ref().is_some_and(|k| !is_vk && cfg_parented.contains(k));
+                                let moved_here = r.kit_id.is_none() && cfg_moved.contains(&(r.key.clone(), r.parent_kit.clone()));
+                                if r.kit_id.is_some() || moved_here {
                                     te.context_menu(|ui| {
-                                        let mut leaf = !r.expandable;
-                                        let cb = ui.add_enabled(!r.forced_leaf, egui::Checkbox::new(&mut leaf, tr("作为底层(不展开)", "Leaf (not expandable)")));
-                                        let cb = cb.on_disabled_hover_text(tr("外购组件(来源含 采购 / 外购)一定是底层; 来源改成 代工 / 自制 才能展开", "Bought kits (origin 采购 / 外购) are always leaves; set the origin to 代工 / 自制 to expand it"));
-                                        if cb.changed() {
-                                            leaf_set = Some((kid.clone(), leaf));
+                                        if let Some(kid) = &r.kit_id {
+                                            let mut leaf = !r.expandable;
+                                            let cb = ui.add_enabled(!r.forced_leaf, egui::Checkbox::new(&mut leaf, tr("作为底层(不展开)", "Leaf (not expandable)")));
+                                            let cb = cb.on_disabled_hover_text(tr("外购组件(来源含 采购 / 外购)一定是底层; 来源改成 代工 / 自制 才能展开", "Bought kits (origin 采购 / 外购) are always leaves; set the origin to 代工 / 自制 to expand it"));
+                                            if cb.changed() {
+                                                leaf_set = Some((kid.clone(), leaf));
+                                                ui.close_menu();
+                                            }
+                                            if reparented && ui.button(tr("恢复模型里的层级", "Back to its model level")).clicked() {
+                                                ctx_act = Some((0, kid.clone(), String::new()));
+                                                ui.close_menu();
+                                            }
+                                            if is_vk && ui.button(tr("删除这个组件(下级放回原处)", "Delete this kit (children go back)")).clicked() {
+                                                ctx_act = Some((1, kid.clone(), String::new()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        if moved_here && ui.button(tr("放回原处", "Put back")).clicked() {
+                                            ctx_act = Some((2, r.key.clone(), r.parent_kit.clone()));
                                             ui.close_menu();
                                         }
                                     });
@@ -8619,6 +8822,15 @@ impl PlaApp {
                         let has_sum = cols.iter().any(|c| c.sum);
                         // 表格自带纵向 + 横向滚动, 高度 = 窗口剩下的部分 → 两根滚动条都贴在窗口边上(用户 2026-12-20: 调了窗口大小后
                         // 看不到滚动条 —— 原来横向条在几百行的表格最底下, 纵向是整个窗口滚)。冻结块与右边同步纵向滚动。
+                        // 放置区: 拖到这里 = 放到最上层(根下)
+                        let mut root_drop: Option<BomDrag> = None;
+                        if tree_mode {
+                            let dragging = egui::DragAndDrop::has_payload_of_type::<BomDrag>(ui.ctx());
+                            let (_, p) = ui.dnd_drop_zone::<BomDrag, ()>(egui::Frame::none().inner_margin(egui::Margin::symmetric(6.0, 1.0)), |ui| {
+                                ui.label(egui::RichText::new(tr("⤒ 拖到这里 = 放到最上层", "⤒ Drop here = top level")).size(11.0).color(if dragging { COL_ACCENT } else { COL_MUTED }));
+                            });
+                            root_drop = p.map(|p| (*p).clone());
+                        }
                         let tbl_h = {
                             let top = ui.cursor().top();
                             let bottom = if win_resized { ui.ctx().screen_rect().bottom() } else { float_cap(ui.ctx()) };
@@ -8935,6 +9147,102 @@ impl PlaApp {
                                 }
                             }
                             edits_changed = true;
+                        }
+                        // ---- 配置: 拖放 / 右键 / 新建组件(模型视图时先自动新建配置) ----
+                        let mut cfg_notice: Option<(bool, String)> = None;
+                        let created_msg = |n: &str| t!("模型视图不改层级 —— 已新建配置「{n}」并切过去", "The model view keeps its levels - created configuration {n} and switched to it");
+                        let sel_items = |rows: &[pla_ui::bom_table::Row], sel: &std::collections::BTreeSet<String>| -> Vec<BomDrag> {
+                            let sel_kits: Vec<&String> = rows.iter().filter(|r| sel.contains(&r.key)).filter_map(|r| r.kit_id.as_ref()).collect();
+                            rows.iter()
+                                .filter(|r| !r.manual && sel.contains(&r.key))
+                                // 上级也选了的不单独挪(跟着上级走)
+                                .filter(|r| !sel_kits.contains(&&r.parent_kit))
+                                .map(|r| BomDrag { key: r.key.clone(), kit: r.kit_id.clone(), from: r.parent_kit.clone(), total: r.total })
+                                .collect()
+                        };
+                        let drop_act = drop_act.or(root_drop.map(|p| (p, String::new(), String::new(), false)));
+                        if let Some((p, to, to_node, forced)) = drop_act {
+                            let multi = self.bom_sel.contains(&p.key) && self.bom_sel.len() > 1;
+                            let items: Vec<BomDrag> = if multi { sel_items(&rows, &self.bom_sel) } else { vec![p] };
+                            if forced {
+                                cfg_notice = Some((true, tr("外购组件一定是底层, 不能往里放(来源改成 代工 / 自制 才行)", "Bought kits are always leaves; nothing can go inside (set the origin to 代工 / 自制 first)").to_string()));
+                            } else if items.iter().any(|it| it.kit.as_ref().is_some_and(|k| to_node.split('/').any(|s| s == k))) {
+                                cfg_notice = Some((true, tr("不能把组件放到它自己或它的下级里", "A kit can't go inside itself or its own children").to_string()));
+                            } else if items.len() == 1 && items[0].kit.is_none() && items[0].total > 1 {
+                                // 单个零件行、不止一个: 问挪几个(默认全部)
+                                if items[0].from != to {
+                                    let it = &items[0];
+                                    self.bom_move_dlg = Some((it.key.clone(), it.from.clone(), to, it.total, it.total));
+                                }
+                            } else if !items.is_empty() {
+                                let (c, created) = self.bom_edits.config_for_edit();
+                                for it in &items {
+                                    match &it.kit {
+                                        Some(k) if *k != to => c.reparent(k, &to),
+                                        Some(_) => {}
+                                        None => c.move_part(&it.key, &it.from, &to, it.total),
+                                    }
+                                }
+                                if !to.is_empty() {
+                                    c.leaf.insert(to.clone(), false);
+                                }
+                                if let Some(n) = created {
+                                    cfg_notice = Some((false, created_msg(&n)));
+                                }
+                                edits_changed = true;
+                            }
+                        }
+                        if let Some((op, a, b)) = ctx_act {
+                            let active = self.bom_edits.active_config.clone();
+                            if let Some(c) = self.bom_edits.configs.iter_mut().find(|c| c.name == active) {
+                                match op {
+                                    0 => c.restore_kit(&a),
+                                    1 => c.remove_virtual(&a),
+                                    _ => c.restore_part(&a, &b),
+                                }
+                                if op == 1 {
+                                    // 别的配置也没用它了 → 类别 / 填写一起清掉
+                                    if !self.bom_edits.configs.iter().any(|c| c.virtual_kits.iter().any(|v| v.id == a)) {
+                                        self.bom_edits.kit_kind.remove(&a);
+                                        self.bom_edits.parts.remove(&a);
+                                        self.bom_edits.links.remove(&a);
+                                    }
+                                }
+                                edits_changed = true;
+                            }
+                        }
+                        if vk_create {
+                            let items = sel_items(&rows, &self.bom_sel);
+                            if !items.is_empty() {
+                                let parent = if items.iter().all(|i| i.from == items[0].from) { items[0].from.clone() } else { String::new() };
+                                let id = self.bom_edits.new_vkit_id();
+                                let kind = if self.bom_vk_kind.is_empty() { pla_ui::parts_lib::KIT_DEFAULT.to_string() } else { self.bom_vk_kind.clone() };
+                                self.bom_edits.kit_kind.insert(id.clone(), kind);
+                                self.bom_edits.parts.entry(id.clone()).or_default().insert("origin".into(), "自制".into());
+                                let name = self.bom_vk_name.trim().to_string();
+                                let (c, created) = self.bom_edits.config_for_edit();
+                                c.add_virtual(&id, &name, &parent);
+                                c.leaf.insert(id.clone(), false);
+                                for it in &items {
+                                    match &it.kit {
+                                        Some(k) => c.reparent(k, &id),
+                                        None => c.move_part(&it.key, &it.from, &id, it.total),
+                                    }
+                                }
+                                if !parent.is_empty() {
+                                    c.leaf.insert(parent, false);
+                                }
+                                cfg_notice = Some((false, match created {
+                                    Some(n) => created_msg(&n),
+                                    None => t!("新组件「{name}」: 放进了 {} 行", "New kit {name}: {} row(s) moved in", items.len()),
+                                }));
+                                self.bom_sel.clear();
+                                self.bom_vk_name.clear();
+                                edits_changed = true;
+                            }
+                        }
+                        if let Some(n) = cfg_notice {
+                            self.set_notice(n);
                         }
                         // 哪边滚了就以哪边为准, 下一帧另一边跟上
                         let new_off = if (rt_off - voff).abs() > 0.5 { rt_off } else { fz_off };

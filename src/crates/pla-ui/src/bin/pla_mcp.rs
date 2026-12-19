@@ -194,10 +194,10 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "description": "A separate, hidden Plasticity instance for independent jobs, so the user can keep working (browser, or their own Plasticity on another project) undisturbed: it never shows a window, never appears in the taskbar, never takes focus, and never moves the real mouse. action=start (doc?: a .plasticity file to open; uses a copy of the user's login/settings in its own data folder; ~5 s) / open (doc, discard?: drop unsaved changes) / save_as (doc) / status / stop. A document that is open in the user's foreground Plasticity is REFUSED (open / save_as / jobs) - tell the user to close it there first. Jobs on the open document: background_bom / background_draw / background_release. Then pass instance: \"background\" to any model_* tool to work in it. Native dialogs there never show: save dialogs are answered by PLAhelper (pack / STEP export), other message boxes are auto-cancelled and logged (see status).",
          "inputSchema": {"type": "object", "properties": {"action": {"type": "string", "enum": ["start", "status", "stop", "open", "save_as"]}, "doc": {"type": "string"}, "discard": {"type": "boolean"}}, "required": ["action"]}},
         {"name": "bom_table", "annotations": ro,
-         "description": "The BOM of a document as PLAhelper computes it (template columns with formulas, user entries, part library, part identity tracking): columns (id, header, editable, formula, default), rows (row key, cells by column id, which cells were overridden, supplier for release, drawing status), totals, excluded rows, document defaults, available templates and suppliers. doc = foreground (default, the document open in the user's Plasticity) / background. scope = a configuration name (default: currently visible). Use it before bom_edit to see row keys and column ids.",
-         "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}}}},
+         "description": "The BOM of a document as PLAhelper computes it (template columns with formulas, user entries, part library, part identity tracking): columns (id, header, editable, formula, default), rows (row key, cells by column id, which cells were overridden, supplier for release, drawing status), totals, excluded rows, document defaults, available templates and suppliers. doc = foreground (default, the document open in the user's Plasticity) / background. scope = a Plasticity configuration name (default: currently visible). rows = the production list (one row per part key; bought kits as one row; parts of contract / in-house kits listed so they get drawings). tree = the kit tree of a BOM configuration (level numbers 1 / 1.1 / …, kit rows with expandable / bought_leaf, qty_per_set = total in one set, per_parent like ×2, parent_kit); config = BOM configuration name for tree (\"\" = model view; default = the active one); configs / active_config list them. Use it before bom_edit to see row keys and column ids.",
+         "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}, "config": {"type": "string"}}}},
         {"name": "bom_edit", "annotations": {"destructiveHint": true},
-         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. kits (old name pcba also accepted): {mark: [group], unmark: [group], kind: category} (group name or group id; stored by id so a renamed group keeps the mark; kind = a kit category from the parts library, default PCBA / 组件 / 模组, editable in the BOM window; marking again with another kind changes it) = treat a whole group as one part (a kit): one row with key \"@grp:<group id>\" (qty = copies of the group, remark = category), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
+         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. kits (old name pcba also accepted): {mark: [group], unmark: [group], kind: category} (group name or group id; stored by id so a renamed group keeps the mark; kind = a kit category from the parts library, default PCBA / 组件 / 模组, editable in the BOM window; marking again with another kind changes it) = a kit: row key \"@grp:<group id>\" (qty = copies of the group, remark = category). Kits marked inside kits are their children (unmarked groups are not levels). A kit whose origin column says 采购 / 外购 (default for PCBA / 组件) is bought: always a leaf, one row in the production list, no part drawings; 代工 / 自制 kits (default 模组) are expandable and their parts are drawn. config: BOM configuration (levels only in the BOM, never the model): {name?, create?, copy_from?, rename?, delete?, leaf: {kit: bool}, reparent: {kit: parent kit or \"\"}, move: [{row, from, to, qty?}] (qty = how many of the per-set total, default all), new_kit: {name, kind?, parent?, kits?: [kit], parts?: [{row, from, qty?}]} (a kit that exists only in the configuration, id @vk:n, origin 自制), remove_kit: \"@vk:n\", restore_kit: kit, put_back: [{row, at}]}; kits = id or name, \"\" = top level; structural changes on the model view create a configuration automatically. Returns the updated table and what changed.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"},
             "set": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "column": {"type": "string"}, "value": {}}, "required": ["part", "column"]}},
@@ -206,7 +206,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "add_rows": {"type": "array", "items": {"type": "object"}}, "remove_rows": {"type": "array", "items": {"type": "string"}},
             "defaults": {"type": "object"}, "template": {"type": "string"}, "project": {"type": "string"}, "project_name": {"type": "string"},
             "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"},
-            "kits": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}}}},
+            "kits": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "config": {"type": "object"}}}},
         {"name": "assembly", "annotations": {"destructiveHint": true},
          "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
          "inputSchema": {"type": "object", "properties": {
@@ -220,7 +220,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "cursor": {"type": "integer"}, "scale": {"type": "number"}}, "required": ["action"]}},
         {"name": "bom_export", "annotations": {"destructiveHint": true},
          "description": "Export a document's BOM as CSV (next to the document, under .pla/bom). doc = foreground / background; scope = configuration name.",
-         "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}}}},
+         "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}, "config": {"type": "string"}}}},
         {"name": "draw_parts", "annotations": {"destructiveHint": true},
          "description": "Make 2D part drawings directly (STEP export from Plasticity + PLAhelper's compiler, same settings / preferences / revision table as the drawing tab; ~20-90 s per sheet; two or more sheets are also combined into one PDF). parts = [\"undrawn\"] / [\"all\"] / keys, part numbers or names. export = force STEP re-export. doc = foreground (exports from the user's Plasticity: it briefly changes and then restores the selection) / background (the hidden instance). For foreground drawings while the user works, prefer doc=background or the queued draw tool.",
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "parts": {"type": "array", "items": {"type": "string"}}, "export": {"type": "boolean"}}, "required": ["parts"]}},
@@ -1612,6 +1612,24 @@ fn asm_export_step(d: &Doc, data: &pla_ui::assembly::Assembly, k: f64) -> Result
 
 // ---- BOM
 
+/// 树形 BOM(组件树 + 配置): cfg = None → 当前配置; Some("") → 模型视图; Some(名字) → 那个配置。
+fn tree_json(scan: &Value, st: &pla_ui::doc_jobs::DocState, cfg: Option<&str>) -> Value {
+    let name = cfg.map(str::to_string).unwrap_or_else(|| st.edits.active_config.clone());
+    let c = st.edits.config_named(&name);
+    let (rows, _) = pla_ui::bom_table::build_tree(scan, &st.tpl, &st.edits, &st.lib, c);
+    let ni = st.tpl.columns.iter().position(|c| c.source.as_deref() == Some("name"));
+    let levels = pla_ui::bom_table::level_numbers(&rows);
+    let list: Vec<Value> = rows
+        .iter()
+        .zip(&levels)
+        .map(|(r, lv)| {
+            json!({ "level": lv, "row": r.key, "name": ni.map(|i| r.cells[i].clone()), "qty_per_set": r.total, "per_parent": r.per_parent, "parent_kit": r.parent_kit,
+                    "kit": r.kit_id, "expandable": r.expandable, "bought_leaf": r.forced_leaf, "manual": r.manual })
+        })
+        .collect();
+    json!({ "config": if c.is_some() { name } else { "(model)".to_string() }, "rows": list })
+}
+
 fn table_json(d: &Doc, scan: &Value, st: &pla_ui::doc_jobs::DocState) -> Value {
     let (rows, totals) = pla_ui::bom_table::build(scan, &st.tpl, &st.edits, &st.lib);
     let cols: Vec<Value> = st
@@ -1643,13 +1661,187 @@ fn table_json(d: &Doc, scan: &Value, st: &pla_ui::doc_jobs::DocState) -> Value {
         "doc_kind": if st.edits.doc_kind == "jig" { "jig" } else { "product" }, "series": st.edits.series,
         "suppliers": st.suppliers.list.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
         "processColumn": pla_ui::release::PROCESS_COL,
+        "configs": st.edits.configs.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), "active_config": st.edits.active_config,
+        "tree": tree_json(scan, st, None),
     })
 }
 
 fn bom_table_tool(d: &Doc, a: &Value) -> Result<Value, String> {
     let (scan, _) = doc_scan(d, a["scope"].as_str().filter(|s| !s.is_empty()))?;
     let st = pla_ui::doc_jobs::DocState::load(&d.key);
-    Ok(table_json(d, &scan, &st))
+    let mut out = table_json(d, &scan, &st);
+    if let Some(c) = a["config"].as_str() {
+        if !c.is_empty() && st.edits.config_named(c).is_none() {
+            return Err(format!("no BOM configuration {c:?} (configurations: {})", st.edits.configs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        out["tree"] = tree_json(&scan, &st, Some(c));
+    }
+    Ok(out)
+}
+
+/// bom_edit 的 config 参数: 新建 / 复制 / 改名 / 删除 / 切换配置, 底层设置, 组件改挂, 挪零件, 新建 / 删除虚拟组件, 放回原处。
+/// 组件写组件 id(组 id / @vk:n)或名字, "" = 根; 零件写行 key / 料号 / 名字。
+fn config_ops(st: &mut pla_ui::doc_jobs::DocState, scan: &Value, c: &Value, log: &mut Vec<String>) -> Result<(), String> {
+    use pla_ui::bom_table::{build, build_tree};
+    let s = |k: &str| c[k].as_str().map(str::trim);
+    if let Some(n) = s("name") {
+        if !n.is_empty() && st.edits.config_named(n).is_none() {
+            if c["create"].as_bool() != Some(true) {
+                return Err(format!("no BOM configuration {n:?} - pass create: true (configurations: {})", st.edits.configs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            let made = st.edits.add_config(s("copy_from").filter(|x| !x.is_empty()));
+            st.edits.rename_config(&made, n)?;
+            log.push(format!("configuration {n} created"));
+        }
+        st.edits.active_config = n.to_string();
+    } else if c["create"].as_bool() == Some(true) {
+        let made = st.edits.add_config(s("copy_from").filter(|x| !x.is_empty()));
+        log.push(format!("configuration {made} created"));
+    }
+    if c["delete"].as_bool() == Some(true) {
+        let n = st.edits.active_config.clone();
+        if n.is_empty() {
+            return Err("the model view can't be deleted".into());
+        }
+        st.edits.remove_config(&n);
+        log.push(format!("configuration {n} deleted"));
+        return Ok(());
+    }
+    if let Some(new) = s("rename") {
+        let old = st.edits.active_config.clone();
+        st.edits.rename_config(&old, new)?;
+        log.push(format!("configuration {old} renamed to {new}"));
+    }
+    let cfg_name = st.edits.active_config.clone();
+    // 按当前配置的树认组件(id / 名字)
+    let (trows, _) = build_tree(scan, &st.tpl, &st.edits, &st.lib, st.edits.config());
+    let ni = st.tpl.columns.iter().position(|c| c.source.as_deref() == Some("name"));
+    let kit = |q: &str| -> Result<String, String> {
+        if q.is_empty() {
+            return Ok(String::new());
+        }
+        let hits: Vec<&String> = trows.iter().filter_map(|r| r.kit_id.as_ref().filter(|k| *k == q || ni.is_some_and(|i| r.cells[i] == q))).collect();
+        match hits.as_slice() {
+            [k] => Ok((*k).clone()),
+            [] => Err(format!("no kit {q:?} in this BOM view (kits: {})", trows.iter().filter_map(|r| r.kit_id.as_ref().map(|k| format!("{} ({k})", ni.map(|i| r.cells[i].as_str()).unwrap_or("")))).collect::<Vec<_>>().join(", "))),
+            many => Err(format!("{q:?} names {} kits - use the id: {}", many.len(), many.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", "))),
+        }
+    };
+    let (prows, _) = build(scan, &st.tpl, &st.edits, &st.lib);
+    let part = |q: &str| find_row(&prows, &st.tpl, q);
+    // 模型视图只能改底层设置; 其它改结构的操作自动新建配置
+    if let Some(m) = c["leaf"].as_object() {
+        for (k, v) in m {
+            let id = kit(k)?;
+            let on = v.as_bool().ok_or("leaf values are true / false")?;
+            if st.edits.kit_bought(&st.lib, &id) && !on {
+                return Err(format!("{k} is a bought kit (origin 采购 / 外购) - always a leaf; set its origin to 代工 / 自制 first"));
+            }
+            match st.edits.configs.iter_mut().find(|c| !cfg_name.is_empty() && c.name == cfg_name) {
+                Some(cf) => cf.leaf.insert(id.clone(), on),
+                None => st.edits.leaf.insert(id.clone(), on),
+            };
+            log.push(format!("kit {k}: {}", if on { "leaf" } else { "expandable" }));
+        }
+    }
+    let structural = ["reparent", "move", "new_kit", "remove_kit", "restore_kit", "put_back"].iter().any(|k| !c[*k].is_null());
+    if !structural {
+        return Ok(());
+    }
+    // 先把引用都认出来(借用 trows / prows), 再改
+    let mut reparent: Vec<(String, String)> = Vec::new();
+    for (k, to) in c["reparent"].as_object().into_iter().flatten() {
+        reparent.push((kit(k)?, kit(to.as_str().unwrap_or(""))?));
+    }
+    let mut moves: Vec<(String, String, String, u64)> = Vec::new();
+    for m in c["move"].as_array().into_iter().flatten() {
+        let key = part(m["row"].as_str().unwrap_or(""))?;
+        let from = kit(m["from"].as_str().unwrap_or(""))?;
+        let to = kit(m["to"].as_str().unwrap_or(""))?;
+        let have = trows.iter().find(|r| r.key == key && r.parent_kit == from).map(|r| r.total).ok_or_else(|| format!("{} is not under {:?} in this view", m["row"], m["from"]))?;
+        let q = m["qty"].as_u64().unwrap_or(have).min(have);
+        moves.push((key, from, to, q));
+    }
+    let new_kit = if c["new_kit"].is_object() {
+        let nk = &c["new_kit"];
+        let name = nk["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("new_kit needs a name")?.to_string();
+        let kind = nk["kind"].as_str().unwrap_or(pla_ui::parts_lib::KIT_DEFAULT).to_string();
+        if st.lib.kit_kind(&kind).is_none() {
+            return Err(format!("unknown kit category {kind:?}"));
+        }
+        let parent = kit(nk["parent"].as_str().unwrap_or(""))?;
+        let kits: Vec<String> = nk["kits"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(&kit).collect::<Result<_, _>>()?;
+        let mut parts = Vec::new();
+        for p in nk["parts"].as_array().into_iter().flatten() {
+            let key = part(p["row"].as_str().unwrap_or(""))?;
+            let from = kit(p["from"].as_str().unwrap_or(""))?;
+            let have = trows.iter().find(|r| r.key == key && r.parent_kit == from).map(|r| r.total).ok_or_else(|| format!("{} is not under {:?} in this view", p["row"], p["from"]))?;
+            parts.push((key, from, p["qty"].as_u64().unwrap_or(have).min(have)));
+        }
+        Some((name, kind, parent, kits, parts))
+    } else {
+        None
+    };
+    let remove_kit = match s("remove_kit") {
+        Some(q) => Some(kit(q)?).filter(|k| k.starts_with(pla_ui::bom_table::VKIT_PREFIX)).ok_or("remove_kit only removes kits made in a configuration (@vk:…)").map(Some)?,
+        None => None,
+    };
+    let restore_kit = match s("restore_kit") {
+        Some(q) => Some(kit(q)?),
+        None => None,
+    };
+    let mut put_back = Vec::new();
+    for p in c["put_back"].as_array().into_iter().flatten() {
+        put_back.push((part(p["row"].as_str().unwrap_or(""))?, kit(p["at"].as_str().unwrap_or(""))?));
+    }
+    drop(trows);
+    let new_id = new_kit.as_ref().map(|_| st.edits.new_vkit_id());
+    if let (Some(id), Some((_, kind, _, _, _))) = (&new_id, &new_kit) {
+        st.edits.kit_kind.insert(id.clone(), kind.clone());
+        st.edits.parts.entry(id.clone()).or_default().insert("origin".into(), "自制".into());
+    }
+    let (cf, created) = st.edits.config_for_edit();
+    if let Some(n) = created {
+        log.push(format!("the model view keeps its levels - created configuration {n}"));
+    }
+    for (k, to) in reparent {
+        cf.reparent(&k, &to);
+        if !to.is_empty() {
+            cf.leaf.insert(to.clone(), false);
+        }
+        log.push(format!("kit {k} now under {}", if to.is_empty() { "the top level".to_string() } else { to }));
+    }
+    for (key, from, to, q) in moves {
+        cf.move_part(&key, &from, &to, q);
+        if !to.is_empty() {
+            cf.leaf.insert(to.clone(), false);
+        }
+        log.push(format!("moved {q} × {key} from {from:?} to {to:?}"));
+    }
+    if let (Some(id), Some((name, _, parent, kits, parts))) = (new_id, new_kit) {
+        cf.add_virtual(&id, &name, &parent);
+        cf.leaf.insert(id.clone(), false);
+        for k in kits {
+            cf.reparent(&k, &id);
+        }
+        for (key, from, q) in parts {
+            cf.move_part(&key, &from, &id, q);
+        }
+        log.push(format!("new kit {name} = {id}"));
+    }
+    if let Some(k) = remove_kit {
+        cf.remove_virtual(&k);
+        log.push(format!("kit {k} removed (its rows went back)"));
+    }
+    if let Some(k) = restore_kit {
+        cf.restore_kit(&k);
+        log.push(format!("kit {k} back at its model level"));
+    }
+    for (key, at) in put_back {
+        cf.restore_part(&key, &at);
+        log.push(format!("{key} put back from {at:?}"));
+    }
+    Ok(())
 }
 
 /// 行: key / "manual:<id>" / 料号 / 名字(名字按当前表里算好的 name 列)。
@@ -1759,6 +1951,10 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
         st.edits.pcba_names.remove(&id);
         st.edits.kit_kind.remove(&id);
         log.push(format!("{q} no longer a kit"));
+    }
+    // BOM 配置(组件树的层级 / 底层 / 虚拟组件; 只在 BOM 里, 不动模型)
+    if a["config"].is_object() {
+        config_ops(&mut st, &scan, &a["config"], &mut log)?;
     }
     // 供应商自有列也能当列名用(填表面处理 / 颜色 …)
     let extra: Vec<pla_ui::bom_table::Col> = st.suppliers.list.iter().flat_map(|s| s.extra.clone()).collect();
