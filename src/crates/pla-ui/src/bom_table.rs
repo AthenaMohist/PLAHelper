@@ -349,7 +349,7 @@ impl Kits {
             for mid in ids {
                 let Some(c) = content.get(mid) else { continue };
                 for (gid, gc) in &content {
-                    if gid == mid || gc != c || marks.contains(gid) || names.get(gid) == Some(mark) || k.alias.contains_key(gid) || related(gid, mid) {
+                    if gid == mid || !same_contents(gc, c) || marks.contains(gid) || names.get(gid) == Some(mark) || k.alias.contains_key(gid) || related(gid, mid) {
                         continue;
                     }
                     // 已经在别的标记里面的组不另算(套在另一份里的同内容组 = 包装, 下面只留最里层)
@@ -381,6 +381,55 @@ impl Kits {
     pub fn mark_of(&self, id: &str, name: &str) -> Option<String> {
         self.marks.iter().find(|k| *k == id || *k == name).cloned().or_else(|| self.alias.get(id).cloned())
     }
+}
+
+/// 组件内容比较的容差(见 part_match::loose_same)。
+const KIT_TOL: f64 = 0.01;
+
+/// 两个组的内容一样: 件数相同, 零件一一对上(key 相同, 或手性不管、尺寸在 1% 内的同一种)。
+fn same_contents(a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.values().sum::<u64>() != b.values().sum::<u64>() {
+        return false;
+    }
+    // 先扣掉 key 完全相同的, 剩下的逐个找容差内的
+    let mut rest_a: Vec<(&String, u64)> = Vec::new();
+    let mut rest_b: BTreeMap<&String, u64> = BTreeMap::new();
+    for (k, n) in a {
+        let m = b.get(k).copied().unwrap_or(0);
+        if *n > m {
+            rest_a.push((k, n - m));
+        }
+    }
+    for (k, n) in b {
+        let m = a.get(k).copied().unwrap_or(0);
+        if *n > m {
+            rest_b.insert(k, n - m);
+        }
+    }
+    let prints: BTreeMap<&String, Option<crate::part_match::Print>> = rest_b.keys().map(|k| (*k, crate::part_match::Print::parse(k))).collect();
+    for (k, mut n) in rest_a {
+        let Some(pa) = crate::part_match::Print::parse(k) else { return false };
+        for (kb, left) in rest_b.iter_mut() {
+            if n == 0 {
+                break;
+            }
+            if *left == 0 {
+                continue;
+            }
+            if prints.get(kb).and_then(|p| p.as_ref()).is_some_and(|pb| crate::part_match::loose_same(&pa, pb, KIT_TOL)) {
+                let take = n.min(*left);
+                n -= take;
+                *left -= take;
+            }
+        }
+        if n > 0 {
+            return false;
+        }
+    }
+    rest_b.values().all(|n| *n == 0)
 }
 
 /// 一个实例(bom.scan 的 member)在哪个组件里(路径上第一个标过的组或其另一份) → (标记, 现在的组名, 在路径里第几层, 这一份的组 id)。
@@ -888,6 +937,23 @@ mod tests {
         // 两个都标了 → 各自一行(不互相合并)
         e.pcba.push("12".into());
         assert_eq!(kit_counts(&scan, &e.pcba).len(), 2);
+    }
+
+    #[test]
+    fn kit_contents_tolerate_chirality_and_mesh_noise() {
+        // testjig 实测: newIndex(59)与 newIndex.001(65)只差这两处
+        let m = |pairs: &[(&str, u64)]| pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect::<BTreeMap<String, u64>>();
+        let common = ("plate|1|1/1/1|Plane6|0", 5);
+        let a = m(&[common, ("1.7414|26.11|0.10327/0.52433/1.875|Cylinder4.Plane18|0", 1), ("1.8072|23.652|0.17534/0.52947/1.0481|Cone2.Cylinder86.Plane305|-1", 1)]);
+        let b = m(&[common, ("1.7455|26.118|0.10364/0.5243/1.8719|Cylinder4.Plane18|0", 1), ("1.8072|23.652|0.17534/0.52947/1.0481|Cone2.Cylinder86.Plane305|1", 1)]);
+        assert!(same_contents(&a, &b), "薄片体积差 0.23%、一个件手性判反 → 仍是同一个组件");
+        // 真的多一个孔(面数不同)/ 尺寸差 5% / 件数不同 → 不是
+        let c = m(&[common, ("1.7414|26.11|0.10327/0.52433/1.875|Cylinder5.Plane18|0", 1), ("1.8072|23.652|0.17534/0.52947/1.0481|Cone2.Cylinder86.Plane305|1", 1)]);
+        assert!(!same_contents(&a, &c));
+        let d = m(&[common, ("1.83|27.4|0.108/0.55/1.97|Cylinder4.Plane18|0", 1), ("1.8072|23.652|0.17534/0.52947/1.0481|Cone2.Cylinder86.Plane305|1", 1)]);
+        assert!(!same_contents(&a, &d));
+        let e = m(&[("plate|1|1/1/1|Plane6|0", 6), ("1.7414|26.11|0.10327/0.52433/1.875|Cylinder4.Plane18|0", 1)]);
+        assert!(!same_contents(&a, &e));
     }
 
     #[test]

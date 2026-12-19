@@ -88,6 +88,14 @@ pub fn same_shape(a: &Print, b: &Print) -> bool {
         && a.faces == b.faces
 }
 
+/// 比较两个组件内容时的容差(用户 2026-12-20: testjig 两份 newIndex 里一个薄片体积差 0.23%, 一个件手性判反):
+/// 面类型计数相同、∛体积 / √面积 / 回转半径都在 tol 内即算同一种, 手性不管。
+pub fn loose_same(a: &Print, b: &Print, tol: f64) -> bool {
+    let (la, lb) = (a.lengths(), b.lengths());
+    let scale = la[4].max(lb[4]).max(1e-12);
+    a.faces == b.faces && la.iter().zip(lb.iter()).all(|(x, y)| (x - y).abs() <= tol * x.abs().max(y.abs()).max(1e-12) || (x - y).abs() <= tol * scale)
+}
+
 /// 匹配的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
