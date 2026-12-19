@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 /// 与垫片 `NAMES.bom.relTol` 同值: 容差内视为同一种零件(防网格细分 / Plasticity 版本变化让 key 末位不同)。
 pub const REL_TOL: f64 = 2e-3;
+/// 与垫片 `NAMES.bom.volTol` 同值: 面积在 REL_TOL 内时体积的容差。
+pub const VOL_TOL: f64 = 1e-2;
 /// 分档(用户 2026-12-18: 先按这个, 用真模型再调)。
 pub const RECOMMEND: f64 = 90.0;
 pub const CANDIDATE: f64 = 75.0;
@@ -82,7 +84,9 @@ fn close(a: f64, b: f64) -> bool {
 
 /// 两个指纹在容差内相同(手性另判), 规则同垫片 `samePrint`。
 pub fn same_shape(a: &Print, b: &Print) -> bool {
-    close(a.volume, b.volume)
+    // 体积放宽到 VOL_TOL(网格剖分不同时薄件体积误差大, 见垫片 samePrint)
+    let close_v = (a.volume - b.volume).abs() <= VOL_TOL * a.volume.abs().max(b.volume.abs()).max(1e-12);
+    (close(a.volume, b.volume) || close_v)
         && close(a.area, b.area)
         && (0..3).all(|i| close(a.r[i], b.r[i]) || (a.r[i] - b.r[i]).abs() <= REL_TOL * a.r[2])
         && a.faces == b.faces
@@ -348,6 +352,20 @@ pub fn rev_of<'a>(revs: &'a [Rev], key: &str) -> Option<&'a Rev> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tolerances_match_shim_and_mesh_noise() {
+        let shim = include_str!("../../pla-bridge/js/pla-shim.js");
+        assert!(shim.contains(&format!("relTol: {}", "2e-3")) && (REL_TOL - 2e-3).abs() < 1e-12, "REL_TOL 与垫片 NAMES.bom.relTol 同值");
+        assert!(shim.contains("volTol: 1e-2") && (VOL_TOL - 1e-2).abs() < 1e-12, "VOL_TOL 与垫片 NAMES.bom.volTol 同值");
+        // testjig: 同一薄片两份网格 76 / 104 个三角形 → 体积差 0.23%, 面积 0.03%: 同一种
+        let a = Print::parse("1.7414|26.11|0.10327/0.52433/1.875|Cylinder4.Plane18|0").unwrap();
+        let b = Print::parse("1.7455|26.118|0.10364/0.5243/1.8719|Cylinder4.Plane18|0").unwrap();
+        assert!(same_shape(&a, &b));
+        // 面积也差 1% → 不是
+        let c = Print::parse("1.7455|26.37|0.10364/0.5243/1.8719|Cylinder4.Plane18|0").unwrap();
+        assert!(!same_shape(&a, &c));
+    }
 
     fn key(v: f64, a: f64, r: [f64; 3], faces: &str, ch: i8) -> String {
         format!("{v}|{a}|{}/{}/{}|{faces}|{ch}", r[0], r[1], r[2])

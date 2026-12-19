@@ -545,7 +545,7 @@
     // ---- B1/B2 BOM: 指纹比较的相对容差(网格近似, 旋转后的复制件有 Float32 噪声); 手性阈值(相对 面积 × 尺度³);
     //      组: 根组 id 与组对象的 id 字段(ed.groups.getParent(nodeKey) → Groups_Group{id…}, 根 = 0) ----
     // shapeMaxFaces: 面数不超过它的零件才做回转面摘要(标准件识别; 复杂件不算, 省时间)
-    bom: { relTol: 2e-3, chiralEps: 1e-3, groupId: 'id', rootGroupId: 0, shapeMaxFaces: 80 },
+    bom: { relTol: 2e-3, volTol: 1e-2, chiralEps: 1e-3, groupId: 'id', rootGroupId: 0, shapeMaxFaces: 80 },
     // D 导出 STEP(实测 26.2.3, 2026-11-16): 站内对话框元素名、格式按钮文字、解析面转 NURBS 复选框名; OK / Cancel 在
     // 对话框外层容器里(往上找同时含两者的祖先, 最多 boxClimb 层); 选择里要记 / 还原的集合。
     exportStep: { dialogTag: 'export-step-58-dialog', formats: ['AP203', 'AP214', 'AP242'], defaultFormat: 'AP214',
@@ -4526,13 +4526,20 @@
     // 上面的三阶矩之积在零件绕某根主轴有 180° 对称时必为 0(有两个 sᵢ = 0), 但这种零件照样分左右(用户 2026-12-15:
     // 对称但不相同的零件被归成同一个)。补一个伪标量 J = ∮ p1·p2·p3 dA(右手主轴系): 翻任意两根轴 / 绕主轴转 180° 不变,
     // 镜像变号, 只有真有镜面时才是 0。主矩两两相近时主轴不定, J 不可信 → 不用。原来判得出的不变(key 不跟着变)。
+    // 只在"两个 sᵢ ≈ 0"(绕一根主轴 180° 对称, 正是 J 要补的情况)时用 J。只有一个 sᵢ ≈ 0 = 垂直那根主轴有镜面 → 不分左右,
+    // J 理论上为 0, 测到的只是网格误差(用户 2026-12-20: testjig 里同一块对称 PCB 一份 J = +1.2e-3、另一份 −1.1e-3, 被当成镜像件;
+    // 对称件转 180° 用在另一侧, 加工的是同一个零件, 料号图纸都一样)。
     var distinct = function (x, y) { return Math.abs(x - y) > 1e-3 * Math.max(x, y, 1e-12); };
-    if (chiral === 0 && distinct(moments[0], moments[1]) && distinct(moments[1], moments[2]) && Math.abs(J) > eps) chiral = J > 0 ? 1 : -1;
+    var nearZero = s.filter(function (x) { return Math.abs(x) <= eps; }).length;
+    if (chiral === 0 && nearZero >= 2 && distinct(moments[0], moments[1]) && distinct(moments[1], moments[2]) && Math.abs(J) > eps) chiral = J > 0 ? 1 : -1;
     // 各曲面类型面数
     var counts = {};
     groupEntries(view, 'face', 1).forEach(function (e) { var md = modelOf('face', e.id); var t; try { t = md[NAMES.surfaceGetter]()[NAMES.surfaceInnerKey].constructor.name; } catch (x) { t = '?'; } counts[t] = (counts[t] || 0) + 1; });
     var s5 = function (x) { return Number(Number(x).toPrecision(5)); };
-    return { volume: s5(vol / (k * k * k)), area: s5(area / (k * k)), moments: moments.map(s5), faces: counts, chiral: chiral };
+    var nrm = area * L * L * L || 1;
+    return { volume: s5(vol / (k * k * k)), area: s5(area / (k * k)), moments: moments.map(s5), faces: counts, chiral: chiral,
+             // 诊断(bom.scan debug): 三阶矩 / J 相对 area·L³ 的大小、三角形数
+             dbg: { s: s.map(function (x) { return x / nrm; }), J: J / nrm, eps: NAMES.bom.chiralEps, tris: tris.length, vol: vol / (k * k * k) } };
   }
 
   // 标准件识别用的回转面摘要(文档单位; 面数 > shapeMaxFaces → null)。分类在 Rust(std_parts.rs)。
@@ -4591,7 +4598,10 @@
   function samePrint(a, b) {
     var T = NAMES.bom.relTol;
     var close = function (x, y) { return Math.abs(x - y) <= T * Math.max(Math.abs(x), Math.abs(y), 1e-12); };
-    if (!close(a.volume, b.volume) || !close(a.area, b.area)) return false;
+    // 体积由显示网格算, 两个实体网格剖分不同时薄件体积误差比面积大得多(实测 testjig 同一薄片 76 / 104 个三角形, 体积差 0.23%、面积 0.03%)
+    // → 面积在容差内时体积放宽到 volTol
+    var closeV = Math.abs(a.volume - b.volume) <= NAMES.bom.volTol * Math.max(Math.abs(a.volume), Math.abs(b.volume), 1e-12);
+    if (!close(a.area, b.area) || !(close(a.volume, b.volume) || closeV)) return false;
     for (var i = 0; i < 3; i++) if (!close(a.moments[i], b.moments[i]) && Math.abs(a.moments[i] - b.moments[i]) > T * a.moments[2]) return false;
     var ka = Object.keys(a.faces).sort(), kb = Object.keys(b.faces).sort();
     return ka.join() === kb.join() && ka.every(function (t) { return a.faces[t] === b.faces[t]; });
@@ -4657,7 +4667,11 @@
       return { key: [l.fp.volume, l.fp.area, l.fp.moments.join('/'), fk, l.fp.chiral].join('|'),
                name: common(names), names: names.filter(function (x, i) { return names.indexOf(x) === i; }), qty: l.members.length,
                // H9: solid = 当前版本 id(model_exec / model_view 用的那个), bbox 区分同一零件的多个实例
-               members: l.members.map(function (p) { return { id: p.id, name: p.name, path: p.path, gpath: p.gpath, solid: itemIdOf(p.view), bbox: bboxOf(p.view, k) }; }),
+               members: l.members.map(function (p) {
+                 var o = { id: p.id, name: p.name, path: p.path, gpath: p.gpath, solid: itemIdOf(p.view), bbox: bboxOf(p.view, k) };
+                 if (a.debug) o.dbg = p.fp.dbg;
+                 return o;
+               }),
                path: common(paths) || '', material: common(l.members.map(function (p) { return p.material || ''; })) || null,
                volume: l.fp.volume, area: l.fp.area, faces: l.fp.faces, chiral: l.fp.chiral, mirrorOf: l.mirrorOf,
                shape: (function () { try { return revShape(l.members[0].view, k); } catch (x) { return null; } })() };
