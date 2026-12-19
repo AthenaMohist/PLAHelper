@@ -7960,6 +7960,7 @@ impl PlaApp {
         // 模板表列多(OYM 16 列): 默认宽一些, 表格在窗口内横向滚动
         let default = Self::default_float_rect(ctx, 760.0, 460.0);
         let mut win = std::mem::take(&mut self.bom_win);
+        let win_resized = win.user_resized;
         let configs: Vec<String> = pla_ui::configs::STORE.list(&self.doc_key).into_iter().map(|m| m.name).collect();
         let open = floating_window(
             ctx,
@@ -8367,6 +8368,44 @@ impl PlaApp {
                         // ---- 批量改(多选的行): 某一列统一填一个值 / 一起排除 ----
                         self.bom_sel.retain(|k| rows.iter().any(|r| &r.key == k));
                         let mut excl_sel = false;
+                        // ---- 搜索(用户 2026-12-20): 关键字筛选行, 空格分开的几个词都要命中; 查所有列 + 实例名 / 所在组 ----
+                        let search_id = egui::Id::new("bom-search");
+                        let mut query: String = ui.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
+                        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+                        let n_all = rows.len();
+                        let pn_ci = cols.iter().position(|c| c.id == "pn");
+                        // 重复料号按全表算(筛选后也照样标红)
+                        let pn_dups = pla_ui::parts_lib::duplicates(rows.iter().filter_map(|r| pn_ci.map(|i| r.cells[i].as_str())));
+                        let rows: Vec<pla_ui::bom_table::Row> = if words.is_empty() {
+                            rows
+                        } else {
+                            rows.into_iter()
+                                .filter(|r| {
+                                    let mut hay = r.cells.join(" ");
+                                    if let Some(m) = members_of.get(&r.key) {
+                                        hay.push(' ');
+                                        hay.push_str(m);
+                                    }
+                                    if let Some(pn) = &r.link {
+                                        hay.push(' ');
+                                        hay.push_str(pn);
+                                    }
+                                    let hay = hay.to_lowercase();
+                                    words.iter().all(|w| hay.contains(w.as_str()))
+                                })
+                                .collect()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("🔍").color(COL_MUTED));
+                            ui.add(egui::TextEdit::singleline(&mut query).desired_width(260.0).hint_text(tr("搜索: 名称 / 料号 / 材料 / 组名 …(空格分开多个词)", "Search: name / part no. / material / group … (spaces = several words)")));
+                            if !query.is_empty() {
+                                ui.label(egui::RichText::new(t!("{} / {} 行", "{} / {} rows", rows.len(), n_all)).color(if rows.is_empty() { COL_RED } else { COL_MUTED }));
+                                if ui.small_button(tr("清除", "Clear")).clicked() {
+                                    query.clear();
+                                }
+                            }
+                        });
+                        ui.data_mut(|d| d.insert_temp(search_id, query));
                         if !self.bom_sel.is_empty() {
                             let editable: Vec<&pla_ui::bom_table::Col> = cols.iter().filter(|c| c.formula.is_none()).collect();
                             if !editable.iter().any(|c| c.id == self.bom_batch_col) {
@@ -8436,9 +8475,7 @@ impl PlaApp {
                             .collect();
                         let ws0 = ws.clone();
                         const RH: f32 = 20.0;
-                        // 料号列: 两行用了同一个料号 → 红底高亮(用户 2026-12-18)
-                        let pn_ci = cols.iter().position(|c| c.id == "pn");
-                        let pn_dups = pla_ui::parts_lib::duplicates(rows.iter().filter_map(|r| pn_ci.map(|i| r.cells[i].as_str())));
+                        // 料号列: 两行用了同一个料号 → 红底高亮(用户 2026-12-18; pn_dups 在搜索筛选前按全表算)
                         let mut cell = |ui: &mut egui::Ui, r: &pla_ui::bom_table::Row, j: usize, w: f32| {
                             let c = &cols[j];
                             let val = &r.cells[j];
@@ -8484,8 +8521,26 @@ impl PlaApp {
                             }
                         };
                         let has_sum = cols.iter().any(|c| c.sum);
+                        // 表格自带纵向 + 横向滚动, 高度 = 窗口剩下的部分 → 两根滚动条都贴在窗口边上(用户 2026-12-20: 调了窗口大小后
+                        // 看不到滚动条 —— 原来横向条在几百行的表格最底下, 纵向是整个窗口滚)。冻结块与右边同步纵向滚动。
+                        let tbl_h = {
+                            let top = ui.cursor().top();
+                            let bottom = if win_resized { ui.ctx().screen_rect().bottom() } else { float_cap(ui.ctx()) };
+                            (bottom - top - 14.0).max(160.0)
+                        };
+                        let voff_id = egui::Id::new("bom-voff");
+                        let voff: f32 = ui.data(|d| d.get_temp::<f32>(voff_id)).unwrap_or(0.0);
+                        let mut fz_off = voff;
+                        let mut rt_off = voff;
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         // 冻结块: 序号 + 前 nf 列
+                        fz_off = egui::ScrollArea::vertical()
+                            .id_salt("bom-fz")
+                            .max_height(tbl_h)
+                            .auto_shrink([true, true])
+                            .vertical_scroll_offset(voff)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
                         egui::Grid::new("bom-grid-frozen").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let mut all = !row_keys.is_empty() && row_keys.iter().all(|k| sel.contains(k));
@@ -8537,10 +8592,19 @@ impl PlaApp {
                                 ui.end_row();
                             }
                         });
+                            })
+                            .state
+                            .offset
+                            .y;
                         if nf > 0 {
                             ui.separator();
                         }
-                        egui::ScrollArea::horizontal().id_salt("bom-h").show(ui, |ui| {
+                        rt_off = egui::ScrollArea::both()
+                            .id_salt("bom-h")
+                            .max_height(tbl_h)
+                            .auto_shrink([false, true])
+                            .vertical_scroll_offset(voff)
+                            .show(ui, |ui| {
                             egui::Grid::new("bom-grid").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
                                 for j in nf..cols.len() {
                                     head(ui, j, &mut ws[j]);
@@ -8752,8 +8816,17 @@ impl PlaApp {
                                     ui.end_row();
                                 }
                             });
+                        })
+                        .state
+                        .offset
+                        .y;
                         });
-                        });
+                        // 哪边滚了就以哪边为准, 下一帧另一边跟上
+                        let new_off = if (rt_off - voff).abs() > 0.5 { rt_off } else { fz_off };
+                        if (new_off - voff).abs() > 0.5 {
+                            ui.data_mut(|d| d.insert_temp(voff_id, new_off));
+                            ui.ctx().request_repaint();
+                        }
                         if ws != ws0 {
                             for (c, w) in cols.iter().zip(&ws) {
                                 self.bom_col_w.insert(c.id.clone(), *w);
@@ -11931,6 +12004,15 @@ fn rect_on_screen(r: &[f32; 4], ppp: f32) -> bool {
     }
 }
 
+/// 浮窗自动贴合内容时的最大内高: 不超过 900, 也不超出显示器底边(窗口顶到屏幕底, 留出任务栏)。
+fn float_cap(ctx: &egui::Context) -> f32 {
+    let (top, mon) = ctx.input(|i| (i.viewport().outer_rect.map(|r| r.top()), i.viewport().monitor_size));
+    match (top, mon) {
+        (Some(t), Some(m)) if m.y > 0.0 => (m.y - t - 56.0).clamp(160.0, 900.0),
+        _ => 900.0,
+    }
+}
+
 /// 独立浮窗的外观与行为参数。
 struct FloatSpec<'a> {
     id: &'static str,
@@ -12069,7 +12151,7 @@ fn floating_window(ctx: &egui::Context, spec: FloatSpec, st: &mut FloatWin, body
             live_rect = Some([o.left(), o.top(), inner.width(), inner.height()]);
             // 自动贴合内容高度(没手动调过大小、没在拖动时; 封顶 900, 不低于最小高)
             if let (Some(h), false, true) = (want_h, st_user_resized, drag_state.is_none()) {
-                let h = h.clamp(spec.min_size.y, 900.0);
+                let h = h.clamp(spec.min_size.y, float_cap(ctx).max(spec.min_size.y));
                 if (h - inner.height()).abs() > 1.5 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(inner.width(), h)));
                 }
