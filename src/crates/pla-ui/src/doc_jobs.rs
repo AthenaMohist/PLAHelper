@@ -52,9 +52,10 @@ pub fn origin_override(r: &bom_table::Row, cols: &[bom_table::Col]) -> Option<St
 }
 
 /// 出图当外购组件的组(组名): 人标的外购组 + 标成 PCBA 的组的现在名字(装配图明细合成一行, 组里零件不出零件图)。
-pub fn bought_groups(purchased: &[String], edits: &Edits, scan: &Value) -> Vec<String> {
+pub fn bought_groups(purchased: &[String], edits: &Edits, scan: &Value, lib: &Library) -> Vec<String> {
     let mut v = purchased.to_vec();
-    for k in bom_table::kit_counts(scan, &edits.pcba) {
+    // 只有外购组件(来源含 采购 / 外购); 代工 / 自制的组件里的零件照常出图
+    for k in bom_table::kit_counts(scan, &edits.bought_marks(lib)) {
         // 每一份(含自动认出的同内容组)的组名都算外购
         for (_, name, _) in k.copies {
             if !v.contains(&name) {
@@ -73,9 +74,9 @@ pub fn bom_parts(scan: &Value, tpl: &Template, edits: &Edits, lib: &Library, pur
     let (rows, _) = bom_table::build(scan, tpl, edits, lib);
     let cols = &tpl.columns;
     let whole = drawing::import_is_whole_model(&scan["lines"]);
-    let bought_groups = bought_groups(purchased, edits, scan);
+    let bought_groups = bought_groups(purchased, edits, scan, lib);
     let purchased = bought_groups.as_slice();
-    let kset = bom_table::Kits::resolve(scan, &edits.pcba);
+    let kset = bom_table::Kits::resolve(scan, &edits.bought_marks(lib));
     let kit_qty = bom_table::kit_counts_in(scan, &kset);
     let mut out = Vec::new();
     for r in rows.iter().filter(|r| !r.manual) {

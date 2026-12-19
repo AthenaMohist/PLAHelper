@@ -399,6 +399,27 @@ pub struct KitKind {
     /// 新式料号的类型字母(E / C / A …; 空 = 按分类定, 见 pn_class)。
     #[serde(default)]
     pub pn_type: String,
+    /// 新标记的组件默认是底层(BOM 里一行、不能展开; 2026-12-20 组件树)。None = 按名字: 模组可展开, 其余底层。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<bool>,
+    /// 组件行「来源」列的默认值(含 采购 / 外购 = 外购组件, 一定是底层、出图当外购)。None = 按名字: 模组 自制, 其余 采购。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+impl KitKind {
+    pub fn leaf_default(&self) -> bool {
+        self.leaf.unwrap_or(self.name != "模组")
+    }
+    pub fn origin_default(&self) -> String {
+        self.origin.clone().unwrap_or_else(|| if self.name == "模组" { "自制".into() } else { "采购".into() })
+    }
+}
+
+/// 来源列的值算外购(采购 / 外购 / bought / purchased)。
+pub fn origin_is_bought(o: &str) -> bool {
+    let l = o.to_lowercase();
+    o.contains("采购") || o.contains("外购") || l.contains("bought") || l.contains("purchas")
 }
 
 /// 老标记(没选过类别)算这个类别。
@@ -406,9 +427,9 @@ pub const KIT_DEFAULT: &str = "PCBA";
 
 pub fn default_kit_kinds() -> Vec<KitKind> {
     vec![
-        KitKind { name: "PCBA".into(), category: String::new(), pn_type: "E".into() },
-        KitKind { name: "组件".into(), category: "007".into(), pn_type: "C".into() },
-        KitKind { name: "模组".into(), category: String::new(), pn_type: "A".into() },
+        KitKind { name: "PCBA".into(), category: String::new(), pn_type: "E".into(), ..Default::default() },
+        KitKind { name: "组件".into(), category: "007".into(), pn_type: "C".into(), ..Default::default() },
+        KitKind { name: "模组".into(), category: String::new(), pn_type: "A".into(), ..Default::default() },
     ]
 }
 

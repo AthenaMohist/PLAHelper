@@ -5446,7 +5446,7 @@ impl PlaApp {
         }
         self.bom_template_tick();
         self.lib_tick();
-        let (rows, totals) = pla_ui::bom_table::build(scan, &self.bom_tpl, &self.bom_edits, &self.lib);
+        let (rows, totals) = pla_ui::bom_table::build_tree(scan, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
         pla_ui::bom::export_text(&self.doc_key, scope_label, &pla_ui::bom_table::to_csv(&self.bom_tpl, &rows, &totals))
     }
 
@@ -6706,8 +6706,8 @@ impl PlaApp {
             let (rows, _) = pla_ui::bom_table::build(v, &self.bom_tpl, &self.bom_edits, &self.lib);
             let cols = &self.bom_tpl.columns;
             let whole_import = pla_ui::drawing::import_is_whole_model(&v["lines"]);
-            let bought_groups = pla_ui::doc_jobs::bought_groups(&self.draw_sheets.purchased, &self.bom_edits, v);
-            let kset = pla_ui::bom_table::Kits::resolve(v, &self.bom_edits.pcba);
+            let bought_groups = pla_ui::doc_jobs::bought_groups(&self.draw_sheets.purchased, &self.bom_edits, v, &self.lib);
+            let kset = pla_ui::bom_table::Kits::resolve(v, &self.bom_edits.bought_marks(&self.lib));
             for r in rows.iter().filter(|r| !r.manual) {
                 let get = |id: &str| cols.iter().position(|c| c.id == id).map(|i| r.cells[i].trim().to_string()).unwrap_or_default();
                 if let Some(mark) = r.key.strip_prefix(pla_ui::bom_table::GROUP_KEY) {
@@ -8141,7 +8141,7 @@ impl PlaApp {
                     }
                     Some(Ok(v)) => {
                         let v = v.clone();
-                        let (rows, totals) = pla_ui::bom_table::build(&v, &self.bom_tpl, &self.bom_edits, &self.lib);
+                        let (rows, totals) = pla_ui::bom_table::build_tree(&v, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
                         let lib_list: Vec<(String, String)> = self.lib.entries.iter().map(|e| (e.key(), e.name.clone())).collect();
                         let model_names: std::collections::HashMap<String, String> = v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
                         enum LibAct { Link(String, String), Unlink(String), Add(usize), Edit(String), Bind(String, String, pla_ui::part_revs::Bind), Ignore(String, String), Split(usize, String) }
@@ -8183,7 +8183,7 @@ impl PlaApp {
                         // ---- PCBA 组: 整组算一个零件(一行, 有自己的料号), 组里的零件不单列; 出图当外购 ----
                         // 用户 2026-12-16: 不在候选里勾(组太多找不到) → 在 Plasticity 里选组(可多选)再点按钮标记; 这里只列已标的; 按组 id 存, 组改名跟着走
                         {
-                            let kits_now = pla_ui::bom_table::kit_counts(&v, &self.bom_edits.pcba);
+                            let kits_now = pla_ui::bom_table::all_kits(&v, &self.bom_edits, &self.lib);
                             // 记住现在的组名(组不在当前范围时也能显示)
                             for k in &kits_now {
                                 if self.bom_edits.pcba_names.get(&k.id) != Some(&k.name) {
@@ -8203,8 +8203,8 @@ impl PlaApp {
                             egui::CollapsingHeader::new(t!("组件(已标 {})", "Kits ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "在 Plasticity 大纲里选组(可多选), 选好类别后点「标记」: 整组算一个零件 —— BOM 里一行(名称 = 组名, 数量 = 套数, 备注 = 类别, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件。组改名后标记跟着走。内容完全相同的其它组(同样的零件、同样的个数)自动算同一个组件的另一份, 只标一个就行",
-                                        "Select groups in Plasticity's outliner (several at once is fine), pick a category, then click Mark: each counts as one part - one BOM row (name = group name, qty = number of copies, remark = category, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased. Renaming the group keeps the mark. Other groups with exactly the same contents (same parts, same counts) count as more copies of the same kit automatically - mark just one",
+                                        "在 Plasticity 大纲里选组(可多选), 选好类别后点「标记」: 整组是 BOM 里的一个组件(名称 = 组名, 数量 = 份数, 备注 = 类别, 可链接 / 存入零件库得料号)。组件里再标的组件是它的下级(没标的组不算层级)。底层组件一行、不能展开; 可展开的组件点 ▸ 看下级, 右键切换「作为底层」。来源含 采购 / 外购 的组件一定是底层, 出图当外购(组里零件不出零件图); 代工 / 自制的照常出零件图。组改名后标记跟着走。内容完全相同的其它组自动算同一个组件的另一份, 只标一个就行",
+                                        "Select groups in Plasticity's outliner (several at once is fine), pick a category, then click Mark: each group becomes a kit in the BOM (name = group name, qty = copies, remark = category, link it or save it to the parts library for a part number). Kits marked inside a kit are its children (unmarked groups are not levels). A leaf kit is one row that can't be expanded; click ▸ on an expandable kit to see its children, right-click to toggle Leaf. Kits whose origin says purchased (采购 / 外购) are always leaves and drawings treat them as bought (no part drawings); contract / in-house kits still get part drawings. Renaming the group keeps the mark. Other groups with exactly the same contents count as more copies of the same kit automatically - mark just one",
                                     ))
                                     .size(11.0)
                                     .color(COL_MUTED),
@@ -8250,6 +8250,10 @@ impl PlaApp {
                                         match kits_now.iter().find(|k| &k.id == id) {
                                             Some(k) => {
                                                 ui.label(egui::RichText::new(&k.name).strong());
+                                                if !k.parent.is_empty() {
+                                                    ui.label(egui::RichText::new(t!("⊂ {}", "⊂ {}", k.parent)).size(11.0).color(COL_ACCENT))
+                                                        .on_hover_text(tr("嵌套: 它在这个组件里面(BOM 里是它的下级)", "Nested: it sits inside this kit (its child in the BOM)"));
+                                                }
                                                 let r = ui.label(egui::RichText::new(format!("×{}  {}", k.qty, k.path)).size(11.0).color(COL_MUTED));
                                                 // 自动认出的另一份(内容相同的组)
                                                 let others: Vec<&str> = k.copies.iter().filter(|c| c.0 != *id).map(|c| c.2.as_str()).collect();
@@ -8307,6 +8311,16 @@ impl PlaApp {
                                                     ui.selectable_value(&mut k.pn_type, c.to_string(), format!("{c} {d}"));
                                                 }
                                             });
+                                            // 组件树: 来源默认值(含 采购 / 外购 = 外购组件, 一定是底层)+ 新标记默认是否底层
+                                            let mut origin = k.origin_default();
+                                            if ui.add(egui::TextEdit::singleline(&mut origin).desired_width(44.0)).on_hover_text(tr("这个类别的组件「来源」默认值: 含 采购 / 外购 = 外购组件(一定是底层, 出图当外购); 代工 / 自制 = 组里零件照常出图", "Default origin for kits of this category: 采购 / 外购 (purchased) = bought kit (always a leaf, drawn as bought); 代工 / 自制 = its parts still get drawings")).changed() {
+                                                k.origin = Some(origin.clone());
+                                            }
+                                            let bought = pla_ui::parts_lib::origin_is_bought(&origin);
+                                            let mut leaf = bought || k.leaf_default();
+                                            if ui.add_enabled(!bought, egui::Checkbox::new(&mut leaf, tr("底层", "Leaf"))).on_hover_text(tr("这个类别的组件默认作为底层(BOM 里一行、不能展开); 每个组件可右键单独改, 每个配置可以不同", "Kits of this category are leaves by default (one BOM row, not expandable); right-click a kit to change it; each configuration can differ")).on_disabled_hover_text(tr("外购组件一定是底层", "Bought kits are always leaves")).changed() {
+                                                k.leaf = Some(leaf);
+                                            }
                                             if ui.small_button("🗑").on_hover_text(tr("删除这个类别", "Delete this category")).clicked() {
                                                 del = Some(i);
                                             }
@@ -8340,7 +8354,7 @@ impl PlaApp {
                                     self.lib_mtime = pla_ui::parts_lib::mtime_in(&dir);
                                 }
                             }
-                            kinds.retain(|k, _| kits.contains(k));
+                            kinds.retain(|k, _| kits.contains(k) || k.starts_with(pla_ui::bom_table::VKIT_PREFIX));
                             if kinds != self.bom_edits.kit_kind {
                                 self.bom_edits.kit_kind = kinds;
                                 edits_changed = true;
@@ -8389,7 +8403,14 @@ impl PlaApp {
                         let n_all = rows.len();
                         let pn_ci = cols.iter().position(|c| c.id == "pn");
                         // 重复料号按全表算(筛选后也照样标红)
-                        let pn_dups = pla_ui::parts_lib::duplicates(rows.iter().filter_map(|r| pn_ci.map(|i| r.cells[i].as_str())));
+                        // (树形里同一个零件可以在几个上级下各一行: 按 key 去重后再找重复)
+                        let mut seen_keys = std::collections::HashSet::new();
+                        let pn_dups = pla_ui::parts_lib::duplicates(rows.iter().filter(|r| seen_keys.insert(r.key.clone())).filter_map(|r| pn_ci.map(|i| r.cells[i].as_str())));
+                        // ---- 组件树: 收起的组件(按节点路径记; 只在这次运行里)----
+                        let collapsed_id = egui::Id::new(("bom-collapsed", self.doc_key.clone()));
+                        let mut collapsed: std::collections::BTreeSet<String> = ui.data(|d| d.get_temp(collapsed_id)).unwrap_or_default();
+                        let expandables: Vec<String> = rows.iter().filter(|r| r.expandable).map(|r| r.node.clone()).collect();
+                        let tree_mode = rows.iter().any(|r| r.kit_id.is_some());
                         let rows: Vec<pla_ui::bom_table::Row> = if words.is_empty() {
                             rows
                         } else {
@@ -8409,7 +8430,24 @@ impl PlaApp {
                                 })
                                 .collect()
                         };
+                        // 收起的组件下面的行不显示(搜索时不管收起, 命中的都列)
+                        let rows: Vec<pla_ui::bom_table::Row> = if words.is_empty() && !collapsed.is_empty() {
+                            rows.into_iter().filter(|r| !collapsed.iter().any(|c| r.up == *c || r.up.starts_with(&format!("{c}/")))).collect()
+                        } else {
+                            rows
+                        };
+                        let mut tree_toggle: Option<String> = None;
+                        let mut leaf_set: Option<(String, bool)> = None;
                         ui.horizontal(|ui| {
+                            if !expandables.is_empty() {
+                                if ui.small_button(tr("全部展开", "Expand all")).clicked() {
+                                    collapsed.clear();
+                                }
+                                if ui.small_button(tr("全部收起", "Collapse all")).clicked() {
+                                    collapsed = expandables.iter().cloned().collect();
+                                }
+                                ui.add_space(8.0);
+                            }
                             ui.label(egui::RichText::new("🔍").color(COL_MUTED));
                             ui.add(egui::TextEdit::singleline(&mut query).desired_width(260.0).hint_text(tr("搜索: 名称 / 料号 / 材料 / 组名 …(空格分开多个词)", "Search: name / part no. / material / group … (spaces = several words)")));
                             if !query.is_empty() {
@@ -8497,12 +8535,56 @@ impl PlaApp {
                                 fixed_label(ui, w, egui::RichText::new(val).color(egui::Color32::WHITE));
                                 return;
                             }
-                            let key = format!("{}|{}", r.key, c.id);
+                            // 编辑缓冲按节点记(树形里同一个零件在几个上级下各一行, 一套用量不同)
+                            let key = format!("{}|{}", r.node, c.id);
                             let buf = buf_map.entry(key).or_insert_with(|| val.clone());
                             // 橙 = 本文档手工覆盖; 蓝 = 来自零件库
                             let col = if r.overridden[j] { COL_ACCENT } else if r.from_lib[j] { rgb_hex(pla_bridge::shim::HIGHLIGHT_CANDIDATE) } else { egui::Color32::WHITE };
                             let dup = Some(j) == pn_ci && pn_dups.contains(val.trim());
-                            let te = ui.add_sized([w, RH], egui::TextEdit::singleline(buf).text_color(if dup { COL_RED } else { col }));
+                            let tree_name = tree_mode && c.source.as_deref() == Some("name");
+                            let te = if tree_name {
+                                // 名称格: 缩进 + ▸/▾(可展开的组件)/ ■(底层组件)+ 名称 + ×n(每上级几个)
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let ind = r.depth as f32 * 14.0;
+                                    ui.add_space(ind);
+                                    const TW: f32 = 14.0;
+                                    if r.expandable {
+                                        let open = !collapsed.contains(&r.node);
+                                        if ui.add_sized([TW, RH], egui::Button::new(if open { "▾" } else { "▸" }).frame(false)).on_hover_text(if open { tr("收起", "Collapse") } else { tr("展开", "Expand") }).clicked() {
+                                            tree_toggle = Some(r.node.clone());
+                                        }
+                                    } else if r.kit_id.is_some() {
+                                        ui.add_sized([TW, RH], egui::Label::new(egui::RichText::new("■").size(9.0).color(COL_MUTED))).on_hover_text(if r.forced_leaf { tr("底层组件(外购, 一定是底层)", "Leaf kit (bought, always a leaf)") } else { tr("底层组件: 右键可改成可展开", "Leaf kit: right-click to make it expandable") });
+                                    } else {
+                                        ui.add_space(TW);
+                                    }
+                                    let pp = if r.per_parent.is_empty() { 0.0 } else { 30.0 };
+                                    let tw = (w - ind - TW - 4.0 - pp).max(40.0);
+                                    let te = ui.add_sized([tw, RH], egui::TextEdit::singleline(buf).text_color(if dup { COL_RED } else { col }));
+                                    if pp > 0.0 {
+                                        ui.add_sized([pp, RH], egui::Label::new(egui::RichText::new(&r.per_parent).size(11.0).color(COL_MUTED))).on_hover_text(tr("每个上级里几个(一套用量 = 一套成品里的总数)", "How many per parent (qty per set = total in one finished set)"));
+                                    }
+                                    te
+                                })
+                                .inner
+                            } else {
+                                ui.add_sized([w, RH], egui::TextEdit::singleline(buf).text_color(if dup { COL_RED } else { col }))
+                            };
+                            // 组件行右键: 作为底层(外购组件不能改)
+                            if tree_name {
+                                if let Some(kid) = &r.kit_id {
+                                    te.context_menu(|ui| {
+                                        let mut leaf = !r.expandable;
+                                        let cb = ui.add_enabled(!r.forced_leaf, egui::Checkbox::new(&mut leaf, tr("作为底层(不展开)", "Leaf (not expandable)")));
+                                        let cb = cb.on_disabled_hover_text(tr("外购组件(来源含 采购 / 外购)一定是底层; 来源改成 代工 / 自制 才能展开", "Bought kits (origin 采购 / 外购) are always leaves; set the origin to 代工 / 自制 to expand it"));
+                                        if cb.changed() {
+                                            leaf_set = Some((kid.clone(), leaf));
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
+                            }
                             if dup {
                                 mark_dup(ui, &te);
                             }
@@ -8671,7 +8753,7 @@ impl PlaApp {
                                             tip = t!("{tip}\n识别为标准件: {}", "{tip}\nRecognized standard part: {}", sp.text());
                                         }
                                         let b = ui.small_button(label).on_hover_text(tip);
-                                        let pid = ui.id().with(("bom-lib-menu", &r.key));
+                                        let pid = ui.id().with(("bom-lib-menu", &r.node));
                                         if b.clicked() {
                                             ui.memory_mut(|m| m.toggle_popup(pid));
                                         }
@@ -8835,6 +8917,25 @@ impl PlaApp {
                         .offset
                         .y;
                         });
+                        // 组件树: 展开 / 收起 + 右键「作为底层」(当前配置里; 模型视图存在 Edits.leaf)
+                        if let Some(n) = tree_toggle {
+                            if !collapsed.remove(&n) {
+                                collapsed.insert(n);
+                            }
+                        }
+                        ui.data_mut(|d| d.insert_temp(collapsed_id, collapsed));
+                        if let Some((kid, leaf)) = leaf_set {
+                            let active = self.bom_edits.active_config.clone();
+                            match self.bom_edits.configs.iter_mut().find(|c| !active.is_empty() && c.name == active) {
+                                Some(c) => {
+                                    c.leaf.insert(kid, leaf);
+                                }
+                                None => {
+                                    self.bom_edits.leaf.insert(kid, leaf);
+                                }
+                            }
+                            edits_changed = true;
+                        }
                         // 哪边滚了就以哪边为准, 下一帧另一边跟上
                         let new_off = if (rt_off - voff).abs() > 0.5 { rt_off } else { fz_off };
                         if (new_off - voff).abs() > 0.5 {
@@ -8912,7 +9013,7 @@ impl PlaApp {
                             // 清空 = 去掉覆盖(恢复模型值 / 默认值); 手动行直接存
                             let base = if rk.starts_with("manual:") { "\u{0}".to_string() } else if val.is_empty() { String::new() } else { "\u{0}".to_string() };
                             self.bom_edits.set_cell(&rk, &cid, &val, &base);
-                            self.bom_cell_buf.remove(&format!("{rk}|{cid}"));
+                            self.bom_cell_buf.clear(); // 缓冲按节点记, 同一个 key 可能有几行
                             edits_changed = true;
                         }
                         let mut removes: Vec<String> = remove_row.into_iter().collect();

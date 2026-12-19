@@ -251,6 +251,60 @@ pub struct Edits {
     /// B5: 行 key → 不再推荐的料号(相似匹配点了「忽略」)。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub match_ignore: BTreeMap<String, Vec<String>>,
+    /// 组件树(docs/DESIGN-kit-tree-bom-configs.md): 模型视图里组件 id → 是否作为底层(没有 = 按类别默认)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaf: BTreeMap<String, bool>,
+    /// BOM 配置(层级 / 视图; 只在 BOM 里生效, 不动模型树)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configs: Vec<BomConfig>,
+    /// 当前配置名(空 = 模型视图)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub active_config: String,
+    /// 虚拟组件编号计数(id = @vk:<n>)。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub next_vk: u32,
+}
+
+/// 一个 BOM 配置: 底层设置 + 组件改挂的上级 + 虚拟组件 + 零件移动。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BomConfig {
+    pub name: String,
+    /// 组件 id → 是否作为底层(没有 = 按类别默认; 外购组件总是底层)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaf: BTreeMap<String, bool>,
+    /// 组件 id(含虚拟组件)→ 上级组件 id("" = 根)。没有 = 模型里的上级(路径上最近的组件)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parent: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_kits: Vec<VirtualKit>,
+    /// 按顺序应用: 把 qty 个(一套里的总数)零件从一个上级挪到另一个。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<PartMove>,
+}
+
+/// 配置里新建的组件(模型里没有这个组)。类别存在 Edits.kit_kind, 行填写存在 Edits.parts[id]。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VirtualKit {
+    /// "@vk:<n>"
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PartMove {
+    pub key: String,
+    /// 原上级组件 id("" = 根)。
+    pub from: String,
+    pub to: String,
+    pub qty: u64,
+}
+
+/// 虚拟组件 id 前缀(也是它的行 key)。
+pub const VKIT_PREFIX: &str = "@vk:";
+
+/// 组件 id → 行 key(标记的组 = @grp:<id>, 虚拟组件 = 自己)。
+pub fn kit_row_key(id: &str) -> String {
+    if id.starts_with(VKIT_PREFIX) { id.to_string() } else { group_key(id) }
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -268,19 +322,276 @@ impl Edits {
         self.kit_kind.get(kit).map(String::as_str).filter(|k| !k.is_empty()).unwrap_or(crate::parts_lib::KIT_DEFAULT)
     }
 
+    /// 组件行的「来源」: 本文档填过的 > 链接的零件库条目 > 类别默认(PCBA / 组件 采购, 模组 自制)。
+    pub fn kit_origin(&self, lib: &crate::parts_lib::Library, id: &str) -> String {
+        let key = kit_row_key(id);
+        if let Some(o) = self.parts.get(&key).and_then(|m| m.get("origin")) {
+            return o.clone();
+        }
+        if let Some(o) = self.links.get(&key).and_then(|pn| lib.find_any(pn)).and_then(|en| en.bom_fields().get("origin").cloned()) {
+            return o;
+        }
+        lib.kit_kind(self.kind_of(id)).map(|k| k.origin_default()).unwrap_or_else(|| "采购".into())
+    }
+
+    /// 外购组件(来源含 采购 / 外购): 一定是底层, 出图当外购(组里零件不出零件图)。
+    pub fn kit_bought(&self, lib: &crate::parts_lib::Library, id: &str) -> bool {
+        crate::parts_lib::origin_is_bought(&self.kit_origin(lib, id))
+    }
+
+    /// 标记里的外购组件(出图 / 外发 / 生产清单按这些合成一行)。
+    pub fn bought_marks(&self, lib: &crate::parts_lib::Library) -> Vec<String> {
+        self.pcba.iter().filter(|id| self.kit_bought(lib, id)).cloned().collect()
+    }
+
+    /// 当前配置(空名 / 找不到 = 模型视图)。
+    pub fn config(&self) -> Option<&BomConfig> {
+        self.config_named(&self.active_config)
+    }
+
+    pub fn config_named(&self, name: &str) -> Option<&BomConfig> {
+        if name.is_empty() { None } else { self.configs.iter().find(|c| c.name == name) }
+    }
+
+    /// 组件在某个配置(None = 模型视图)里是否作为底层: 外购总是; 否则 配置里的设置 > 类别默认。
+    pub fn kit_leaf(&self, lib: &crate::parts_lib::Library, cfg: Option<&BomConfig>, id: &str) -> (bool, bool) {
+        let forced = self.kit_bought(lib, id);
+        let map = cfg.map(|c| &c.leaf).unwrap_or(&self.leaf);
+        let dflt = lib.kit_kind(self.kind_of(id)).map(|k| k.leaf_default()).unwrap_or(true);
+        (forced || map.get(id).copied().unwrap_or(dflt), forced)
+    }
+
     /// 类别改名: 本文档里用这个类别的组件跟着改。
     pub fn rename_kind(&mut self, old: &str, new: &str) {
         let olds_default = old == crate::parts_lib::KIT_DEFAULT;
         for id in &self.pcba {
-            match self.kit_kind.get_mut(id) {
-                Some(k) if k == old => *k = new.to_string(),
-                None if olds_default => {
-                    self.kit_kind.insert(id.clone(), new.to_string());
-                }
-                _ => {}
+            if olds_default && !self.kit_kind.contains_key(id) {
+                self.kit_kind.insert(id.clone(), new.to_string());
+            }
+        }
+        // 标记的组 + 虚拟组件
+        for k in self.kit_kind.values_mut() {
+            if k == old {
+                *k = new.to_string();
             }
         }
     }
+
+    /// 新的虚拟组件 id。
+    pub fn new_vkit_id(&mut self) -> String {
+        self.next_vk += 1;
+        format!("{VKIT_PREFIX}{}", self.next_vk)
+    }
+}
+
+// ---------------- 组件树 ----------------
+
+/// 树的一个节点: 根(id "")、组件(标记的组 id / 虚拟组件 id)或零件(行 key)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TNode {
+    pub id: String,
+    pub kit: bool,
+    /// 组件: 组名 / 虚拟组件名; 零件: 模型里的名字。
+    pub name: String,
+    /// 组件: 路径到这个组为止(标记的那一份)。
+    pub path: String,
+    pub parent: Option<usize>,
+    /// 一套里的总数(组件 = 份数; 零件 = 挂在这个上级下的实例数)。
+    pub total: u64,
+    pub children: Vec<usize>,
+    /// 组件: 作为底层(不能展开); forced = 外购组件。
+    pub leaf: bool,
+    pub forced_leaf: bool,
+    /// 组件的各份(组 id, 组名, 路径)。
+    pub copies: Vec<(String, String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KitTree {
+    /// nodes[0] = 根。
+    pub nodes: Vec<TNode>,
+}
+
+impl KitTree {
+    pub fn kit(&self, id: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.kit && n.id == id)
+    }
+
+    /// 每个上级里几个(一套总数 ÷ 上级的一套总数)。
+    pub fn per_parent(&self, i: usize) -> f64 {
+        let n = &self.nodes[i];
+        let up = n.parent.map(|p| self.nodes[p].total).unwrap_or(1).max(1);
+        n.total as f64 / up as f64
+    }
+
+    pub fn depth(&self, mut i: usize) -> usize {
+        let mut d = 0;
+        while let Some(p) = self.nodes[i].parent {
+            if p == 0 {
+                break;
+            }
+            d += 1;
+            i = p;
+        }
+        d
+    }
+
+    /// a 是 b 本身或 b 的上级。
+    pub fn is_ancestor(&self, a: usize, mut b: usize) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            match self.nodes[b].parent {
+                Some(p) => b = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// 根下的节点(装配绑定: 必须恰好一个组件、没有零件)。
+    pub fn roots(&self) -> &[usize] {
+        &self.nodes[0].children
+    }
+}
+
+/// 组件树(cfg = None: 模型视图)。组件的上级 = 路径上最近的另一个组件(没标的组跳过); 零件挂在路径上最里层的组件下;
+/// 再按配置改挂上级、加虚拟组件、挪零件。排除的零件 / 组件(连同下级)不进树。
+pub fn kit_tree(scan: &Value, e: &Edits, lib: &crate::parts_lib::Library, cfg: Option<&BomConfig>) -> KitTree {
+    struct K {
+        id: String,
+        name: String,
+        path: String,
+        parent: String,
+        copies: Vec<(String, String, String)>,
+    }
+    let kset = Kits::resolve(scan, &e.pcba);
+    let mut kits: Vec<K> = Vec::new();
+    let mut parts: Vec<((String, String), u64, String)> = Vec::new(); // ((组件, key), 个数, 名字)
+    for line in scan["lines"].as_array().into_iter().flatten() {
+        let key = line["key"].as_str().unwrap_or("").to_string();
+        let lname = line["name"].as_str().unwrap_or("").to_string();
+        for m in line["members"].as_array().into_iter().flatten() {
+            let gs = member_groups(m);
+            let path: Vec<&str> = m["path"].as_array().into_iter().flatten().filter_map(|g| g.as_str()).collect();
+            let mut up = String::new();
+            for (i, (gid, gname)) in gs.iter().enumerate() {
+                let Some(mk) = kset.mark_of(gid, gname) else { continue };
+                if mk == up {
+                    continue; // 同一个组件的包装层
+                }
+                let upto = path.get(..=i).map(|p| p.join(" / ")).unwrap_or_else(|| gname.clone());
+                let ki = match kits.iter().position(|k| k.id == mk) {
+                    Some(ki) => ki,
+                    None => {
+                        kits.push(K { id: mk.clone(), name: gname.clone(), path: upto.clone(), parent: up.clone(), copies: Vec::new() });
+                        kits.len() - 1
+                    }
+                };
+                let k = &mut kits[ki];
+                if !k.copies.iter().any(|c| c.0 == *gid) {
+                    k.copies.push((gid.clone(), gname.clone(), upto.clone()));
+                }
+                if *gid == mk {
+                    k.name = gname.clone();
+                    k.path = upto;
+                }
+                up = mk;
+            }
+            match parts.iter_mut().find(|p| p.0 .0 == up && p.0 .1 == key) {
+                Some(p) => p.1 += 1,
+                None => parts.push(((up, key.clone()), 1, lname.clone())),
+            }
+        }
+    }
+    // 虚拟组件
+    if let Some(c) = cfg {
+        for v in &c.virtual_kits {
+            if !kits.iter().any(|k| k.id == v.id) {
+                kits.push(K { id: v.id.clone(), name: v.name.clone(), path: String::new(), parent: String::new(), copies: Vec::new() });
+            }
+        }
+    }
+    // 配置改挂上级(目标不存在 / 成环 → 不改)
+    if let Some(c) = cfg {
+        for (id, to) in &c.parent {
+            let Some(ki) = kits.iter().position(|k| k.id == *id) else { continue };
+            if !to.is_empty() && !kits.iter().any(|k| k.id == *to) {
+                continue;
+            }
+            // 从目标往上走, 碰到自己 = 成环
+            let mut cur = to.clone();
+            let mut cyc = false;
+            let mut guard = 0;
+            while !cur.is_empty() && guard < 1000 {
+                if cur == *id {
+                    cyc = true;
+                    break;
+                }
+                cur = kits.iter().find(|k| k.id == cur).map(|k| k.parent.clone()).unwrap_or_default();
+                guard += 1;
+            }
+            if !cyc {
+                kits[ki].parent = to.clone();
+            }
+        }
+    }
+    // 排除的组件(连同下级)
+    let excluded_kit = |id: &str| e.excluded.contains(&kit_row_key(id));
+    let mut nodes = vec![TNode { id: String::new(), kit: true, name: String::new(), path: String::new(), parent: None, total: 1, children: Vec::new(), leaf: false, forced_leaf: false, copies: Vec::new() }];
+    // 组件按上级先后建节点(上级先建)
+    let mut placed: BTreeMap<String, usize> = BTreeMap::new();
+    placed.insert(String::new(), 0);
+    let mut pending: Vec<&K> = kits.iter().collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|k| {
+            let Some(&pi) = placed.get(&k.parent) else { return true };
+            if excluded_kit(&k.id) {
+                return false;
+            }
+            let (leaf, forced) = e.kit_leaf(lib, cfg, &k.id);
+            let total = if k.copies.is_empty() { nodes[pi].total } else { k.copies.len() as u64 };
+            nodes.push(TNode { id: k.id.clone(), kit: true, name: k.name.clone(), path: k.path.clone(), parent: Some(pi), total, children: Vec::new(), leaf, forced_leaf: forced, copies: k.copies.clone() });
+            let i = nodes.len() - 1;
+            nodes[pi].children.push(i);
+            placed.insert(k.id.clone(), i);
+            false
+        });
+        if pending.len() == before {
+            break; // 上级被排除了: 下级也不进
+        }
+    }
+    // 零件 + 配置里的移动
+    let mut part_nodes: Vec<((String, String), u64, String)> = parts.into_iter().filter(|p| !e.excluded.contains(&p.0 .1)).collect();
+    if let Some(c) = cfg {
+        for mv in &c.moves {
+            if !placed.contains_key(&mv.to) {
+                continue;
+            }
+            let Some(src) = part_nodes.iter().position(|p| p.0 .0 == mv.from && p.0 .1 == mv.key) else { continue };
+            let q = mv.qty.min(part_nodes[src].1);
+            if q == 0 {
+                continue;
+            }
+            part_nodes[src].1 -= q;
+            let name = part_nodes[src].2.clone();
+            match part_nodes.iter_mut().find(|p| p.0 .0 == mv.to && p.0 .1 == mv.key) {
+                Some(p) => p.1 += q,
+                None => part_nodes.push(((mv.to.clone(), mv.key.clone()), q, name)),
+            }
+        }
+    }
+    for ((kit, key), n, name) in part_nodes {
+        if n == 0 {
+            continue;
+        }
+        let Some(&pi) = placed.get(&kit) else { continue };
+        nodes.push(TNode { id: key, kit: false, name, path: String::new(), parent: Some(pi), total: n, children: Vec::new(), leaf: true, forced_leaf: false, copies: Vec::new() });
+        let i = nodes.len() - 1;
+        nodes[pi].children.push(i);
+    }
+    KitTree { nodes }
 }
 
 /// 整组算一个零件的行 key 前缀(PCBA)。
@@ -352,16 +663,14 @@ impl Kits {
                     if gid == mid || !same_contents(gc, c) || marks.contains(gid) || names.get(gid) == Some(mark) || k.alias.contains_key(gid) || related(gid, mid) {
                         continue;
                     }
-                    // 已经在别的标记里面的组不另算(套在另一份里的同内容组 = 包装, 下面只留最里层)
-                    if ancestors.get(gid).is_some_and(|v| v.iter().any(|x| marks.contains(x))) {
-                        continue;
-                    }
+                    // 在别的标记里面的同内容组照样算另一份(组件可嵌套: 成品里的两份模组); 一层套一层的包装下面只留最里层
                     k.alias.insert(gid.clone(), mark.clone());
                 }
             }
         }
         // 同内容的组一层套一层(外面只是包装, 如 index 2 里只有 newIndex): 留最里层, 与标记的那一份对应
-        let wrappers: Vec<String> = k.alias.keys().filter(|g| k.alias.keys().any(|x| x != *g && ancestors.get(x).is_some_and(|v| v.contains(g)))).cloned().collect();
+        // (只比同一个标记的几份; 套着别的组件的另一份的组不是包装, 是嵌套)
+        let wrappers: Vec<String> = k.alias.iter().filter(|(g, mk)| k.alias.iter().any(|(x, xm)| x != *g && xm == *mk && ancestors.get(x).is_some_and(|v| v.contains(g)))).map(|(g, _)| g.clone()).collect();
         for g in wrappers {
             k.alias.remove(&g);
         }
@@ -453,6 +762,29 @@ pub struct Kit {
     pub qty: u64,
     pub path: String,
     pub copies: Vec<(String, String, String)>,
+    /// 上级组件名(组件树里; 根下 = 空)。
+    pub parent: String,
+}
+
+/// 组件面板列表: 模型视图组件树里的全部标记组件(排除了的也列), 按树的顺序; qty = 一套里的份数。
+pub fn all_kits(scan: &Value, e: &Edits, lib: &crate::parts_lib::Library) -> Vec<Kit> {
+    let mut e2 = e.clone();
+    e2.excluded.clear();
+    let tree = kit_tree(scan, &e2, lib, None);
+    let mut out = Vec::new();
+    fn walk(tree: &KitTree, i: usize, out: &mut Vec<Kit>) {
+        for &c in &tree.nodes[i].children {
+            let n = &tree.nodes[c];
+            if !n.kit {
+                continue;
+            }
+            let parent = if i == 0 { String::new() } else { tree.nodes[i].name.clone() };
+            out.push(Kit { id: n.id.clone(), name: n.name.clone(), qty: n.total, path: n.path.clone(), copies: n.copies.clone(), parent });
+            walk(tree, c, out);
+        }
+    }
+    walk(&tree, 0, &mut out);
+    out
 }
 
 /// 当前扫描里出现的组件。套数 = 认出的份数(各份组 id 不同); 老扫描没有组 id 时 = 组里各零件实例数的最小值。
@@ -474,7 +806,7 @@ pub fn kit_counts_in(scan: &Value, kits: &Kits) -> Vec<Kit> {
                 let i = match out.iter().position(|o| o.0.id == id) {
                     Some(i) => i,
                     None => {
-                        out.push((Kit { id: id.clone(), name: name.clone(), qty: 1, path: upto.clone(), copies: Vec::new() }, BTreeMap::new()));
+                        out.push((Kit { id: id.clone(), name: name.clone(), qty: 1, path: upto.clone(), copies: Vec::new(), parent: String::new() }, BTreeMap::new()));
                         out.len() - 1
                     }
                 };
@@ -594,8 +926,19 @@ impl Edits {
 // ---------------- 生成表 ----------------
 
 /// 一行(已求值)。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Row {
+    /// 树形 BOM(build_tree): 层级(0 = 根下)、节点路径(唯一; 展开状态按它记)、上级节点路径、每上级几个(显示用, 根下 = "")。
+    pub depth: usize,
+    pub node: String,
+    pub up: String,
+    pub per_parent: String,
+    /// 进合计(零件行 + 底层组件行; 可展开的组件行不计, 它的下级已经算了)。build() 的行都计。
+    pub counted: bool,
+    /// 组件行: 组件 id; 可展开(不是底层); 外购(强制底层)。
+    pub kit_id: Option<String>,
+    pub expandable: bool,
+    pub forced_leaf: bool,
     /// 零件 key, 或 "manual:<id>"。
     pub key: String,
     pub cells: Vec<String>,
@@ -660,46 +1003,126 @@ fn model_value(src: &str, line: &Value, remark: &str) -> String {
     }
 }
 
-/// `bom.scan` 结果 + 模板 + 编辑 + 零件库 → 表行(零件行在前, 手动行在后) + 合计行(sum 列求和, 其余空)。
-/// 每格取值优先级: 文档里的手工覆盖 > 零件库(该行链接了料号)> 本文档默认值 / 模型数据 > 模板默认值。
+/// 求一行的各格: 文档里的手工覆盖 > 零件库(该行链接了料号)> base(本文档默认值 / 模型数据 / 模板默认值)。
+#[allow(clippy::too_many_arguments)]
+fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn Fn(&Col) -> String, over: Option<&BTreeMap<String, String>>, key: String, manual: bool, name_hint: &str, spec: Option<crate::std_parts::StdSpec>) -> Row {
+    // 链接写的可能是改号前的旧料号 → 认到现条目, 显示现料号
+    let linked = e.links.get(&key).and_then(|pn| lib.find_any(pn));
+    let link = linked.map(|en| en.key());
+    let libf = linked.map(|en| en.bom_fields()).unwrap_or_default();
+    let suggest = if link.is_none() { lib.suggest(name_hint, &key, spec.as_ref().map(|s| s.key.as_str())) } else { None };
+    let mut vals: BTreeMap<String, String> = BTreeMap::new();
+    let mut overridden = vec![false; t.columns.len()];
+    let mut from_lib = vec![false; t.columns.len()];
+    // 多遍: 公式可以引用后面的列(链长最多 = 公式列数; 循环由 check 挡在保存前)
+    let passes = 1 + t.columns.iter().filter(|c| c.formula.is_some()).count().max(1);
+    for _ in 0..passes {
+        for (i, c) in t.columns.iter().enumerate() {
+            let v = if let Some(f) = &c.formula {
+                eval_formula(f, &vals)
+            } else {
+                match (over.and_then(|m| m.get(&c.id)), libf.get(&c.id)) {
+                    (Some(o), _) => {
+                        overridden[i] = !manual;
+                        o.clone()
+                    }
+                    (None, Some(l)) => {
+                        from_lib[i] = true;
+                        l.clone()
+                    }
+                    (None, None) => base(c),
+                }
+            };
+            vals.insert(c.id.clone(), v);
+        }
+    }
+    Row {
+        node: key.clone(),
+        counted: true,
+        key,
+        cells: t.columns.iter().map(|c| vals.get(&c.id).cloned().unwrap_or_default()).collect(),
+        overridden,
+        from_lib,
+        manual,
+        link,
+        suggest,
+        spec,
+        ..Default::default()
+    }
+}
+
+fn field_default(e: &Edits, c: &Col) -> String {
+    e.defaults.get(&c.id).cloned().or_else(|| c.default.clone()).unwrap_or_default()
+}
+
+/// 组件行(qty = 一套里的份数)。
+fn kit_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, id: &str, name: &str, path: &str, qty: u64) -> Row {
+    let key = kit_row_key(id);
+    let origin = lib.kit_kind(e.kind_of(id)).map(|k| k.origin_default()).unwrap_or_else(|| "采购".into());
+    let base = |c: &Col| match c.source.as_deref() {
+        Some("name") => name.to_string(),
+        Some("qty") => qty.to_string(),
+        Some("group") => path.to_string(),
+        Some("remark") => e.kind_of(id).to_string(),
+        Some("field") | None if c.id == "origin" => origin.clone(),
+        Some("field") | None => field_default(e, c),
+        _ => String::new(),
+    };
+    let mut r = fill_row(t, e, lib, &base, e.parts.get(&key), key.clone(), false, name, None);
+    r.kit_id = Some(id.to_string());
+    r
+}
+
+/// 零件行(qty 换成给定的数)。
+fn part_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, line: &Value, qty: u64) -> Row {
+    let key = line["key"].as_str().unwrap_or("").to_string();
+    let adjusted;
+    let line = if qty != line["qty"].as_u64().unwrap_or(0) {
+        let mut a = line.clone();
+        a["qty"] = serde_json::json!(qty);
+        adjusted = a;
+        &adjusted
+    } else {
+        line
+    };
+    let remark = crate::bom::remark(line);
+    let spec = crate::std_parts::classify(&line["shape"]);
+    let spec_text = spec.as_ref().map(|s| s.text()).unwrap_or_default();
+    let base = |c: &Col| match c.source.as_deref() {
+        Some("field") | None => field_default(e, c),
+        Some("spec") => spec_text.clone(),
+        Some(src) => model_value(src, line, &remark),
+    };
+    fill_row(t, e, lib, &base, e.parts.get(&key), key.clone(), false, line["name"].as_str().unwrap_or(""), spec)
+}
+
+fn manual_rows(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, rows: &mut Vec<Row>) {
+    for m in &e.manual {
+        let base = |c: &Col| match c.source.as_deref() {
+            Some("qty") => "1".into(),
+            Some("field") | None => field_default(e, c),
+            _ => String::new(),
+        };
+        let hint = m.fields.get("name").cloned().unwrap_or_default();
+        rows.push(fill_row(t, e, lib, &base, Some(&m.fields), format!("manual:{}", m.id), true, &hint, None));
+    }
+}
+
+/// 合计行: sum 列对计数行求和, 其余空。
+fn totals_of(t: &Template, rows: &[Row]) -> Vec<String> {
+    t.columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| if c.sum { fmt_num(rows.iter().filter(|r| r.counted).filter_map(|r| r.cells[i].trim().parse::<f64>().ok()).sum()) } else { String::new() })
+        .collect()
+}
+
+/// **生产清单**(出图 / 外发 / 零件库 / 采购): `bom.scan` 结果 + 模板 + 编辑 + 零件库 → 表行(零件行在前, 手动行在后) + 合计行。
+/// 外购组件(来源含 采购 / 外购)整组一行, 放在组里第一个零件原来的位置, 组里的零件只按组外剩下的数量列;
+/// 非外购组件(代工 / 自制)不成行, 它们的零件照常按 key 列(要出零件图)。每个 key 一行。
 pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Library) -> (Vec<Row>, Vec<String>) {
     let mut rows = Vec::new();
-    let field_default = |c: &Col| e.defaults.get(&c.id).cloned().or_else(|| c.default.clone()).unwrap_or_default();
-    let fill = |base: &dyn Fn(&Col) -> String, over: Option<&BTreeMap<String, String>>, key: String, manual: bool, name_hint: &str, spec: Option<crate::std_parts::StdSpec>| -> Row {
-        // 链接写的可能是改号前的旧料号 → 认到现条目, 显示现料号
-        let linked = e.links.get(&key).and_then(|pn| lib.find_any(pn));
-        let link = linked.map(|en| en.key());
-        let libf = linked.map(|en| en.bom_fields()).unwrap_or_default();
-        let suggest = if link.is_none() { lib.suggest(name_hint, &key, spec.as_ref().map(|s| s.key.as_str())) } else { None };
-        let mut vals: BTreeMap<String, String> = BTreeMap::new();
-        let mut overridden = vec![false; t.columns.len()];
-        let mut from_lib = vec![false; t.columns.len()];
-        // 多遍: 公式可以引用后面的列(链长最多 = 公式列数; 循环由 check 挡在保存前)
-        let passes = 1 + t.columns.iter().filter(|c| c.formula.is_some()).count().max(1);
-        for _ in 0..passes {
-            for (i, c) in t.columns.iter().enumerate() {
-                let v = if let Some(f) = &c.formula {
-                    eval_formula(f, &vals)
-                } else {
-                    match (over.and_then(|m| m.get(&c.id)), libf.get(&c.id)) {
-                        (Some(o), _) => {
-                            overridden[i] = !manual;
-                            o.clone()
-                        }
-                        (None, Some(l)) => {
-                            from_lib[i] = true;
-                            l.clone()
-                        }
-                        (None, None) => base(c),
-                    }
-                };
-                vals.insert(c.id.clone(), v);
-            }
-        }
-        Row { key, cells: t.columns.iter().map(|c| vals.get(&c.id).cloned().unwrap_or_default()).collect(), overridden, from_lib, manual, link, suggest, spec }
-    };
-    // PCBA 组: 整组一行, 放在组里第一个零件原来的位置; 组里的零件只按组外剩下的数量列
-    let kset = Kits::resolve(scan, &e.pcba);
+    let kset = Kits::resolve(scan, &e.bought_marks(lib));
     let kits = kit_counts_in(scan, &kset);
     let mut kit_done: Vec<String> = Vec::new();
     for line in scan["lines"].as_array().into_iter().flatten() {
@@ -710,21 +1133,11 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
                 continue;
             }
             kit_done.push(id.clone());
-            let gk = group_key(&id);
-            if e.excluded.contains(&gk) {
+            if e.excluded.contains(&group_key(&id)) {
                 continue;
             }
             let Some(kit) = kits.iter().find(|x| x.id == id) else { continue };
-            let base = |c: &Col| match c.source.as_deref() {
-                Some("name") => kit.name.clone(),
-                Some("qty") => kit.qty.to_string(),
-                Some("group") => kit.path.clone(),
-                Some("remark") => e.kind_of(&id).to_string(),
-                Some("field") | None if c.id == "origin" => "采购".into(),
-                Some("field") | None => field_default(c),
-                _ => String::new(),
-            };
-            rows.push(fill(&base, e.parts.get(&gk), gk.clone(), false, &kit.name, None));
+            rows.push(kit_row(t, e, lib, &id, &kit.name, &kit.path, kit.qty));
         }
         if e.excluded.contains(&key) {
             continue;
@@ -733,40 +1146,77 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
         if outside == 0 && line["qty"].as_u64().unwrap_or(0) > 0 {
             continue;
         }
-        let mut adjusted;
-        let line = if outside != line["qty"].as_u64().unwrap_or(0) {
-            adjusted = line.clone();
-            adjusted["qty"] = serde_json::json!(outside);
-            &adjusted
-        } else {
-            line
-        };
-        let remark = crate::bom::remark(line);
-        let spec = crate::std_parts::classify(&line["shape"]);
-        let spec_text = spec.as_ref().map(|s| s.text()).unwrap_or_default();
-        let base = |c: &Col| match c.source.as_deref() {
-            Some("field") | None => field_default(c),
-            Some("spec") => spec_text.clone(),
-            Some(src) => model_value(src, line, &remark),
-        };
-        rows.push(fill(&base, e.parts.get(&key), key.clone(), false, line["name"].as_str().unwrap_or(""), spec));
+        rows.push(part_row(t, e, lib, line, outside));
     }
-    for m in &e.manual {
-        let base = |c: &Col| match c.source.as_deref() {
-            Some("qty") => "1".into(),
-            Some("field") | None => field_default(c),
-            _ => String::new(),
-        };
-        let hint = m.fields.get("name").cloned().unwrap_or_default();
-        rows.push(fill(&base, Some(&m.fields), format!("manual:{}", m.id), true, &hint, None));
-    }
-    let totals = t
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| if c.sum { fmt_num(rows.iter().filter_map(|r| r.cells[i].trim().parse::<f64>().ok()).sum()) } else { String::new() })
-        .collect();
+    manual_rows(t, e, lib, &mut rows);
+    let totals = totals_of(t, &rows);
     (rows, totals)
+}
+
+/// 每上级几个的显示: 整数 "×2", 不整除 "×1.5"; 1 个 = ""。
+fn per_parent_text(x: f64) -> String {
+    if (x - 1.0).abs() < 1e-9 {
+        String::new()
+    } else if (x - x.round()).abs() < 1e-9 {
+        format!("×{}", x.round() as i64)
+    } else {
+        format!("×{:.2}", x).trim_end_matches('0').to_string()
+    }
+}
+
+/// **树形 BOM**(BOM 面板 / 导出 / MCP 带配置): 配置(None = 模型视图)的组件树按深度优先展开成行。
+/// 组件在前、零件在后; 底层组件的下级不出; 一套用量 = 一套里的总数; 合计只加计数行。手动行放最后(根下)。
+pub fn build_tree(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Library, cfg: Option<&BomConfig>) -> (Vec<Row>, Vec<String>) {
+    let tree = kit_tree(scan, e, lib, cfg);
+    let lines: BTreeMap<&str, &Value> = scan["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or(""), l)).collect();
+    let mut rows = Vec::new();
+    fn walk(tree: &KitTree, i: usize, up: &str, depth: usize, out: &mut Vec<(usize, String, String, usize)>) {
+        for &c in &tree.nodes[i].children {
+            let node = format!("{up}/{}", tree.nodes[c].id);
+            out.push((c, node.clone(), up.to_string(), depth));
+            if tree.nodes[c].kit && !tree.nodes[c].leaf {
+                walk(tree, c, &node, depth + 1, out);
+            }
+        }
+    }
+    let mut order = Vec::new();
+    walk(&tree, 0, "", 0, &mut order);
+    for (i, node, up, depth) in order {
+        let n = &tree.nodes[i];
+        let mut r = if n.kit {
+            kit_row(t, e, lib, &n.id, &n.name, &n.path, n.total)
+        } else {
+            let Some(line) = lines.get(n.id.as_str()) else { continue };
+            part_row(t, e, lib, line, n.total)
+        };
+        r.depth = depth;
+        r.node = node;
+        r.up = up;
+        r.per_parent = if depth == 0 { String::new() } else { per_parent_text(tree.per_parent(i)) };
+        r.expandable = n.kit && !n.leaf;
+        r.forced_leaf = n.forced_leaf;
+        r.counted = !r.expandable;
+        rows.push(r);
+    }
+    manual_rows(t, e, lib, &mut rows);
+    let totals = totals_of(t, &rows);
+    (rows, totals)
+}
+
+/// 各行的层级编号(按 depth 顺序数: 1, 1.1, 1.1.1, 1.2, 2 …)。
+pub fn level_numbers(rows: &[Row]) -> Vec<String> {
+    let mut stack: Vec<usize> = Vec::new();
+    rows.iter()
+        .map(|r| {
+            let d = r.depth;
+            stack.truncate(d + 1);
+            while stack.len() < d + 1 {
+                stack.push(0);
+            }
+            stack[d] += 1;
+            stack.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")
+        })
+        .collect()
 }
 
 fn csv_cell(s: &str) -> String {
@@ -780,14 +1230,28 @@ fn csv_cell(s: &str) -> String {
 /// 表 → CSV(带 UTF-8 BOM; 最后一行合计, 合计标签放在第一个求和列前一格)。
 pub fn to_csv(t: &Template, rows: &[Row], totals: &[String]) -> String {
     let mut s = String::from("\u{feff}");
+    // 树形 BOM: 前面加一列层级编号(1 / 1.1 / 1.2 / 2 …)
+    let tree = rows.iter().any(|r| r.depth > 0);
+    let levels = level_numbers(rows);
+    if tree {
+        s.push_str("层级,");
+    }
     s.push_str(&t.columns.iter().map(|c| csv_cell(&c.header)).collect::<Vec<_>>().join(","));
     s.push_str("\r\n");
-    for r in rows {
+    for (r, lv) in rows.iter().zip(&levels) {
+        if tree {
+            s.push_str(lv);
+            s.push(',');
+        }
         s.push_str(&r.cells.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(","));
         s.push_str("\r\n");
     }
     if let Some(first) = t.columns.iter().position(|c| c.sum) {
         let mut tot: Vec<String> = totals.to_vec();
+        if tree {
+            tot.insert(0, String::new());
+        }
+        let first = first + tree as usize;
         if first > 0 {
             tot[first - 1] = "total".into();
         }
@@ -879,9 +1343,9 @@ mod tests {
         if let Some(rc) = t.columns.iter().position(|c| c.source.as_deref() == Some("remark")) {
             assert_eq!(g.cells[rc], "PCBA");
             e.kit_kind.insert("7".into(), "模组".into());
-            assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0[1].cells[rc], "模组");
+            assert_eq!(build_tree(&scan, &t, &e, &crate::parts_lib::Library::default(), None).0[0].cells[rc], "模组");
             e.rename_kind("模组", "电机模组");
-            assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0[1].cells[rc], "电机模组");
+            assert_eq!(build_tree(&scan, &t, &e, &crate::parts_lib::Library::default(), None).0[0].cells[rc], "电机模组");
             e.kit_kind.clear();
             e.rename_kind("PCBA", "电路板");
             assert_eq!(e.kind_of("7"), "电路板", "老标记(默认 PCBA)也跟着改名");
@@ -903,6 +1367,109 @@ mod tests {
         e.pcba.push("7".into());
         e.excluded.push(group_key("7"));
         assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0.len(), 3);
+    }
+
+    /// 成品 P(组 1)里: 模组 M 两份(组 11 / 12, 内容一样), 每份里一块 PCBA(组 21 / 22)+ 2 个螺钉; P 里另有底板 + 4 个螺钉;
+    /// 中间有一层没标的组 9(包着 M 那一份), 不进树。
+    fn tree_scan() -> Value {
+        let m = |id: &str, gp: &[(&str, &str)]| json!({ "id": id, "name": "x", "path": gp.iter().map(|g| g.1).collect::<Vec<_>>(), "gpath": gp.iter().map(|g| g.0).collect::<Vec<_>>() });
+        let p = [("1", "P")];
+        let m1 = [("1", "P"), ("9", "wrap"), ("11", "M")];
+        let m2 = [("1", "P"), ("12", "M copy")];
+        let b1 = [("1", "P"), ("9", "wrap"), ("11", "M"), ("21", "Board")];
+        let b2 = [("1", "P"), ("12", "M copy"), ("22", "Board")];
+        json!({ "lines": [
+            { "key": "base", "name": "Base", "qty": 1, "material": "", "path": "", "members": [m("b", &p)] },
+            { "key": "arm", "name": "Arm", "qty": 2, "material": "", "path": "", "members": [m("a1", &m1), m("a2", &m2)] },
+            { "key": "chip", "name": "Chip", "qty": 2, "material": "", "path": "", "members": [m("c1", &b1), m("c2", &b2)] },
+            { "key": "screw", "name": "M2", "qty": 8, "material": "", "path": "",
+              "members": [m("s1", &m1), m("s2", &m1), m("s3", &m2), m("s4", &m2), m("s5", &p), m("s6", &p), m("s7", &p), m("s8", &p)] },
+        ]})
+    }
+
+    #[test]
+    fn nested_kits_make_a_tree() {
+        let t = builtin();
+        let lib = crate::parts_lib::Library::default();
+        let scan = tree_scan();
+        let mut e = Edits::default();
+        e.pcba = vec!["1".into(), "11".into(), "21".into()];
+        e.kit_kind.insert("1".into(), "模组".into());
+        e.kit_kind.insert("11".into(), "模组".into());
+        let tree = kit_tree(&scan, &e, &lib, None);
+        let p = tree.kit("1").unwrap();
+        let m = tree.kit("11").unwrap();
+        let b = tree.kit("21").unwrap();
+        assert_eq!(tree.roots(), &[p], "根下只有成品");
+        assert_eq!((tree.nodes[m].parent, tree.nodes[m].total), (Some(p), 2), "M 挂在 P 下(没标的 wrap 跳过), 两份");
+        assert_eq!((tree.nodes[b].parent, tree.nodes[b].total, tree.per_parent(b)), (Some(m), 2, 1.0), "PCBA 挂在 M 下, 每份 M 一块");
+        assert!(tree.nodes[b].leaf && tree.nodes[b].forced_leaf, "PCBA 默认 采购 → 外购 → 底层");
+        assert!(!tree.nodes[m].leaf, "模组默认可展开");
+        let screw_in_m = tree.nodes[m].children.iter().find(|&&c| tree.nodes[c].id == "screw").copied().unwrap();
+        assert_eq!((tree.nodes[screw_in_m].total, tree.per_parent(screw_in_m)), (4, 2.0));
+        // 树形行: P > [M > [Board, Arm, M2 ×2], Base, M2 ×4]
+        let (rows, totals) = build_tree(&scan, &t, &e, &lib, None);
+        let col = |id: &str| t.columns.iter().position(|c| c.id == id).unwrap();
+        let view: Vec<(usize, &str, &str, &str)> = rows.iter().map(|r| (r.depth, r.key.as_str(), r.cells[col("per_set")].as_str(), r.per_parent.as_str())).collect();
+        assert_eq!(view, vec![(0, "@grp:1", "1", ""), (1, "@grp:11", "2", "×2"), (2, "@grp:21", "2", ""), (2, "arm", "2", ""), (2, "screw", "4", "×2"), (1, "base", "1", ""), (1, "screw", "4", "×4")]);
+        assert_eq!(rows.iter().filter(|r| r.counted).count(), 5, "可展开的 P / M 不计");
+        assert!(rows[0].expandable && !rows[2].expandable);
+        assert_eq!(level_numbers(&rows), vec!["1", "1.1", "1.1.1", "1.1.2", "1.1.3", "1.2", "1.3"]);
+        assert_eq!(totals.len(), t.columns.len());
+        // 右键 M 作为底层: 下级不出
+        e.leaf.insert("11".into(), true);
+        let (rows, _) = build_tree(&scan, &t, &e, &lib, None);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["@grp:1", "@grp:11", "base", "screw"]);
+        // 外购组件不能设成可展开
+        e.leaf.insert("21".into(), false);
+        assert!(kit_tree(&scan, &e, &lib, None).nodes[b].leaf);
+        // 生产清单: 只有外购的 PCBA 合成一行; 模组(自制)不成行, 它的零件按 key 合计
+        let (rows, _) = build(&scan, &t, &e, &lib);
+        let flat: Vec<(&str, &str)> = rows.iter().map(|r| (r.key.as_str(), r.cells[col("per_set")].as_str())).collect();
+        assert_eq!(flat, vec![("base", "1"), ("arm", "2"), ("@grp:21", "2"), ("screw", "8")]);
+        // 模组来源改成采购 → 外购 → 整组一行
+        e.set_cell("@grp:11", "origin", "采购", "自制");
+        assert_eq!(build(&scan, &t, &e, &lib).0.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["base", "@grp:11", "screw"]);
+    }
+
+    #[test]
+    fn config_reparents_moves_and_virtual_kits() {
+        let t = builtin();
+        let lib = crate::parts_lib::Library::default();
+        let scan = tree_scan();
+        let mut e = Edits::default();
+        e.pcba = vec!["1".into(), "11".into(), "21".into()];
+        e.kit_kind.insert("1".into(), "模组".into());
+        e.kit_kind.insert("11".into(), "模组".into());
+        let vk = e.new_vkit_id();
+        e.kit_kind.insert(vk.clone(), "组件".into());
+        e.set_cell(&vk, "origin", "自制", "采购");
+        let mut c = BomConfig { name: "治具".into(), ..Default::default() };
+        c.virtual_kits.push(VirtualKit { id: vk.clone(), name: "底座组件".into() });
+        c.parent.insert(vk.clone(), "1".into());
+        c.leaf.insert(vk.clone(), false);
+        // 底板 + 4 个螺钉里的 2 个挪进虚拟组件; PCBA 改挂到根; 把 P 挂到自己的下级 M 下(成环)→ 不改
+        c.moves.push(PartMove { key: "base".into(), from: "1".into(), to: vk.clone(), qty: 1 });
+        c.moves.push(PartMove { key: "screw".into(), from: "1".into(), to: vk.clone(), qty: 2 });
+        c.parent.insert("21".into(), String::new());
+        c.parent.insert("1".into(), "11".into());
+        let tree = kit_tree(&scan, &e, &lib, Some(&c));
+        let p = tree.kit("1").unwrap();
+        let v = tree.kit(&vk).unwrap();
+        assert_eq!(tree.nodes[p].parent, Some(0), "成环的改挂不生效");
+        assert_eq!((tree.nodes[v].parent, tree.nodes[v].total), (Some(p), 1));
+        assert_eq!(tree.roots().len(), 2, "PCBA 挂到根 → 两个根");
+        let (rows, _) = build_tree(&scan, &t, &e, &lib, Some(&c));
+        let col = |id: &str| t.columns.iter().position(|c| c.id == id).unwrap();
+        let view: Vec<(usize, &str, &str)> = rows.iter().map(|r| (r.depth, r.key.as_str(), r.cells[col("per_set")].as_str())).collect();
+        assert_eq!(view, vec![(0, "@grp:1", "1"), (1, "@grp:11", "2"), (2, "arm", "2"), (2, "screw", "4"), (1, vk.as_str(), "1"), (2, "base", "1"), (2, "screw", "2"), (1, "screw", "2"), (0, "@grp:21", "2")]);
+        assert_eq!(rows[4].cells[col("name")], "底座组件");
+        // 模型视图不受配置影响
+        assert_eq!(kit_tree(&scan, &e, &lib, None).roots().len(), 1);
+        // 挪的个数超过原来的 → 只挪有的
+        c.moves[1].qty = 99;
+        let tree = kit_tree(&scan, &e, &lib, Some(&c));
+        assert!(!tree.nodes[p].children.iter().any(|&i| tree.nodes[i].id == "screw"));
     }
 
     #[test]
