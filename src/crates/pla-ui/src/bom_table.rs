@@ -242,6 +242,9 @@ pub struct Edits {
     /// PCBA 组 id → 最近一次见到的组名(组不在当前范围时显示用)。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pcba_names: BTreeMap<String, String>,
+    /// 组件 id → 类别名(零件库 kit_kinds; 没有 = PCBA, 早先的标记都是 PCBA)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kit_kind: BTreeMap<String, String>,
     /// B5: 行 key → 待升版(人点了「新版本」或「升版」; 外发时与 ECN 一起定版)。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rev_pending: BTreeMap<String, crate::part_revs::RevPending>,
@@ -258,6 +261,25 @@ impl Edits {
     /// 自动给料号用的上下文。
     pub fn pn_ctx(&self) -> crate::parts_lib::PnCtx {
         crate::parts_lib::PnCtx { project: self.project.clone(), jig: self.doc_kind == "jig", series: self.series }
+    }
+
+    /// 组件(标记的组)的类别。
+    pub fn kind_of(&self, kit: &str) -> &str {
+        self.kit_kind.get(kit).map(String::as_str).filter(|k| !k.is_empty()).unwrap_or(crate::parts_lib::KIT_DEFAULT)
+    }
+
+    /// 类别改名: 本文档里用这个类别的组件跟着改。
+    pub fn rename_kind(&mut self, old: &str, new: &str) {
+        let olds_default = old == crate::parts_lib::KIT_DEFAULT;
+        for id in &self.pcba {
+            match self.kit_kind.get_mut(id) {
+                Some(k) if k == old => *k = new.to_string(),
+                None if olds_default => {
+                    self.kit_kind.insert(id.clone(), new.to_string());
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -547,7 +569,7 @@ pub fn build(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Libr
                 Some("name") => kit.name.clone(),
                 Some("qty") => kit.qty.to_string(),
                 Some("group") => kit.path.clone(),
-                Some("remark") => "PCBA".into(),
+                Some("remark") => e.kind_of(&id).to_string(),
                 Some("field") | None if c.id == "origin" => "采购".into(),
                 Some("field") | None => field_default(c),
                 _ => String::new(),
@@ -703,6 +725,18 @@ mod tests {
         let g = &rows[1];
         assert_eq!((g.cells[col("name")].as_str(), g.cells[col("per_set")].as_str(), g.cells[col("origin")].as_str()), ("Main PCBA", "1", "采购"));
         assert_eq!(rows[2].cells[col("per_set")], "3", "组外剩 3 个螺丝");
+        // 类别: 没选过 = PCBA; 选了 = 备注列写类别; 类别改名跟着走
+        if let Some(rc) = t.columns.iter().position(|c| c.source.as_deref() == Some("remark")) {
+            assert_eq!(g.cells[rc], "PCBA");
+            e.kit_kind.insert("7".into(), "模组".into());
+            assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0[1].cells[rc], "模组");
+            e.rename_kind("模组", "电机模组");
+            assert_eq!(build(&scan, &t, &e, &crate::parts_lib::Library::default()).0[1].cells[rc], "电机模组");
+            e.kit_kind.clear();
+            e.rename_kind("PCBA", "电路板");
+            assert_eq!(e.kind_of("7"), "电路板", "老标记(默认 PCBA)也跟着改名");
+            e.kit_kind.clear();
+        }
         // 组改名: 标记按 id 跟着走, 名称跟着变
         let renamed = mk("Control board");
         let (rows, _) = build(&renamed, &t, &e, &crate::parts_lib::Library::default());

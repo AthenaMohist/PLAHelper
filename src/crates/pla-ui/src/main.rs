@@ -4681,7 +4681,8 @@ impl PlaApp {
                     self.lib_scan_rev.insert(r.key.clone(), (c, true));
                 }
             }
-            let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.pn_ctx(), &self.bom_tpl, &r, &mn);
+            let kind = r.key.strip_prefix(pla_ui::bom_table::GROUP_KEY).map(|k| self.bom_edits.kind_of(k).to_string());
+            let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.pn_ctx(), &self.bom_tpl, &r, &mn, kind.as_deref());
             if !self.lib_scan_rev.contains_key(&r.key) {
                 tmp.upsert(en.clone());
             }
@@ -8184,18 +8185,29 @@ impl PlaApp {
                             }
                             let sel_groups: Vec<(String, String)> = self.live_sel.iter().filter(|it| it.kind == "group").map(|it| (it.id.clone(), it.name.clone())).collect();
                             let mut kits = self.bom_edits.pcba.clone();
-                            egui::CollapsingHeader::new(t!("PCBA 组(已标 {})", "PCBA groups ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
+                            let mut kinds = self.bom_edits.kit_kind.clone();
+                            let mut lib_kinds = self.lib.kit_kinds.clone();
+                            let kind_names: Vec<String> = lib_kinds.iter().map(|k| k.name.clone()).collect();
+                            let mut renames: Vec<(String, String)> = Vec::new();
+                            let mark_id = egui::Id::new("bom-kit-mark-kind");
+                            let mut mark_kind: String = ui.data(|d| d.get_temp::<String>(mark_id)).filter(|k| kind_names.contains(k)).or_else(|| kind_names.first().cloned()).unwrap_or_default();
+                            egui::CollapsingHeader::new(t!("组件(已标 {})", "Kits ({} marked)", kits.len())).id_salt("bom-pcba").show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(tr(
-                                        "在 Plasticity 大纲里选组(可多选)后点「标记」: 整组算一个零件 —— BOM 里一行(名称 = 组名, 数量 = 套数, 类型 PCBA, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件。组改名后标记跟着走",
-                                        "Select groups in Plasticity's outliner (several at once is fine), then click Mark: each counts as one part - one BOM row (name = group name, qty = number of copies, type PCBA, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased. Renaming the group keeps the mark",
+                                        "在 Plasticity 大纲里选组(可多选), 选好类别后点「标记」: 整组算一个零件 —— BOM 里一行(名称 = 组名, 数量 = 套数, 备注 = 类别, 可链接 / 存入零件库得料号), 组里的零件不再单列; 出图时当外购件。组改名后标记跟着走",
+                                        "Select groups in Plasticity's outliner (several at once is fine), pick a category, then click Mark: each counts as one part - one BOM row (name = group name, qty = number of copies, remark = category, link it or save it to the parts library for a part number); its parts are no longer listed; drawings treat it as purchased. Renaming the group keeps the mark",
                                     ))
                                     .size(11.0)
                                     .color(COL_MUTED),
                                 );
                                 ui.horizontal(|ui| {
                                     let new: Vec<&(String, String)> = sel_groups.iter().filter(|(id, _)| !kits.contains(id)).collect();
-                                    let lbl = t!("标记选中的组为 PCBA({})", "Mark selected groups as PCBA ({})", new.len());
+                                    egui::ComboBox::from_id_salt("bom-kit-mark-combo").selected_text(&mark_kind).show_ui(ui, |ui| {
+                                        for k in &kind_names {
+                                            ui.selectable_value(&mut mark_kind, k.clone(), k);
+                                        }
+                                    });
+                                    let lbl = t!("标记选中的组为 {}({})", "Mark selected groups as {} ({})", mark_kind, new.len());
                                     let hover = if sel_groups.is_empty() {
                                         tr("先在 Plasticity 里选中组(大纲里点组, Ctrl / Shift 多选)", "Select groups in Plasticity first (click groups in the outliner, Ctrl / Shift for several)").to_string()
                                     } else {
@@ -8204,6 +8216,7 @@ impl PlaApp {
                                     if ui.add_enabled(!new.is_empty(), egui::Button::new(lbl)).on_hover_text(hover).on_disabled_hover_text(tr("Plasticity 里没有选中还没标记的组", "No unmarked group is selected in Plasticity")).clicked() {
                                         for (id, _) in new {
                                             kits.push(id.clone());
+                                            kinds.insert(id.clone(), mark_kind.clone());
                                         }
                                     }
                                     if kits.len() > 1 && ui.small_button(tr("全部清除", "Clear all")).clicked() {
@@ -8213,6 +8226,17 @@ impl PlaApp {
                                 let mut drop: Option<String> = None;
                                 for id in &kits {
                                     ui.horizontal(|ui| {
+                                        // 类别(每条一个; 老标记 = PCBA)
+                                        let cur = kinds.get(id).cloned().filter(|k| !k.is_empty()).unwrap_or_else(|| pla_ui::parts_lib::KIT_DEFAULT.to_string());
+                                        let mut pick = cur.clone();
+                                        egui::ComboBox::from_id_salt(("bom-kit-kind", id)).width(70.0).selected_text(&pick).show_ui(ui, |ui| {
+                                            for k in &kind_names {
+                                                ui.selectable_value(&mut pick, k.clone(), k);
+                                            }
+                                        });
+                                        if pick != cur {
+                                            kinds.insert(id.clone(), pick);
+                                        }
                                         match kits_now.iter().find(|k| &k.id == id) {
                                             Some(k) => {
                                                 ui.label(egui::RichText::new(&k.name).strong());
@@ -8231,8 +8255,79 @@ impl PlaApp {
                                 }
                                 if let Some(d) = drop {
                                     kits.retain(|x| *x != d);
+                                    kinds.remove(&d);
                                 }
+                                // ---- 类别表(所有文档共用, 存在零件库里): 增 / 改名 / 删 ----
+                                egui::CollapsingHeader::new(t!("类别({})", "Categories ({})", lib_kinds.len())).id_salt("bom-kit-kinds").show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            "所有文档共用。分类 = 存入零件库时的分类(空 = PCBA 分类); 类型 = 新式料号的类型字母(E 电子组件 / C 外购 / A 装配 …, 空 = 按分类)。改名时本文档里的标记跟着改; 删掉的类别, 已标的组件保留原名",
+                                            "Shared by all documents. Category = parts-library category when saved (empty = PCBA category); type = letter for new-style part numbers (E electronic / C purchased / A assembly …, empty = by category). Renaming updates this document's marks; marks of a deleted category keep its name",
+                                        ))
+                                        .size(11.0)
+                                        .color(COL_MUTED),
+                                    );
+                                    let cats: Vec<(String, String)> = self.lib.pn_rule.categories.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                    let mut del: Option<usize> = None;
+                                    for (i, k) in lib_kinds.iter_mut().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            let before = k.name.clone();
+                                            let r = ui.add(egui::TextEdit::singleline(&mut k.name).desired_width(90.0).hint_text(tr("类别名", "Name")));
+                                            if r.changed() && !k.name.trim().is_empty() {
+                                                renames.push((before, k.name.clone()));
+                                            }
+                                            let cat_lbl = if k.category.is_empty() { tr("(PCBA 分类)", "(PCBA category)").to_string() } else { k.category.clone() };
+                                            egui::ComboBox::from_id_salt(("bom-kit-cat", i)).width(90.0).selected_text(cat_lbl).show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut k.category, String::new(), tr("(PCBA 分类)", "(PCBA category)"));
+                                                for (c, d) in &cats {
+                                                    ui.selectable_value(&mut k.category, c.clone(), format!("{c} {d}"));
+                                                }
+                                            });
+                                            let ty_lbl = if k.pn_type.is_empty() { tr("(按分类)", "(by category)").to_string() } else { k.pn_type.clone() };
+                                            egui::ComboBox::from_id_salt(("bom-kit-ty", i)).width(70.0).selected_text(ty_lbl).show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut k.pn_type, String::new(), tr("(按分类)", "(by category)"));
+                                                for (c, d) in pla_ui::parts_lib::PN_TYPES {
+                                                    ui.selectable_value(&mut k.pn_type, c.to_string(), format!("{c} {d}"));
+                                                }
+                                            });
+                                            if ui.small_button("🗑").on_hover_text(tr("删除这个类别", "Delete this category")).clicked() {
+                                                del = Some(i);
+                                            }
+                                        });
+                                    }
+                                    if let Some(i) = del {
+                                        lib_kinds.remove(i);
+                                    }
+                                    if ui.small_button(tr("+ 新类别", "+ New category")).clicked() {
+                                        let mut n = 1;
+                                        let mut name = tr("新类别", "New category").to_string();
+                                        while lib_kinds.iter().any(|k| k.name == name) {
+                                            n += 1;
+                                            name = format!("{} {n}", tr("新类别", "New category"));
+                                        }
+                                        lib_kinds.push(pla_ui::parts_lib::KitKind { name, ..Default::default() });
+                                    }
+                                });
                             });
+                            ui.data_mut(|d| d.insert_temp(mark_id, mark_kind));
+                            for (old, new) in &renames {
+                                // 改名: 本文档里的标记跟着改(其它文档里的老名字仍显示, 可重选)
+                                let mut tmp = pla_ui::bom_table::Edits { pcba: kits.clone(), kit_kind: kinds.clone(), ..Default::default() };
+                                tmp.rename_kind(old, new);
+                                kinds = tmp.kit_kind;
+                            }
+                            if lib_kinds != self.lib.kit_kinds {
+                                self.lib.kit_kinds = lib_kinds;
+                                let dir = pla_ui::parts_lib::dir();
+                                if pla_ui::parts_lib::save_in(&dir, &self.lib).is_ok() {
+                                    self.lib_mtime = pla_ui::parts_lib::mtime_in(&dir);
+                                }
+                            }
+                            kinds.retain(|k, _| kits.contains(k));
+                            if kinds != self.bom_edits.kit_kind {
+                                self.bom_edits.kit_kind = kinds;
+                                edits_changed = true;
+                            }
                             if kits != self.bom_edits.pcba {
                                 let added = kits.iter().any(|k| !self.bom_edits.pcba.contains(k));
                                 self.bom_edits.pcba_names.retain(|k, _| kits.contains(k));

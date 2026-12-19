@@ -197,7 +197,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "description": "The BOM of a document as PLAhelper computes it (template columns with formulas, user entries, part library, part identity tracking): columns (id, header, editable, formula, default), rows (row key, cells by column id, which cells were overridden, supplier for release, drawing status), totals, excluded rows, document defaults, available templates and suppliers. doc = foreground (default, the document open in the user's Plasticity) / background. scope = a configuration name (default: currently visible). Use it before bom_edit to see row keys and column ids.",
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}}}},
         {"name": "bom_edit", "annotations": {"destructiveHint": true},
-         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. pcba: {mark: [group], unmark: [group]} (group name or group id; stored by id so a renamed group keeps the mark) = treat a whole group as one part (type PCBA): one row with key \"@grp:<group id>\" (qty = copies of the group), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
+         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. kits (old name pcba also accepted): {mark: [group], unmark: [group], kind: category} (group name or group id; stored by id so a renamed group keeps the mark; kind = a kit category from the parts library, default PCBA / 组件 / 模组, editable in the BOM window; marking again with another kind changes it) = treat a whole group as one part (a kit): one row with key \"@grp:<group id>\" (qty = copies of the group, remark = category), its parts are no longer listed, drawings treat it as purchased; give it a part number like any row (set pn / link via parts_lib). Returns the updated table and what changed.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"},
             "set": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "column": {"type": "string"}, "value": {}}, "required": ["part", "column"]}},
@@ -206,7 +206,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "add_rows": {"type": "array", "items": {"type": "object"}}, "remove_rows": {"type": "array", "items": {"type": "string"}},
             "defaults": {"type": "object"}, "template": {"type": "string"}, "project": {"type": "string"}, "project_name": {"type": "string"},
             "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"},
-            "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}}}}}},
+            "kits": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}}}},
         {"name": "assembly", "annotations": {"destructiveHint": true},
          "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps) / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
          "inputSchema": {"type": "object", "properties": {
@@ -1733,19 +1733,32 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             many => Err(format!("{q:?} names {} groups - use the id: {}", many.len(), many.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(", "))),
         }
     };
-    for q in a["pcba"]["mark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+    // 组件(老参数名 pcba 照样认); kind = 类别(零件库 kit_kinds 里的名字, 默认 PCBA)
+    let kits_arg = if a["kits"].is_object() { &a["kits"] } else { &a["pcba"] };
+    let kind = kits_arg["kind"].as_str().map(str::trim).filter(|k| !k.is_empty());
+    if let Some(k) = kind {
+        let lib = pla_ui::parts_lib::load_in(&pla_ui::parts_lib::dir());
+        if lib.kit_kind(k).is_none() {
+            return Err(format!("unknown kit category {k:?} (categories: {})", lib.kit_kinds.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    for q in kits_arg["mark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
         let (id, name) = resolve(q)?;
         if !st.edits.pcba.contains(&id) {
             st.edits.pcba.push(id.clone());
         }
         st.edits.pcba_names.insert(id.clone(), name.clone());
-        log.push(format!("PCBA group {name} (row {})", pla_ui::bom_table::group_key(&id)));
+        if let Some(k) = kind {
+            st.edits.kit_kind.insert(id.clone(), k.to_string());
+        }
+        log.push(format!("kit {name} = {} (row {})", st.edits.kind_of(&id), pla_ui::bom_table::group_key(&id)));
     }
-    for q in a["pcba"]["unmark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+    for q in kits_arg["unmark"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
         let id = resolve(q).map(|g| g.0).unwrap_or_else(|_| q.to_string());
         st.edits.pcba.retain(|x| *x != id && x != q);
         st.edits.pcba_names.remove(&id);
-        log.push(format!("{q} no longer a PCBA group"));
+        st.edits.kit_kind.remove(&id);
+        log.push(format!("{q} no longer a kit"));
     }
     // 供应商自有列也能当列名用(填表面处理 / 颜色 …)
     let extra: Vec<pla_ui::bom_table::Col> = st.suppliers.list.iter().flat_map(|s| s.extra.clone()).collect();

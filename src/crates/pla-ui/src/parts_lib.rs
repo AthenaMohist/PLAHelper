@@ -388,12 +388,45 @@ pub fn import_csv(lib: &mut Library, text: &str, headers: &[(String, String)]) -
     rep
 }
 
+/// 组件类别(用户 2026-12-20: 标记的组 = 组件, 每条选类别 PCBA / 组件 / 模组, 类别可增删改)。
+/// 整组一行、组里零件不单列、出图当外购; 类别决定备注列文字和存入零件库时的分类 / 料号类型。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct KitKind {
+    pub name: String,
+    /// 存入零件库时的分类码(空 = PCBA 分类)。
+    #[serde(default)]
+    pub category: String,
+    /// 新式料号的类型字母(E / C / A …; 空 = 按分类定, 见 pn_class)。
+    #[serde(default)]
+    pub pn_type: String,
+}
+
+/// 老标记(没选过类别)算这个类别。
+pub const KIT_DEFAULT: &str = "PCBA";
+
+pub fn default_kit_kinds() -> Vec<KitKind> {
+    vec![
+        KitKind { name: "PCBA".into(), category: String::new(), pn_type: "E".into() },
+        KitKind { name: "组件".into(), category: "007".into(), pn_type: "C".into() },
+        KitKind { name: "模组".into(), category: String::new(), pn_type: "A".into() },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Library {
     #[serde(default)]
     pub pn_rule: PnRule,
     #[serde(default)]
     pub entries: Vec<Entry>,
+    /// 组件类别表(所有文档共用)。
+    #[serde(default = "default_kit_kinds")]
+    pub kit_kinds: Vec<KitKind>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Library { pn_rule: PnRule::default(), entries: Vec::new(), kit_kinds: default_kit_kinds() }
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -470,6 +503,22 @@ pub fn today() -> String {
 }
 
 impl Library {
+    pub fn kit_kind(&self, name: &str) -> Option<&KitKind> {
+        self.kit_kinds.iter().find(|k| k.name == name)
+    }
+
+    /// 某类别组件存入库时的 (分类码, 料号): 分类空 = PCBA 分类; 类型字母有值且新式项目 → 按字母给号。
+    pub fn kit_pn(&self, ctx: &PnCtx, kind: &str) -> (String, String) {
+        let k = self.kit_kind(kind);
+        let cat = k.map(|k| k.category.trim()).filter(|c| !c.is_empty()).map(str::to_string).unwrap_or_else(|| self.pn_rule.pcba_code());
+        let p = if ctx.project.trim().is_empty() { self.pn_rule.prefix.trim() } else { ctx.project.trim() };
+        let pn = match k.and_then(|k| k.pn_type.trim().chars().next()) {
+            Some(t) if is_typed_project(p) => self.auto_pn_typed(ctx, t.to_ascii_uppercase()),
+            _ => self.auto_pn(ctx, &cat),
+        };
+        (cat, pn)
+    }
+
     /// 按 key 找(料号; 没料号的条目 = `sku:<供应商>:<供应商料号>`, 见 Entry::key)。
     pub fn find(&self, pn: &str) -> Option<&Entry> {
         if pn.is_empty() {
@@ -954,6 +1003,23 @@ mod tests {
         assert_eq!(lib.auto_pn(&jig, "001"), "MLX40900-J-1020");
         assert_eq!(lib.ctx_of("MLX40900-P-3002").series, 3);
         assert!(duplicates(["A", "B", "A", ""]).contains("A") && duplicates(["A", "B"]).is_empty());
+    }
+
+    #[test]
+    fn kit_kinds_pick_category_and_type() {
+        let lib = Library::default();
+        assert_eq!(lib.kit_kinds.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["PCBA", "组件", "模组"]);
+        let ctx = PnCtx { project: "MLX40900".into(), series: 2, ..Default::default() };
+        assert_eq!(lib.kit_pn(&ctx, "PCBA"), ("010".to_string(), "MLX40900-E-2001".to_string()));
+        assert_eq!(lib.kit_pn(&ctx, "组件"), ("007".to_string(), "MLX40900-C-0001".to_string()));
+        assert_eq!(lib.kit_pn(&ctx, "模组"), ("010".to_string(), "MLX40900-A-2001".to_string()));
+        // 删掉的 / 不认识的类别 → PCBA 分类
+        assert_eq!(lib.kit_pn(&ctx, "旧类别").0, "010");
+        // 老式项目编号: 按分类给号
+        assert_eq!(lib.kit_pn(&PnCtx { project: "904".into(), ..Default::default() }, "组件").1, "904007001");
+        // 老 library.json 没有 kit_kinds → 默认三个
+        let old: Library = serde_json::from_str(r#"{"entries": []}"#).unwrap();
+        assert_eq!(old.kit_kinds.len(), 3);
     }
 
     #[test]
