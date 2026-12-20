@@ -31,8 +31,11 @@ impl DocState {
         let list = bom_table::list_in(&dir);
         let name = if !edits.template.is_empty() && list.contains(&edits.template) { edits.template.clone() } else { list.first().cloned().unwrap_or_default() };
         let mut tpl = if name.is_empty() { bom_table::builtin() } else { bom_table::load_in(&dir, &name).unwrap_or_else(|_| bom_table::builtin()) };
-        let lib = parts_lib::load_in(&parts_lib::dir());
-        // 类型列的候选 = 零件库分类表(同 pla-ui)
+        let mut lib = parts_lib::load_in(&parts_lib::dir());
+        // 单选列的候选以零件库为准(同 pla-ui): 模板里有、库里还没有的先收进库
+        if bom_table::import_template_choices(&tpl, &mut lib) {
+            let _ = parts_lib::save_in(&parts_lib::dir(), &lib);
+        }
         bom_table::sync_lib_options(&mut tpl, &lib);
         DocState {
             key: key.to_string(),
@@ -643,6 +646,24 @@ mod tests {
         assert_eq!(t2.columns[ci("type")].default.as_deref(), Some("通用标品"));
         assert_eq!(bom_table::type_code(&lib, "其他标品").as_deref(), Some("011"));
         assert_eq!(lib.pn_rule.add_category("新类").unwrap(), "014");
+        // 单选候选以零件库为准: 模板的先收进库, 之后库改了模板跟着; 改名 → 库里存的值跟着改, 文档里的旧值显示成新值
+        let mut t3 = t.clone();
+        t3.columns[ci("origin")].options = vec!["自制".into(), "代工".into(), "采购".into()];
+        t3.columns[ci("ManufactureMethod")].options = vec!["CNC".into(), "钣金".into()];
+        assert!(bom_table::import_template_choices(&t3, &mut lib));
+        assert!(!bom_table::import_template_choices(&t3, &mut lib));
+        lib.set_choices("origin", vec!["自制".into(), "外协".into(), "采购".into()], &[("代工".into(), "外协".into())]).unwrap();
+        assert!(lib.set_choices("origin", vec!["a".into(), "a".into()], &[]).is_err());
+        lib.set_choices("ManufactureMethod", vec!["CNC".into(), "钣金加工".into(), "3D 打印".into()], &[("钣金".into(), "钣金加工".into())]).unwrap();
+        assert!(bom_table::sync_lib_options(&mut t3, &lib));
+        assert_eq!(t3.columns[ci("origin")].options, vec!["自制", "外协", "采购"]);
+        let en = lib.find("P1").unwrap();
+        assert_eq!(en.fields["origin"], "外协");
+        assert!(en.suppliers.iter().any(|s| s.process == "钣金加工"));
+        // 文档(BOM 配置)里存的旧加工方式 "钣金" → 显示 "钣金加工", 价格照样取到
+        let r = bom_table::build_tree(&scan, &t3, &e, &lib, e.config()).0.into_iter().find(|r| r.key == "k").unwrap();
+        assert_eq!(r.cells[ci("ManufactureMethod")], "钣金加工");
+        assert_eq!(r.cells[ci("origin")], "外协");
     }
 
     #[test]

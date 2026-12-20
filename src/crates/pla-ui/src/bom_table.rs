@@ -59,10 +59,37 @@ impl Template {
     }
 }
 
-/// 类型列的候选 = 零件库的分类表(按码排序)。改了返回 true(调用方把模板写回文件, 两边保持一模一样)。
+/// 模板里有候选、零件库还没有这一列的候选 → 收进零件库(第一次; 之后以零件库为准)。收了返回 true(调用方存零件库)。
+pub fn import_template_choices(t: &Template, lib: &mut crate::parts_lib::Library) -> bool {
+    let mut changed = false;
+    for c in t.columns.iter().filter(|c| c.role != ROLE_TYPE && c.formula.is_none() && !c.options.is_empty()) {
+        if !lib.choices.contains_key(&c.id) {
+            lib.choices.insert(c.id.clone(), c.options.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 单选列的候选都以零件库为准(用户 2026-12-21): 类型列 = 分类表(按码排序), 其它 = 零件库 choices 里这一列的。
+/// 默认值跟着改名走。改了返回 true(调用方把模板写回文件, 两边保持一模一样)。
 pub fn sync_lib_options(t: &mut Template, lib: &crate::parts_lib::Library) -> bool {
     let names: Vec<String> = lib.pn_rule.categories.values().cloned().collect();
     let mut changed = false;
+    for c in t.columns.iter_mut().filter(|c| c.role != ROLE_TYPE) {
+        let Some(list) = lib.choices.get(&c.id) else { continue };
+        if &c.options != list {
+            c.options = list.clone();
+            changed = true;
+        }
+        if let Some(d) = c.default.clone() {
+            let n = lib.choice_value(&c.id, &d);
+            if n != d {
+                c.default = Some(n);
+                changed = true;
+            }
+        }
+    }
     for c in t.columns.iter_mut().filter(|c| c.role == ROLE_TYPE) {
         if c.options != names {
             c.options = names.clone();
@@ -1311,7 +1338,14 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
                 }
             };
             // 类型列: 统一显示成零件库的分类名(码 / 早先的 OYM 类型名都换过来)
-            let v = if c.role == ROLE_TYPE && c.formula.is_none() { type_name(lib, &v) } else { v };
+            let v = if c.role == ROLE_TYPE && c.formula.is_none() {
+                type_name(lib, &v)
+            } else if c.formula.is_none() && lib.choices.contains_key(&c.id) {
+                // 单选列: 改过名的旧值显示成新值
+                lib.choice_value(&c.id, &v)
+            } else {
+                v
+            };
             vals.insert(c.id.clone(), v);
         }
     }

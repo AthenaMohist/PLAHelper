@@ -216,6 +216,10 @@ struct PlaApp {
     lib_writeback_plan: Option<Vec<(bool, String, String, Vec<(String, String, String, String)>)>>,
     /// 零件库「类型」编辑页(用户 2026-12-21): (码, 名字, 删掉) + 新类型输入框。
     lib_types: Option<(Vec<(String, String, bool)>, String)>,
+    /// 候选值页当前看的列("" = 类型)和它的编辑行 (原值, 现值, 删掉) + 新值输入框。
+    lib_choice_tab: String,
+    lib_choice_rows: Vec<(String, String, bool)>,
+    lib_choice_new: String,
     bom_cell_buf: std::collections::HashMap<String, String>,
     /// BOM 多选(行 key)/ 上次点的行号(Shift 连选)/ 批量改的列 id 与值(用户 2026-12-15: BOM 里不能批量改)。
     bom_sel: std::collections::BTreeSet<String>,
@@ -2770,6 +2774,9 @@ impl PlaApp {
             lib_suggest_plan: None,
             lib_writeback_plan: None,
             lib_types: None,
+            lib_choice_tab: String::new(),
+            lib_choice_rows: Vec::new(),
+            lib_choice_new: String::new(),
             bom_cell_buf: Default::default(),
             bom_sel: Default::default(),
             save_ask: None,
@@ -4882,6 +4889,29 @@ impl PlaApp {
     /// 零件库是所有文档共用的: 写回后用到这个料号的文档都跟着变。
     /// 零件库「类型」编辑页: 改名(旧名记下, 文档里的旧值照样认)/ 新加 / 删掉没有零件用到的。保存后 BOM 模板的类型候选跟着写成一样。
     fn lib_types_ui(&mut self, ui: &mut egui::Ui) {
+        // ---- 列: 类型 + 零件库里有候选的各列 ----
+        let header_of = |id: &str| self.bom_tpl.columns.iter().find(|c| c.id == id).map(|c| c.header.clone()).unwrap_or_else(|| id.to_string());
+        let tabs: Vec<(String, String)> = std::iter::once((String::new(), tr("类型", "Type").to_string())).chain(self.lib.choices.keys().map(|k| (k.clone(), header_of(k)))).collect();
+        let mut pick: Option<String> = None;
+        ui.horizontal(|ui| {
+            for (id, h) in &tabs {
+                if ui.selectable_label(self.lib_choice_tab == *id, h).clicked() && self.lib_choice_tab != *id {
+                    pick = Some(id.clone());
+                }
+            }
+            if ui.button(tr("关闭", "Close")).clicked() {
+                self.lib_types = None;
+            }
+        });
+        if let Some(id) = pick {
+            self.lib_choice_rows = self.lib.choices.get(&id).map(|l| l.iter().map(|v| (v.clone(), v.clone(), false)).collect()).unwrap_or_default();
+            self.lib_choice_new.clear();
+            self.lib_choice_tab = id;
+        }
+        if !self.lib_choice_tab.is_empty() {
+            self.lib_choice_ui(ui);
+            return;
+        }
         let Some((rows, new_name)) = self.lib_types.as_mut() else { return };
         let mut used: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for e in &self.lib.entries {
@@ -4960,6 +4990,77 @@ impl PlaApp {
             }
             Some(false) => self.lib_types = None,
             None => {}
+        }
+    }
+
+    /// 候选值页的一列(来源 / 加工方式 …): 改名(零件库里存的值跟着改, 文档里的旧值照样认)/ 新加 / 删掉 / 调顺序。
+    fn lib_choice_ui(&mut self, ui: &mut egui::Ui) {
+        let col = self.lib_choice_tab.clone();
+        // 零件库里用到几次: 零件字段; 加工方式列再算报价上标的
+        let is_process = self.bom_tpl.columns.iter().any(|c| c.id == col && c.role == pla_ui::bom_table::ROLE_PROCESS);
+        let mut used: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for e in &self.lib.entries {
+            if let Some(v) = e.fields.get(&col) {
+                *used.entry(v.trim().to_string()).or_default() += 1;
+            }
+            for s in e.suppliers.iter().filter(|s| is_process && !s.process.trim().is_empty()) {
+                *used.entry(s.process.trim().to_string()).or_default() += 1;
+            }
+        }
+        ui.label(egui::RichText::new(tr("改名后零件库里存的值(零件字段 / 报价的加工方式)跟着改, 文档里存的旧值照样认、显示成新值。", "After a rename, values stored in the library (part fields / quote processes) follow; old values stored in documents are still recognised and shown with the new name.")).color(COL_MUTED).size(11.0));
+        let mut mv: Option<(usize, usize)> = None;
+        egui::ScrollArea::vertical().id_salt("lib-choice").max_height(ui.available_height() - 60.0).show(ui, |ui| {
+            egui::Grid::new("lib-choice-g").num_columns(4).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in [tr("候选值", "Option"), tr("零件库里用到", "Used in library"), "", ""] {
+                    ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.0));
+                }
+                ui.end_row();
+                let n = self.lib_choice_rows.len();
+                for (i, (orig, cur, del)) in self.lib_choice_rows.iter_mut().enumerate() {
+                    ui.add_enabled(!*del, egui::TextEdit::singleline(cur).desired_width(220.0));
+                    ui.label(used.get(orig.trim()).copied().unwrap_or(0).to_string());
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("▲").small()).clicked() {
+                            mv = Some((i, i - 1));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("▼").small()).clicked() {
+                            mv = Some((i, i + 1));
+                        }
+                    });
+                    ui.checkbox(del, tr("删掉", "Delete"));
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some((a, b)) = mv {
+            self.lib_choice_rows.swap(a, b);
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.lib_choice_new).hint_text(tr("新候选值", "New option")).desired_width(220.0));
+            if ui.add_enabled(!self.lib_choice_new.trim().is_empty(), egui::Button::new(tr("＋ 新加", "+ Add"))).clicked() {
+                let v = std::mem::take(&mut self.lib_choice_new).trim().to_string();
+                self.lib_choice_rows.push((String::new(), v, false));
+            }
+        });
+        let mut save = false;
+        ui.horizontal(|ui| {
+            save = ui.button(egui::RichText::new(tr("保存", "Save")).strong()).clicked();
+            if ui.button(tr("还原", "Revert")).clicked() {
+                self.lib_choice_rows = self.lib.choices.get(&col).map(|l| l.iter().map(|v| (v.clone(), v.clone(), false)).collect()).unwrap_or_default();
+            }
+        });
+        if save {
+            let list: Vec<String> = self.lib_choice_rows.iter().filter(|r| !r.2).map(|r| r.1.trim().to_string()).collect();
+            let renames: Vec<(String, String)> = self.lib_choice_rows.iter().filter(|r| !r.2 && !r.0.is_empty() && r.0 != r.1).map(|r| (r.0.clone(), r.1.clone())).collect();
+            match self.lib.set_choices(&col, list, &renames) {
+                Ok(()) => {
+                    self.lib_save();
+                    self.lib_choice_rows = self.lib.choices.get(&col).map(|l| l.iter().map(|v| (v.clone(), v.clone(), false)).collect()).unwrap_or_default();
+                    self.bom_cell_buf.clear();
+                    self.notice = Some((false, tr("候选值已保存; BOM 模板跟着更新", "Options saved; the BOM template follows").to_string()));
+                }
+                Err(e) => self.notice = Some((true, e)),
+            }
         }
     }
 
@@ -5247,7 +5348,8 @@ impl PlaApp {
                 self.lib_edit_orig = None;
                 self.lib_edit_aliases.clear();
             }
-            if ui.button(tr("类型…", "Types…")).on_hover_text(tr("零件类型表(料号中间的类型码 + 名字): 改名 / 新加 / 删掉没用到的。BOM 模板的「类型」列候选和它一模一样", "The part type table (type code in the part number + name): rename / add / delete unused ones. The BOM template's Type column options are exactly this list")).clicked() {
+            if ui.button(tr("候选值…", "Options…")).on_hover_text(tr("BOM 里所有单选列的候选都在这里维护(类型 / 来源 / 加工方式 …), BOM 模板跟着写成一样; 类型 = 料号中间的类型码 + 名字", "Options of every single-choice BOM column live here (type / origin / process …); BOM templates follow. Type = the type code in the part number + name")).clicked() {
+                self.lib_choice_tab.clear();
                 self.lib_types = Some((self.lib.pn_rule.categories.iter().map(|(k, v)| (k.clone(), v.clone(), false)).collect(), String::new()));
             }
             if ui.button(tr("按类型整理…", "Sort by type…")).on_hover_text(tr("按名称 / 型号猜类型, 列出与当前类型码不同的条目, 确认后重新编号(旧号保留)", "Guess each entry's type from name / model, list the ones whose type code differs, renumber after you confirm (old numbers are kept)")).clicked() {
@@ -8280,6 +8382,10 @@ impl PlaApp {
                 self.lib_tick();
                 // 类型列的候选 = 零件库的分类表(用户 2026-12-21: 同一个字段)
                 // 零件库是唯一来源: 分类改了 → 模板文件里的类型候选也写成一样的
+                // 单选列的候选以零件库为准: 模板里有、库里还没有的先收进库(第一次)
+                if pla_ui::bom_table::import_template_choices(&self.bom_tpl, &mut self.lib) {
+                    self.lib_save();
+                }
                 if pla_ui::bom_table::sync_lib_options(&mut self.bom_tpl, &self.lib) && !self.bom_tpl_name.is_empty() {
                     let dir = pla_ui::bom_table::dir();
                     if pla_ui::bom_table::path_in(&dir, &self.bom_tpl_name).exists() && pla_ui::bom_table::write_in(&dir, &self.bom_tpl_name, &self.bom_tpl).is_ok() {

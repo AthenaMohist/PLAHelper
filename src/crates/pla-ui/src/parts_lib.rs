@@ -503,11 +503,60 @@ pub struct Library {
     /// 组件类别表(所有文档共用)。
     #[serde(default = "default_kit_kinds")]
     pub kit_kinds: Vec<KitKind>,
+    /// 单选列的候选(用户 2026-12-21: 候选以零件库为准, BOM 不再从模板读): BOM 列 id → 候选值。
+    /// 类型列不在这里(= 分类表 pn_rule.categories)。模板里有、这里还没有的第一次自动收进来。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub choices: BTreeMap<String, Vec<String>>,
+    /// 候选改过名: 列 id → 旧值 → 新值(文档里存的旧值照样认、显示成新值)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub choices_renamed: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for Library {
     fn default() -> Self {
-        Library { pn_rule: PnRule::default(), entries: Vec::new(), kit_kinds: default_kit_kinds() }
+        Library { pn_rule: PnRule::default(), entries: Vec::new(), kit_kinds: default_kit_kinds(), choices: BTreeMap::new(), choices_renamed: BTreeMap::new() }
+    }
+}
+
+impl Library {
+    /// 单选列的一个值 → 现在的写法(改过名的旧值换成新值; 别的原样)。
+    pub fn choice_value(&self, col: &str, v: &str) -> String {
+        let mut cur = v.trim().to_string();
+        // 连着改过几次名也跟到底(防环: 最多跟 8 次)
+        for _ in 0..8 {
+            match self.choices_renamed.get(col).and_then(|m| m.get(&cur)) {
+                Some(n) if *n != cur => cur = n.clone(),
+                _ => break,
+            }
+        }
+        cur
+    }
+
+    /// 改一列的候选表(新表 + 改名 [(旧, 新)])。改名会跟着改零件库里存的值(条目字段 / 报价的加工方式)并记进 choices_renamed。
+    pub fn set_choices(&mut self, col: &str, list: Vec<String>, renames: &[(String, String)]) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let list: Vec<String> = list.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        for v in &list {
+            if !seen.insert(v.clone()) {
+                return Err(pla_bridge::t!("候选「{v}」重复了", "Option {v} appears twice"));
+            }
+        }
+        for (old, new) in renames.iter().filter(|(o, n)| o.trim() != n.trim() && !n.trim().is_empty()) {
+            let (old, new) = (old.trim(), new.trim());
+            let m = self.choices_renamed.entry(col.to_string()).or_default();
+            m.remove(new);
+            m.insert(old.to_string(), new.to_string());
+            for e in self.entries.iter_mut() {
+                if e.fields.get(col).is_some_and(|x| x.trim() == old) {
+                    e.fields.insert(col.to_string(), new.to_string());
+                }
+                for s in e.suppliers.iter_mut().filter(|s| s.process.trim() == old) {
+                    s.process = new.to_string();
+                }
+            }
+        }
+        self.choices.insert(col.to_string(), list);
+        Ok(())
     }
 }
 
