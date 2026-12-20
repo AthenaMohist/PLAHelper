@@ -364,7 +364,7 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
     };
     let mut en = parts_lib::Entry { pn, name: get("name"), category: category.into(), ..Default::default() };
     // 类型进 category、加工方式是每个 BOM 配置自己的(报价上注明), 都不当条目字段存
-    for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && c.id != "pn" && c.id != "unit_price" && c.role != bom_table::ROLE_TYPE && c.role != bom_table::ROLE_PROCESS) {
+    for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && c.id != "pn" && c.id != "unit_price" && c.role != bom_table::ROLE_TYPE && c.role != bom_table::ROLE_PROCESS && c.role != bom_table::ROLE_SUPPLIER) {
         let v = get(&c.id);
         if !v.trim().is_empty() {
             en.fields.insert(c.id.clone(), v);
@@ -372,7 +372,9 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
     }
     let price = get("unit_price");
     let has_price = price.trim().parse::<f64>().is_ok_and(|p| p != 0.0);
-    let sup = suggest_supplier(lib, category).unwrap_or_default();
+    // 供应商: BOM 里填了就用它, 否则推荐同类型最常用的
+    let picked_sup = tpl.role_col(bom_table::ROLE_SUPPLIER).map(|(i, _)| row.cells[i].trim().to_string()).unwrap_or_default();
+    let sup = if picked_sup.is_empty() { suggest_supplier(lib, category).unwrap_or_default() } else { picked_sup };
     if has_price || !sup.is_empty() {
         en.suppliers.push(parts_lib::Supplier { name: sup, price: if has_price { price } else { String::new() }, currency: "CNY".into(), date: parts_lib::today(), process: if has_price { process } else { String::new() }, ..Default::default() });
     }
@@ -405,9 +407,10 @@ pub fn lib_commit(lib: &mut Library, edits: &mut Edits, tpl: &Template, mut en: 
     // 进了库的去掉(字段 / 名称 / 料号 / 单价 / 类型); 本文档自己的(用途 / 套数)、加工方式(每个配置各自)、没进库的(如材料)留着
     let type_col = tpl.role_col(bom_table::ROLE_TYPE).map(|(_, c)| c.id.clone());
     let proc_col = tpl.role_col(bom_table::ROLE_PROCESS).map(|(_, c)| c.id.clone());
+    let sup_col = tpl.role_col(bom_table::ROLE_SUPPLIER).map(|(_, c)| c.id.clone());
     let en = lib.find(&pn).cloned().unwrap_or_default();
     if let Some(m) = edits.parts.get_mut(row_key) {
-        m.retain(|k, _| k == "usage" || k == "sets" || Some(k) == proc_col.as_ref() || !(en.fields.contains_key(k) || matches!(k.as_str(), "name" | "pn" | "unit_price") || Some(k) == type_col.as_ref()));
+        m.retain(|k, _| k == "usage" || k == "sets" || Some(k) == proc_col.as_ref() || !(en.fields.contains_key(k) || matches!(k.as_str(), "name" | "pn" | "unit_price") || Some(k) == type_col.as_ref() || Some(k) == sup_col.as_ref()));
         if m.is_empty() {
             edits.parts.remove(row_key);
         }
@@ -420,6 +423,7 @@ pub fn lib_commit(lib: &mut Library, edits: &mut Edits, tpl: &Template, mut en: 
 fn writeback_col(c: &bom_table::Col) -> bool {
     c.formula.is_none()
         && c.role != bom_table::ROLE_PROCESS
+        && c.role != bom_table::ROLE_SUPPLIER
         && !matches!(c.id.as_str(), "pn" | "usage" | "sets")
         && (c.id == "name" || c.id == "unit_price" || matches!(c.source.as_deref(), Some("field") | Some("name") | Some("material")))
 }
@@ -542,6 +546,10 @@ pub fn apply_cell_edit(lib: &mut Library, edits: &mut Edits, tpl: &Template, row
         value.to_string()
     };
     let manual = row_key.starts_with("manual:");
+    // 已链接行的供应商随报价走(单价取的那条), 在零件库里改
+    if col.role == bom_table::ROLE_SUPPLIER && !manual && edits.links.get(row_key).is_some_and(|pn| lib.find_any(pn).is_some()) {
+        return Err(pla_bridge::t!("已链接的零件, 供应商跟着报价走(单价取的那条): 请在零件库里改报价", "For a linked part the supplier follows the quote the price comes from: change the quote in the parts library"));
+    }
     if col.role == bom_table::ROLE_PROCESS && !manual {
         edits.set_config_cell(row_key, col_id, &value);
         return Ok(CellTarget::Config);
@@ -664,6 +672,51 @@ mod tests {
         let r = bom_table::build_tree(&scan, &t3, &e, &lib, e.config()).0.into_iter().find(|r| r.key == "k").unwrap();
         assert_eq!(r.cells[ci("ManufactureMethod")], "钣金加工");
         assert_eq!(r.cells[ci("origin")], "外协");
+    }
+
+    #[test]
+    fn supplier_column_follows_the_quote_and_the_library_list() {
+        let mut t = oym_tpl();
+        let f = bom_table::Col { id: "supplier".into(), header: "供应商".into(), source: Some("field".into()), formula: None, default: None, sum: false, options: Vec::new(), role: String::new() };
+        t.columns.push(f);
+        assert!(bom_table::assign_roles(&mut t));
+        let si = t.columns.len() - 1;
+        assert_eq!(t.columns[si].role, bom_table::ROLE_SUPPLIER);
+        let mut lib = Library::default();
+        let mut en = parts_lib::Entry { pn: "P1".into(), name: "Plate".into(), category: "001".into(), ..Default::default() };
+        en.suppliers.push(parts_lib::Supplier { name: "甲厂".into(), price: "50".into(), process: "CNC".into(), ..Default::default() });
+        en.suppliers.push(parts_lib::Supplier { name: "乙厂".into(), price: "20".into(), process: "3D 打印".into(), ..Default::default() });
+        en.suppliers.push(parts_lib::Supplier { name: "甲厂".into(), price: "".into(), process: "钣金".into(), ..Default::default() });
+        lib.upsert(en);
+        // 名单从报价里建(用得多的在前), 模板跟着
+        assert!(lib.ensure_supplier_choices());
+        assert_eq!(lib.supplier_list(), vec!["甲厂", "乙厂"]);
+        assert!(bom_table::sync_lib_options(&mut t, &lib));
+        assert_eq!(t.columns[si].options, vec!["甲厂", "乙厂"]);
+        let mut e = Edits::default();
+        e.links.insert("k".into(), "P1".into());
+        let scan = serde_json::json!({ "lines": [{ "key": "k", "name": "Solid", "qty": 1, "material": "", "path": "", "members": [{ "id": "s1", "name": "Solid", "path": [], "gpath": [] }] }] });
+        let row = |e: &Edits, lib: &Library| bom_table::build_tree(&scan, &t, e, lib, e.config()).0.into_iter().find(|r| r.key == "k").unwrap();
+        // 供应商随加工方式(= 单价取的那条报价)
+        assert_eq!(row(&e, &lib).cells[si], "甲厂");
+        e.add_config(None);
+        apply_cell_edit(&mut lib, &mut e, &t, "k", "ManufactureMethod", "3D 打印").unwrap();
+        assert_eq!(row(&e, &lib).cells[si], "乙厂");
+        // 已链接的行不能在 BOM 里改供应商
+        assert!(apply_cell_edit(&mut lib, &mut e, &t, "k", "supplier", "乙厂").is_err());
+        // 名单改名 → 报价上的供应商名跟着改
+        lib.set_choices(parts_lib::SUPPLIER_CHOICES, vec!["甲精密".into(), "乙厂".into()], &[("甲厂".into(), "甲精密".into())]).unwrap();
+        assert_eq!(lib.find("P1").unwrap().suppliers.iter().filter(|s| s.name == "甲精密").count(), 2);
+        // 没链接的行: 填的供应商存进零件库时成为报价的供应商
+        let mut e2 = Edits::default();
+        apply_cell_edit(&mut lib, &mut e2, &t, "k", "supplier", "乙厂").unwrap();
+        apply_cell_edit(&mut lib, &mut e2, &t, "k", "unit_price", "33").unwrap();
+        let r = row(&e2, &lib);
+        assert_eq!(r.cells[si], "乙厂");
+        let pn = lib_add_from_row(&mut lib, &mut e2, &t, &r, "Solid");
+        let en = lib.find(&pn).unwrap();
+        assert_eq!((en.suppliers[0].name.as_str(), en.suppliers[0].price.as_str()), ("乙厂", "33"));
+        assert!(!e2.parts.get("k").is_some_and(|m| m.contains_key("supplier")));
     }
 
     #[test]

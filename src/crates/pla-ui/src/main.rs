@@ -4691,9 +4691,9 @@ impl PlaApp {
         self.set_notice((false, t!("已存入零件库: {pn}", "Saved to the parts library: {pn}")));
     }
     /// 供应商下拉的候选: 零件库里出现过的 + 外发包的加工厂。
+    /// 供应商下拉的候选 = 零件库的供应商名单(候选值… → 供应商; 外发的按类别分的「供应商」是另一回事, 不混进来)。
     fn known_suppliers(&self) -> Vec<String> {
-        let extra: Vec<String> = self.suppliers.list.iter().map(|s| s.name.clone()).collect();
-        pla_ui::doc_jobs::known_suppliers(&self.lib, &extra)
+        self.lib.supplier_list()
     }
 
     /// 当前 BOM(激活的 BOM 配置, 和 BOM 面板看到的同一棵树)里还没链接零件库的行 (行, 模型里的名字)。
@@ -4891,7 +4891,9 @@ impl PlaApp {
     fn lib_types_ui(&mut self, ui: &mut egui::Ui) {
         // ---- 列: 类型 + 零件库里有候选的各列 ----
         let header_of = |id: &str| self.bom_tpl.columns.iter().find(|c| c.id == id).map(|c| c.header.clone()).unwrap_or_else(|| id.to_string());
-        let tabs: Vec<(String, String)> = std::iter::once((String::new(), tr("类型", "Type").to_string())).chain(self.lib.choices.keys().map(|k| (k.clone(), header_of(k)))).collect();
+        let tabs: Vec<(String, String)> = std::iter::once((String::new(), tr("类型", "Type").to_string()))
+            .chain(self.lib.choices.keys().map(|k| (k.clone(), if k == pla_ui::parts_lib::SUPPLIER_CHOICES { tr("供应商", "Supplier").to_string() } else { header_of(k) })))
+            .collect();
         let mut pick: Option<String> = None;
         ui.horizontal(|ui| {
             for (id, h) in &tabs {
@@ -4998,13 +5000,17 @@ impl PlaApp {
         let col = self.lib_choice_tab.clone();
         // 零件库里用到几次: 零件字段; 加工方式列再算报价上标的
         let is_process = self.bom_tpl.columns.iter().any(|c| c.id == col && c.role == pla_ui::bom_table::ROLE_PROCESS);
+        let is_sup = col == pla_ui::parts_lib::SUPPLIER_CHOICES;
         let mut used: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for e in &self.lib.entries {
-            if let Some(v) = e.fields.get(&col) {
+            if let Some(v) = e.fields.get(&col).filter(|_| !is_sup) {
                 *used.entry(v.trim().to_string()).or_default() += 1;
             }
-            for s in e.suppliers.iter().filter(|s| is_process && !s.process.trim().is_empty()) {
-                *used.entry(s.process.trim().to_string()).or_default() += 1;
+            for s in &e.suppliers {
+                let v = if is_sup { s.name.trim() } else if is_process { s.process.trim() } else { "" };
+                if !v.is_empty() {
+                    *used.entry(v.to_string()).or_default() += 1;
+                }
             }
         }
         ui.label(egui::RichText::new(tr("改名后零件库里存的值(零件字段 / 报价的加工方式)跟着改, 文档里存的旧值照样认、显示成新值。", "After a rename, values stored in the library (part fields / quote processes) follow; old values stored in documents are still recognised and shown with the new name.")).color(COL_MUTED).size(11.0));
@@ -13017,22 +13023,32 @@ fn leaf_icon(ui: &mut egui::Ui, w: f32, h: f32) -> egui::Response {
     resp
 }
 
-/// 供应商名: 下拉选已有的(▾), 也能直接打新名字(用户 2026-12-15: 供应商做成下拉框)。
+/// 供应商名: 从零件库的供应商名单里选(用户 2026-12-21: 名单在零件库「候选值… → 供应商」维护)。
+/// 不在名单里的老名字标红, 提示去名单里加或改选。
 fn supplier_pick(ui: &mut egui::Ui, id: impl std::hash::Hash, name: &mut String, known: &[String], w: f32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        ui.add(egui::TextEdit::singleline(name).desired_width(w).hint_text(tr("供应商", "Supplier")));
-        let _ = egui::ComboBox::from_id_salt(id).width(18.0).selected_text("").show_ui(ui, |ui| {
-            if known.is_empty() {
-                ui.label(egui::RichText::new(tr("(还没有供应商, 直接输入)", "(no suppliers yet, type one)")).color(COL_MUTED));
+    let unknown = !name.trim().is_empty() && !known.iter().any(|k| k == name.trim());
+    let shown = if name.trim().is_empty() {
+        egui::RichText::new(tr("(未定)", "(none)")).color(COL_MUTED)
+    } else if unknown {
+        egui::RichText::new(name.as_str()).color(egui::Color32::from_rgb(220, 80, 80))
+    } else {
+        egui::RichText::new(name.as_str())
+    };
+    let r = egui::ComboBox::from_id_salt(id).width(w).selected_text(shown).show_ui(ui, |ui| {
+        if ui.selectable_label(name.trim().is_empty(), tr("(未定)", "(none)")).clicked() {
+            name.clear();
+        }
+        for k in known {
+            if ui.selectable_label(name == k, k).clicked() {
+                *name = k.clone();
             }
-            for k in known {
-                if ui.selectable_label(name == k, k).clicked() {
-                    *name = k.clone();
-                }
-            }
-        });
+        }
+        ui.separator();
+        ui.label(egui::RichText::new(tr("名单在 零件库 → 候选值… → 供应商 里维护", "Maintain the list in Parts library → Options… → Supplier")).color(COL_MUTED).size(11.0));
     });
+    if unknown {
+        r.response.on_hover_text(tr("不在零件库的供应商名单里: 到 候选值… → 供应商 里加上, 或改选一家", "Not in the library's supplier list: add it under Options… → Supplier, or pick another"));
+    }
 }
 
 /// BOM 行右键菜单的「在视口里选中」(用户 2026-12-20): 零件 = 全部实例, 组件 = 组件里的全部零件; 虚拟组件不在模型里, 灰掉。

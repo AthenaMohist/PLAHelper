@@ -518,7 +518,33 @@ impl Default for Library {
     }
 }
 
+/// 零件库 choices 里供应商名单的键(BOM 供应商列不管列 id 叫什么都用它; 用户 2026-12-21: 供应商名单在零件库维护)。
+/// 和外发的「供应商」(suppliers.json, 按加工类别分的发包对象)是两回事, 不合并。
+pub const SUPPLIER_CHOICES: &str = "supplier";
+
 impl Library {
+    /// 还没有供应商名单 → 用报价里出现过的供应商名建一份(用得多的在前)。返回是否建了。
+    pub fn ensure_supplier_choices(&mut self) -> bool {
+        if self.choices.contains_key(SUPPLIER_CHOICES) {
+            return false;
+        }
+        let mut n: BTreeMap<String, usize> = BTreeMap::new();
+        for s in self.entries.iter().flat_map(|e| e.suppliers.iter()) {
+            if !s.name.trim().is_empty() {
+                *n.entry(s.name.trim().to_string()).or_default() += 1;
+            }
+        }
+        let mut v: Vec<(String, usize)> = n.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.choices.insert(SUPPLIER_CHOICES.into(), v.into_iter().map(|(k, _)| k).collect());
+        true
+    }
+
+    /// 供应商名单(零件库维护)。
+    pub fn supplier_list(&self) -> Vec<String> {
+        self.choices.get(SUPPLIER_CHOICES).cloned().unwrap_or_default()
+    }
+
     /// 单选列的一个值 → 现在的写法(改过名的旧值换成新值; 别的原样)。
     pub fn choice_value(&self, col: &str, v: &str) -> String {
         let mut cur = v.trim().to_string();
@@ -541,6 +567,7 @@ impl Library {
                 return Err(pla_bridge::t!("候选「{v}」重复了", "Option {v} appears twice"));
             }
         }
+        let is_sup = col == SUPPLIER_CHOICES;
         for (old, new) in renames.iter().filter(|(o, n)| o.trim() != n.trim() && !n.trim().is_empty()) {
             let (old, new) = (old.trim(), new.trim());
             let m = self.choices_renamed.entry(col.to_string()).or_default();
@@ -550,8 +577,14 @@ impl Library {
                 if e.fields.get(col).is_some_and(|x| x.trim() == old) {
                     e.fields.insert(col.to_string(), new.to_string());
                 }
-                for s in e.suppliers.iter_mut().filter(|s| s.process.trim() == old) {
-                    s.process = new.to_string();
+                for s in e.suppliers.iter_mut() {
+                    if is_sup {
+                        if s.name.trim() == old {
+                            s.name = new.to_string();
+                        }
+                    } else if s.process.trim() == old {
+                        s.process = new.to_string();
+                    }
                 }
             }
         }
@@ -577,6 +610,7 @@ pub fn load_in(dir: &Path) -> Library {
     }
     lib.pn_rule.ensure_pcba();
     lib.pn_rule.ensure_merged_types();
+    lib.ensure_supplier_choices();
     lib
 }
 
@@ -830,6 +864,19 @@ impl Entry {
         self.quote_for(process).map(|i| self.suppliers[i].price.trim().to_string())
     }
 
+    /// BOM「供应商」列: 单价取的那条报价的供应商; 还没报价 → 同加工方式的第一条(首选优先)的供应商。
+    pub fn supplier_for(&self, process: &str) -> Option<String> {
+        let p = process.trim();
+        let i = self.quote_for(process).or_else(|| {
+            if self.suppliers.get(self.preferred).is_some_and(|s| s.process.trim() == p) {
+                Some(self.preferred)
+            } else {
+                self.suppliers.iter().position(|s| s.process.trim() == p)
+            }
+        })?;
+        Some(self.suppliers[i].name.trim().to_string()).filter(|n| !n.is_empty())
+    }
+
     pub fn bom_fields(&self) -> BTreeMap<String, String> {
         let mut f = self.fields.clone();
         f.insert("pn".into(), self.pn.clone());
@@ -883,6 +930,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pla_parts_lib_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         save_in(&d, &lib).unwrap();
+        // 读的时候补上供应商名单(从报价里建)
+        lib.ensure_supplier_choices();
         assert_eq!(load_in(&d), lib);
         assert_eq!(today().len(), 10);
         let _ = std::fs::remove_dir_all(&d);

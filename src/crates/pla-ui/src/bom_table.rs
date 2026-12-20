@@ -42,8 +42,19 @@ pub struct Col {
 pub const ROLE_PART: &str = "part";
 pub const ROLE_TYPE: &str = "type";
 pub const ROLE_PROCESS: &str = "process";
+/// 供应商: 已链接的行 = 单价取的那条报价的供应商(只读, 在零件库里改); 没链接的行可填(存进零件库时成为报价的供应商)。
+pub const ROLE_SUPPLIER: &str = "supplier";
 /// 模板编辑器里可选的列角色。
-pub const ROLES: [&str; 4] = ["", ROLE_PART, ROLE_TYPE, ROLE_PROCESS];
+pub const ROLES: [&str; 5] = ["", ROLE_PART, ROLE_TYPE, ROLE_PROCESS, ROLE_SUPPLIER];
+
+/// 一列在零件库 choices 里的键: 供应商列 = 供应商名单, 其它 = 列 id。
+pub fn choice_key(c: &Col) -> &str {
+    if c.role == ROLE_SUPPLIER {
+        crate::parts_lib::SUPPLIER_CHOICES
+    } else {
+        &c.id
+    }
+}
 
 impl Col {
     /// 零件自身属性(来源 / 类型): 已链接的行改它 = 改零件库。
@@ -63,8 +74,8 @@ impl Template {
 pub fn import_template_choices(t: &Template, lib: &mut crate::parts_lib::Library) -> bool {
     let mut changed = false;
     for c in t.columns.iter().filter(|c| c.role != ROLE_TYPE && c.formula.is_none() && !c.options.is_empty()) {
-        if !lib.choices.contains_key(&c.id) {
-            lib.choices.insert(c.id.clone(), c.options.clone());
+        if !lib.choices.contains_key(choice_key(c)) {
+            lib.choices.insert(choice_key(c).to_string(), c.options.clone());
             changed = true;
         }
     }
@@ -77,13 +88,14 @@ pub fn sync_lib_options(t: &mut Template, lib: &crate::parts_lib::Library) -> bo
     let names: Vec<String> = lib.pn_rule.categories.values().cloned().collect();
     let mut changed = false;
     for c in t.columns.iter_mut().filter(|c| c.role != ROLE_TYPE) {
-        let Some(list) = lib.choices.get(&c.id) else { continue };
+        let key = choice_key(c).to_string();
+        let Some(list) = lib.choices.get(&key) else { continue };
         if &c.options != list {
             c.options = list.clone();
             changed = true;
         }
         if let Some(d) = c.default.clone() {
-            let n = lib.choice_value(&c.id, &d);
+            let n = lib.choice_value(&key, &d);
             if n != d {
                 c.default = Some(n);
                 changed = true;
@@ -223,11 +235,12 @@ pub fn load_in(dir: &Path, name: &str) -> Result<Template, String> {
 /// 老模板还没写列角色: 来源 → part, 类型 → type, 加工方式 → process(各认第一列; 已经有这个角色的列就不动)。改了返回 true。
 pub fn assign_roles(t: &mut Template) -> bool {
     let mut changed = false;
-    let rules: [(&str, fn(&Col) -> bool); 3] = [
+    let rules: [(&str, fn(&Col) -> bool); 4] = [
         (ROLE_PART, |c| c.id == "origin" || c.header == "来源"),
         (ROLE_TYPE, |c| c.id == "type" || c.header == "类型"),
         // 不认 id "process": 外发的"归哪家"已经用了这个字段 id(release::PROCESS_COL)
         (ROLE_PROCESS, |c| c.id == "ManufactureMethod" || c.header == "加工方式"),
+        (ROLE_SUPPLIER, |c| c.id == "supplier" || c.header == "供应商"),
     ];
     for (role, hit) in rules {
         if t.columns.iter().any(|c| c.role == role) {
@@ -1340,9 +1353,9 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
             // 类型列: 统一显示成零件库的分类名(码 / 早先的 OYM 类型名都换过来)
             let v = if c.role == ROLE_TYPE && c.formula.is_none() {
                 type_name(lib, &v)
-            } else if c.formula.is_none() && lib.choices.contains_key(&c.id) {
+            } else if c.formula.is_none() && lib.choices.contains_key(choice_key(c)) {
                 // 单选列: 改过名的旧值显示成新值
-                lib.choice_value(&c.id, &v)
+                lib.choice_value(choice_key(c), &v)
             } else {
                 v
             };
@@ -1380,6 +1393,13 @@ pub fn lib_values(lib: &crate::parts_lib::Library, t: &Template, en: &crate::par
         Some(p) => f.insert("unit_price".into(), p),
         None => f.remove("unit_price"),
     };
+    // 供应商 = 单价取的那条报价的供应商(随加工方式变)
+    if let Some((_, c)) = t.role_col(ROLE_SUPPLIER) {
+        match en.supplier_for(process) {
+            Some(n) => f.insert(c.id.clone(), n),
+            None => f.remove(&c.id),
+        };
+    }
     f
 }
 
