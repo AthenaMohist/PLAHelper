@@ -5107,6 +5107,8 @@ impl PlaApp {
                     || e.former.iter().any(|f| f.contains(&q))
                     || e.name.to_lowercase().contains(&q)
                     || e.fields.get("model").is_some_and(|m| m.to_lowercase().contains(&q))
+                    || e.category == q
+                    || self.lib.pn_rule.categories.get(&e.category).is_some_and(|c| c.to_lowercase().contains(&q))
             })
             .cloned()
             .collect();
@@ -5117,8 +5119,8 @@ impl PlaApp {
         let mut edit: Option<pla_ui::parts_lib::Entry> = None;
         let dups = self.lib.duplicate_pns();
         egui::ScrollArea::horizontal().id_salt("lib-h").show(ui, |ui| {
-            egui::Grid::new("lib-grid").striped(true).num_columns(8).spacing([10.0, 3.0]).show(ui, |ui| {
-                for h in [tr("料号", "Part no."), tr("供应商料号", "Supplier P/N"), tr("名称", "Name"), tr("型号", "Model"), tr("单价", "Price"), tr("供应商", "Suppliers"), tr("本文档", "This doc"), ""] {
+            egui::Grid::new("lib-grid").striped(true).num_columns(9).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in [tr("料号", "Part no."), tr("供应商料号", "Supplier P/N"), tr("名称", "Name"), tr("类型", "Type"), tr("型号", "Model"), tr("单价", "Price"), tr("供应商", "Suppliers"), tr("本文档", "This doc"), ""] {
                     ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.5));
                 }
                 ui.end_row();
@@ -5144,6 +5146,9 @@ impl PlaApp {
                     if ui.add(egui::Label::new(&e.name).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
                         edit = Some(e.clone());
                     }
+                    // 类型 = 料号分类(编码 + 名称)
+                    let cat_name = self.lib.pn_rule.categories.get(&e.category).cloned().unwrap_or_default();
+                    ui.label(egui::RichText::new(if e.category.is_empty() { "—".to_string() } else { cat_name.clone() }).size(11.5)).on_hover_text(if e.category.is_empty() { tr("还没有分类", "No category yet").to_string() } else { format!("{} {cat_name}", e.category) });
                     ui.label(e.fields.get("model").cloned().unwrap_or_default());
                     let s = e.suppliers.get(e.preferred).or_else(|| e.suppliers.first());
                     ui.label(s.map(|s| format!("{} {}", s.price, s.currency)).unwrap_or_default()).on_hover_text(s.map(|s| t!("{} · 记录于 {}", "{} · recorded {}", s.name, s.date)).unwrap_or_default());
@@ -8070,11 +8075,12 @@ impl PlaApp {
                     self.asm_ui(ui);
                     return;
                 }
-                // ---- 范围 + 操作 ----
+                // ---- 一行: 范围 + 重新扫描 | 模板 + 编辑 | 导出菜单(用户 2026-12-20: 面板太乱, 收成一行) ----
                 let mut rescan: Option<Option<String>> = None;
-                ui.horizontal(|ui| {
+                self.bom_template_tick();
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(tr("范围", "Scope")).color(COL_MUTED));
-                    egui::ComboBox::from_id_salt("bom-scope").width(160.0).selected_text(Self::bom_scope_label(&self.bom_scope)).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("bom-scope").width(140.0).selected_text(Self::bom_scope_label(&self.bom_scope)).show_ui(ui, |ui| {
                         if ui.selectable_label(self.bom_scope.is_none(), Self::bom_scope_label(&None)).clicked() {
                             rescan = Some(None);
                         }
@@ -8088,13 +8094,10 @@ impl PlaApp {
                     if ui.add_enabled(!self.bom_busy, egui::Button::new(tr("重新扫描", "Rescan"))).clicked() {
                         rescan = Some(self.bom_scope.clone());
                     }
-                });
-                // ---- 模板(JSON 文件: 切换 / 编辑, 保存即生效)+ 导出 ----
-                self.bom_template_tick();
-                ui.horizontal(|ui| {
+                    ui.separator();
                     ui.label(egui::RichText::new(tr("模板", "Template")).color(COL_MUTED));
                     let mut pick: Option<String> = None;
-                    egui::ComboBox::from_id_salt("bom-tpl").width(120.0).selected_text(self.bom_tpl_name.clone()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("bom-tpl").width(90.0).selected_text(self.bom_tpl_name.clone()).show_ui(ui, |ui| {
                         for n in &self.bom_tpl_list {
                             if ui.selectable_label(*n == self.bom_tpl_name, n).clicked() {
                                 pick = Some(n.clone());
@@ -8104,41 +8107,47 @@ impl PlaApp {
                     if let Some(n) = pick {
                         self.bom_tpl_select(n);
                     }
-                    if ui.small_button(tr("编辑模板", "Edit template")).on_hover_text(tr("用系统默认程序打开模板 JSON(列 / 默认值 / 公式); 保存后自动生效", "Open the template JSON (columns / defaults / formulas) in the default app; applies on save")).clicked() {
+                    if ui.small_button(tr("编辑", "Edit")).on_hover_text(tr("用系统默认程序打开模板 JSON(列 / 默认值 / 公式 / 候选值); 保存后自动生效", "Open the template JSON (columns / defaults / formulas / options) in the default app; applies on save")).clicked() {
                         let p = pla_ui::bom_table::path_in(&pla_ui::bom_table::dir(), &self.bom_tpl_name);
                         if let Err(e) = std::process::Command::new("cmd").args(["/C", "start", "", &p.display().to_string()]).spawn() {
                             self.set_notice((true, t!("打不开 {}: {e}", "Cannot open {}: {e}", p.display())));
                         }
                     }
+                    ui.separator();
+                    let have = matches!(self.bom_result, Some(Ok(_)));
+                    ui.add_enabled_ui(!self.bom_busy, |ui| {
+                        ui.menu_button(tr("导出…", "Export…"), |ui| {
+                            if ui.add_enabled(have, egui::Button::new(tr("导出 CSV", "Export CSV"))).clicked() {
+                                ui.close_menu();
+                                if let Some(Ok(v)) = self.bom_result.clone() {
+                                    let label = Self::bom_scope_label(&self.bom_result_scope);
+                                    match self.bom_export(&label, &v) {
+                                        Ok(p) => self.set_notice((false, t!("已导出 {}", "Exported {}", p.display()))),
+                                        Err(e) => self.set_notice((true, t!("导出失败: {e}", "Export failed: {e}"))),
+                                    }
+                                }
+                            }
+                            let tip = tr("对每个已存的配置各扫一次并各导出一份 CSV(不切换显示)", "Scan every saved configuration and export one CSV each (no display switching)");
+                            if ui.add_enabled(!configs.is_empty(), egui::Button::new(tr("每个模型配置各出一份", "One per model configuration"))).on_hover_text(tip).clicked() {
+                                ui.close_menu();
+                                let mut q: std::collections::VecDeque<String> = configs.iter().cloned().collect();
+                                if let Some(first) = q.pop_front() {
+                                    self.bom_batch = Some((q, Vec::new()));
+                                    self.bom_scan(Some(first));
+                                }
+                            }
+                            if ui.button(tr("打开文件夹", "Open folder")).clicked() {
+                                ui.close_menu();
+                                if let Err(e) = pla_ui::bom::STORE.open_dir(&self.doc_key) {
+                                    self.set_notice((true, e));
+                                }
+                            }
+                        });
+                    });
                 });
                 if let Some(e) = &self.bom_tpl_err {
                     ui.label(egui::RichText::new(t!("模板读取出错(仍用上一次的): {e}", "Template read error (still using the last good one): {e}")).size(11.0).color(COL_RED));
                 }
-                ui.horizontal(|ui| {
-                    let have = matches!(self.bom_result, Some(Ok(_)));
-                    if ui.add_enabled(have && !self.bom_busy, egui::Button::new(tr("导出 CSV", "Export CSV"))).clicked() {
-                        if let Some(Ok(v)) = self.bom_result.clone() {
-                            let label = Self::bom_scope_label(&self.bom_result_scope);
-                            match self.bom_export(&label, &v) {
-                                Ok(p) => self.set_notice((false, t!("已导出 {}", "Exported {}", p.display()))),
-                                Err(e) => self.set_notice((true, t!("导出失败: {e}", "Export failed: {e}"))),
-                            }
-                        }
-                    }
-                    let tip = tr("对每个已存的配置各扫一次并各导出一份 CSV(不切换显示)", "Scan every saved configuration and export one CSV each (no display switching)");
-                    if ui.add_enabled(!configs.is_empty() && !self.bom_busy, egui::Button::new(tr("每个配置各出一份", "One per configuration"))).on_hover_text(tip).clicked() {
-                        let mut q: std::collections::VecDeque<String> = configs.iter().cloned().collect();
-                        if let Some(first) = q.pop_front() {
-                            self.bom_batch = Some((q, Vec::new()));
-                            self.bom_scan(Some(first));
-                        }
-                    }
-                    if ui.button(tr("打开文件夹", "Open folder")).clicked() {
-                        if let Err(e) = pla_ui::bom::STORE.open_dir(&self.doc_key) {
-                            self.set_notice((true, e));
-                        }
-                    }
-                });
                 if let Some(s) = rescan {
                     self.bom_scope = s.clone();
                     self.bom_scan(s);
@@ -8147,28 +8156,74 @@ impl PlaApp {
                 let cols = self.bom_tpl.columns.clone();
                 let mut edits_changed = false;
                 let mut pending_rescan = false;
-                egui::CollapsingHeader::new(tr("本文档默认值(如套数)", "Document defaults (e.g. sets)")).id_salt("bom-defaults").show(ui, |ui| {
-                    egui::Grid::new("bom-defaults-grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
-                        for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none()) {
-                            ui.label(egui::RichText::new(&c.header).color(COL_MUTED));
-                            let cur = self.bom_edits.defaults.get(&c.id).cloned().or_else(|| c.default.clone()).unwrap_or_default();
-                            let key = format!("def|{}", c.id);
-                            let buf = self.bom_cell_buf.entry(key).or_insert_with(|| cur.clone());
-                            let te = ui.add(egui::TextEdit::singleline(buf).desired_width(90.0));
-                            if te.lost_focus() {
-                                let v = buf.trim().to_string();
-                                if v == c.default.clone().unwrap_or_default() || v.is_empty() {
-                                    self.bom_edits.defaults.remove(&c.id);
-                                } else {
-                                    self.bom_edits.defaults.insert(c.id.clone(), v);
-                                }
-                                edits_changed = true;
-                            } else if !te.has_focus() {
-                                *buf = cur;
+                // 用户 2026-12-20: 每项一个勾选框; 勾上 = 本文档改这一项的默认值(移到下面, 后面一个输入框); 没勾的挨着排, 省地方
+                let def_cols: Vec<&pla_ui::bom_table::Col> = cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none()).collect();
+                let n_set = def_cols.iter().filter(|c| self.bom_edits.defaults.contains_key(&c.id)).count();
+                egui::CollapsingHeader::new(t!("本文档默认值(已改 {n_set} 项)", "Document defaults ({n_set} changed)")).id_salt("bom-defaults").show(ui, |ui| {
+                    let mut toggled: Option<(String, bool)> = None;
+                    // 没勾的: 只有勾选框 + 列名, 自动换行
+                    ui.horizontal_wrapped(|ui| {
+                        for c in def_cols.iter().filter(|c| !self.bom_edits.defaults.contains_key(&c.id)) {
+                            let mut on = false;
+                            let tip = t!("模板默认: {}", "Template default: {}", c.default.clone().unwrap_or_default());
+                            if ui.checkbox(&mut on, &c.header).on_hover_text(tip).changed() {
+                                toggled = Some((c.id.clone(), true));
                             }
-                            ui.end_row();
                         }
                     });
+                    // 勾上的: 一行一个, 勾选框 + 列名 + 值
+                    let set: Vec<&&pla_ui::bom_table::Col> = def_cols.iter().filter(|c| self.bom_edits.defaults.contains_key(&c.id)).collect();
+                    if !set.is_empty() {
+                        ui.separator();
+                        egui::Grid::new("bom-defaults-grid").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+                            for c in set {
+                                let mut on = true;
+                                if ui.checkbox(&mut on, &c.header).on_hover_text(tr("取消勾选 = 回到模板默认值", "Untick = back to the template default")).changed() {
+                                    toggled = Some((c.id.clone(), false));
+                                }
+                                let cur = self.bom_edits.defaults.get(&c.id).cloned().unwrap_or_default();
+                                // 有候选的列(来源)= 单选
+                                if !c.options.is_empty() {
+                                    let mut v = cur.clone();
+                                    egui::ComboBox::from_id_salt(("bom-def-opt", c.id.as_str())).width(110.0).selected_text(v.clone()).show_ui(ui, |ui| {
+                                        for o in &c.options {
+                                            ui.selectable_value(&mut v, o.clone(), o);
+                                        }
+                                    });
+                                    if v != cur {
+                                        self.bom_edits.defaults.insert(c.id.clone(), v);
+                                        edits_changed = true;
+                                    }
+                                    ui.end_row();
+                                    continue;
+                                }
+                                let key = format!("def|{}", c.id);
+                                let buf = self.bom_cell_buf.entry(key).or_insert_with(|| cur.clone());
+                                let te = ui.add(egui::TextEdit::singleline(buf).desired_width(120.0).hint_text(c.default.clone().unwrap_or_default()));
+                                if te.lost_focus() {
+                                    let v = buf.trim().to_string();
+                                    if v != cur {
+                                        self.bom_edits.defaults.insert(c.id.clone(), v);
+                                        edits_changed = true;
+                                    }
+                                } else if !te.has_focus() {
+                                    *buf = cur;
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    if let Some((id, on)) = toggled {
+                        if on {
+                            // 先填模板默认值, 再改
+                            let d = def_cols.iter().find(|c| c.id == id).and_then(|c| c.default.clone()).unwrap_or_default();
+                            self.bom_edits.defaults.insert(id.clone(), d);
+                        } else {
+                            self.bom_edits.defaults.remove(&id);
+                        }
+                        self.bom_cell_buf.remove(&format!("def|{id}"));
+                        edits_changed = true;
+                    }
                 });
                 ui.add_space(4.0);
                 // ---- 结果(按模板; 可编辑格: 改了即覆盖并保存, 清空 = 恢复原值; 公式列只读) ----
@@ -8305,14 +8360,21 @@ impl PlaApp {
                                 } else {
                                     tr("拖行左边的四点手柄到组件名上 = 放到它下面; 拖到「放到最上层」= 根下; 多选后可新建组件; 右键 = 放回原处", "Drag a row's four-dot handle onto a kit name to put it under that kit; onto \"Top level\" for the root; group selected rows into a new kit; right-click = put back")
                                 };
-                                ui.label(egui::RichText::new(hint).size(11.0).color(COL_MUTED));
+                                // 所属模型配置(正常时一行内显示; 出问题在下一行红字)
+                                let mc_now = self.bom_edits.config_named(&act).map(|c| c.model_config.clone()).unwrap_or_default();
+                                if let Ok(s) = &mscope {
+                                    if mc_now.is_empty() || mc_now == *s {
+                                        ui.label(egui::RichText::new(t!("· 模型配置 {s}", "· model configuration {s}")).size(11.0).color(COL_MUTED));
+                                    }
+                                }
+                                ui.label(egui::RichText::new("(?)").size(11.0).color(COL_MUTED)).on_hover_text(hint);
                             });
                             // 可见性前提(用户 2026-12-20): BOM 配置只在它的模型配置下有意义
                             let mc = self.bom_edits.config_named(&act).map(|c| c.model_config.clone()).unwrap_or_default();
-                            ui.horizontal_wrapped(|ui| match (&mscope, act.is_empty()) {
-                                (Ok(s), _) if mc.is_empty() || mc == *s => {
-                                    ui.label(egui::RichText::new(t!("模型配置: {s}", "Model configuration: {s}")).size(11.0).color(COL_MUTED));
-                                }
+                            let ok_now = matches!(&mscope, Ok(s) if mc.is_empty() || mc == *s);
+                            let warn_err = mscope.is_err() && (!names.is_empty() || !act.is_empty());
+                            if !ok_now && (!mc.is_empty() || warn_err) { ui.horizontal_wrapped(|ui| match (&mscope, act.is_empty()) {
+                                (Ok(s), _) if mc.is_empty() || mc == *s => {}
                                 (_, false) if !mc.is_empty() => {
                                     ui.label(egui::RichText::new(t!("⚠ 这个 BOM 配置属于模型配置「{mc}」, 当前范围不是它: 层级 / 数量可能对不上, 不能编辑", "⚠ This BOM configuration belongs to model configuration {mc}, which is not the current scope: levels / quantities may not fit, editing is blocked")).color(COL_RED));
                                     if ui.small_button(t!("切到「{mc}」", "Switch to {mc}")).on_hover_text(tr("BOM 范围改成这个模型配置(按它存的可见零件扫, 不改 Plasticity 里的显示)", "Set the BOM scope to that model configuration (scans its saved visible parts; the display in Plasticity is not changed)")).clicked() {
@@ -8323,7 +8385,7 @@ impl PlaApp {
                                     ui.label(egui::RichText::new(format!("⚠ {e}")).color(COL_RED));
                                 }
                                 _ => {}
-                            });
+                            }); }
                             if let Some(e) = rename_err {
                                 // (link_search 还借着 self 的一个字段: 直接写提示字段)
                                 self.notice = Some((true, e));
@@ -8680,7 +8742,8 @@ impl PlaApp {
                                 ui.add_space(8.0);
                             }
                             ui.label(egui::RichText::new("🔍").color(COL_MUTED));
-                            ui.add(egui::TextEdit::singleline(&mut query).desired_width(260.0).hint_text(tr("搜索: 名称 / 料号 / 材料 / 组名 …(空格分开多个词)", "Search: name / part no. / material / group … (spaces = several words)")));
+                            ui.add(egui::TextEdit::singleline(&mut query).desired_width(220.0).hint_text(tr("搜索: 名称 / 料号 / 材料 / 组名", "Search: name / part no. / material / group")))
+                                .on_hover_text(tr("空格分开多个词 = 都要命中。勾选行号可多选(Shift 连选), 再批量改某一列", "Spaces = all words must match. Tick row numbers to select several (Shift for a range), then set a column for all"));
                             if !query.is_empty() {
                                 ui.label(egui::RichText::new(t!("{} / {} 行", "{} / {} rows", rows.len(), n_all)).color(if rows.is_empty() { COL_RED } else { COL_MUTED }));
                                 if ui.small_button(tr("清除", "Clear")).clicked() {
@@ -8767,8 +8830,6 @@ impl PlaApp {
                                     }
                                 });
                             });
-                        } else {
-                            ui.label(egui::RichText::new(tr("勾选行号可多选(Shift 连选), 再批量改某一列", "Tick row numbers to select several (Shift for a range), then set a column for all")).size(11.0).color(COL_MUTED));
                         }
                         let sel = &mut self.bom_sel;
                         let sel_anchor = &mut self.bom_sel_anchor;
@@ -8940,10 +9001,11 @@ impl PlaApp {
                         // 看不到滚动条 —— 原来横向条在几百行的表格最底下, 纵向是整个窗口滚)。冻结块与右边同步纵向滚动。
                         // 放置区: 拖到这里 = 放到最上层(根下)
                         let mut root_drop: Option<BomDrag> = None;
-                        if tree_mode {
-                            let dragging = egui::DragAndDrop::has_payload_of_type::<BomDrag>(ui.ctx());
+                        // 只在拖着行的时候出现(平时不占地方)
+                        let dragging = egui::DragAndDrop::has_payload_of_type::<BomDrag>(ui.ctx());
+                        if tree_mode && dragging {
                             let (_, p) = ui.dnd_drop_zone::<BomDrag, ()>(egui::Frame::none().inner_margin(egui::Margin::symmetric(6.0, 1.0)), |ui| {
-                                ui.label(egui::RichText::new(tr("⤒ 拖到这里 = 放到最上层", "⤒ Drop here = top level")).size(11.0).color(if dragging { COL_ACCENT } else { COL_MUTED }));
+                                ui.label(egui::RichText::new(tr("拖到这里 = 放到最上层", "Drop here = top level")).size(11.0).color(if dragging { COL_ACCENT } else { COL_MUTED }));
                             });
                             root_drop = p.map(|p| (*p).clone());
                         }
