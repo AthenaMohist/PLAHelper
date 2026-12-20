@@ -212,6 +212,8 @@ struct PlaApp {
     proj_edit: bool,
     /// 「链接建议料号」确认表: (勾选, 行 key, 模型里的名字, 建议的库 key)。
     lib_suggest_plan: Option<Vec<(bool, String, String, String)>>,
+    /// 「写回零件库」确认表: (勾选, 行 key, 料号, [(列 id, 列名, 库里的值, 本文档的值)])
+    lib_writeback_plan: Option<Vec<(bool, String, String, Vec<(String, String, String, String)>)>>,
     bom_cell_buf: std::collections::HashMap<String, String>,
     /// BOM 多选(行 key)/ 上次点的行号(Shift 连选)/ 批量改的列 id 与值(用户 2026-12-15: BOM 里不能批量改)。
     bom_sel: std::collections::BTreeSet<String>,
@@ -2764,6 +2766,7 @@ impl PlaApp {
             proj_pending: None,
             proj_edit: false,
             lib_suggest_plan: None,
+            lib_writeback_plan: None,
             bom_cell_buf: Default::default(),
             bom_sel: Default::default(),
             save_ask: None,
@@ -4683,16 +4686,37 @@ impl PlaApp {
         pla_ui::doc_jobs::known_suppliers(&self.lib, &extra)
     }
 
-    /// 当前 BOM 里还没链接零件库的行 (行, 模型里的名字)。
+    /// 当前 BOM(激活的 BOM 配置, 和 BOM 面板看到的同一棵树)里还没链接零件库的行 (行, 模型里的名字)。
+    /// 用户 2026-12-20: 原来按生产清单 build() 算, 代工的底层组件被拆成里面的零件(一堆 "Solid"), 和面板对不上。
+    /// 同一个零件挂在几个上级下只算一次; 虚拟组件只在 BOM 里, 不进库。
     fn lib_unlinked_rows(&self) -> Vec<(pla_ui::bom_table::Row, String)> {
         let Some(Ok(v)) = &self.bom_result else { return Vec::new() };
-        let (rows, _) = pla_ui::bom_table::build(v, &self.bom_tpl, &self.bom_edits, &self.lib);
+        let (rows, _) = pla_ui::bom_table::build_tree(v, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
         let names: std::collections::HashMap<String, String> =
             v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
-        rows.into_iter().filter(|r| r.link.is_none()).map(|r| {
-            let n = names.get(&r.key).cloned().unwrap_or_default();
-            (r, n)
-        }).collect()
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter()
+            .filter(|r| r.link.is_none() && !r.key.starts_with(pla_ui::bom_table::VKIT_PREFIX) && seen.insert(r.key.clone()))
+            .map(|r| {
+                let n = names.get(&r.key).cloned().unwrap_or_default();
+                (r, n)
+            })
+            .collect()
+    }
+
+    /// 当前 BOM 里已链接、且本文档改过库里字段(橙色覆盖)的行: (行 key, 料号, [(列 id, 列名, 库里的值, 本文档的值)])。
+    fn lib_pending_writeback(&self) -> Vec<(String, String, Vec<(String, String, String, String)>)> {
+        let Some(Ok(v)) = &self.bom_result else { return Vec::new() };
+        let (rows, _) = pla_ui::bom_table::build_tree(v, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
+        let mut seen = std::collections::HashSet::new();
+        rows.iter()
+            .filter(|r| r.link.is_some() && seen.insert(r.key.clone()))
+            .filter_map(|r| {
+                let pn = r.link.clone()?;
+                let d = pla_ui::doc_jobs::writeback_diff(&self.lib, &self.bom_tpl, r);
+                (!d.is_empty()).then(|| (r.key.clone(), pn, d))
+            })
+            .collect()
     }
 
     /// 扫描新零件: 每个没进库的 BOM 行一条建议(料号依次给, 互不重复)。
@@ -4851,6 +4875,99 @@ impl PlaApp {
         self.set_notice((false, t!("已存入零件库 {n} 个, 并链接到 BOM", "Saved {n} part(s) to the library and linked them in the BOM")));
     }
 
+    /// 「写回零件库」确认表(用户 2026-12-20): 每个料号列出要改的字段(库里 → 本文档), 勾选的写进库并去掉本文档的覆盖。
+    /// 零件库是所有文档共用的: 写回后用到这个料号的文档都跟着变。
+    fn lib_writeback_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(mut plan) = self.lib_writeback_plan.take() else { return };
+        ui.label(egui::RichText::new(t!("{} 个已链接的零件在本文档里改过属性(橙色格)", "{} linked part(s) have edited properties in this document (orange cells)", plan.len())).strong());
+        ui.label(egui::RichText::new(tr("写回后零件库更新, 本文档的覆盖去掉(格子变蓝)。零件库是共用的: 用到这些料号的其他文档也会跟着变。", "After writing back the library is updated and this document's overrides are removed (cells turn blue). The library is shared: other documents using these part numbers change too.")).color(COL_MUTED));
+        let (mut apply, mut cancel) = (false, false);
+        egui::ScrollArea::vertical().id_salt("lib-wb").max_height(460.0).show(ui, |ui| {
+            egui::Grid::new("lib-wb-g").striped(true).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in ["", tr("料号", "Part no."), tr("名称", "Name"), tr("改动(库里 → 本文档)", "Changes (library → this document)")] {
+                    ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.5));
+                }
+                ui.end_row();
+                for (on, _, pn, diff) in plan.iter_mut() {
+                    ui.checkbox(on, "");
+                    let e = self.lib.find_any(pn);
+                    ui.label(egui::RichText::new(e.map(|e| e.key()).unwrap_or(pn.clone())).color(COL_ACCENT));
+                    ui.label(e.map(|e| e.name.clone()).unwrap_or_default());
+                    ui.vertical(|ui| {
+                        for (_, h, old, new) in diff.iter() {
+                            let old = if old.is_empty() { tr("(空)", "(empty)").to_string() } else { old.clone() };
+                            let new = if new.is_empty() { tr("(空)", "(empty)").to_string() } else { new.clone() };
+                            ui.label(format!("{h}: {old} → {new}"));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        let n_on = plan.iter().filter(|p| p.0).count();
+        ui.horizontal(|ui| {
+            apply = ui.add_enabled(n_on > 0, egui::Button::new(egui::RichText::new(t!("写回勾选的 {n_on} 个", "Write back {n_on} ticked")).strong())).clicked();
+            cancel = ui.button(tr("取消", "Cancel")).clicked();
+        });
+        if cancel {
+            return;
+        }
+        if !apply {
+            self.lib_writeback_plan = Some(plan);
+            return;
+        }
+        let mut n = 0;
+        let mut errs = Vec::new();
+        for (_, key, pn, diff) in plan.into_iter().filter(|p| p.0) {
+            match pla_ui::doc_jobs::writeback_apply(&mut self.lib, &mut self.bom_edits, &self.bom_tpl, &key, &pn, &diff) {
+                Ok(_) => n += 1,
+                Err(e) => errs.push(e),
+            }
+        }
+        self.lib_save();
+        self.bom_edits_save();
+        self.bom_cell_buf.clear();
+        if errs.is_empty() {
+            self.set_notice((false, t!("已写回零件库 {n} 个零件", "Wrote {n} part(s) back to the library")));
+        } else {
+            self.set_notice((true, t!("写回 {n} 个; 失败: {}", "Wrote back {n}; failed: {}", errs.join("; "))));
+        }
+    }
+
+    /// BOM 面板的「零件库」批量按钮: 链接建议 / 存入新零件 / 写回改动 —— 都跳到零件库页打开对应的确认表。
+    fn bom_lib_batch_bar(&mut self, ui: &mut egui::Ui) {
+        let unlinked = self.lib_unlinked_rows();
+        let sugg: Vec<(bool, String, String, String)> = unlinked.iter().filter_map(|(r, mn)| r.suggest.clone().map(|s| (true, r.key.clone(), if mn.is_empty() { r.key.clone() } else { mn.clone() }, s))).collect();
+        let wb = self.lib_pending_writeback();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(tr("零件库:", "Library:")).color(COL_MUTED));
+            if ui
+                .add_enabled(!sugg.is_empty(), egui::Button::new(t!("链接建议({})", "Link suggested ({})", sugg.len())))
+                .on_hover_text(tr("没链接、但库里已有同名 / 同规格条目的行: 看过后一起链接", "Unlinked rows whose name / spec matches a library entry: review, then link together"))
+                .clicked()
+            {
+                self.lib_suggest_plan = Some(sugg);
+                self.bom_tab = 1;
+            }
+            if ui
+                .add_enabled(!unlinked.is_empty(), egui::Button::new(t!("存入新零件({})", "Save new parts ({})", unlinked.len())))
+                .on_hover_text(tr("当前 BOM 配置里还没进零件库的行(和表里看到的一样, 含组件): 推荐类型 / 料号 / 供应商, 看过改过再一起存入", "Rows of the current BOM configuration not in the library yet (as shown in the table, kits included): type / part number / supplier suggested; review, then save together"))
+                .clicked()
+            {
+                self.lib_scan_start();
+                self.bom_tab = 1;
+            }
+            if ui
+                .add_enabled(!wb.is_empty(), egui::Button::new(t!("写回改动({})", "Write back changes ({})", wb.len())))
+                .on_hover_text(tr("已链接的行在本文档改过的属性(橙色格): 列出 库里 → 本文档, 确认后写进零件库", "Edited properties of linked rows (orange cells): lists library → this document, writes them to the library after you confirm"))
+                .clicked()
+            {
+                self.lib_writeback_plan = Some(wb.into_iter().map(|(k, p, d)| (true, k, p, d)).collect());
+                self.bom_tab = 1;
+            }
+        });
+    }
+
     /// 「链接建议料号」确认表: 勾选 → 写进本文档的 links。
     fn lib_suggest_ui(&mut self, ui: &mut egui::Ui) {
         let Some(mut plan) = self.lib_suggest_plan.take() else { return };
@@ -5002,6 +5119,10 @@ impl PlaApp {
             self.lib_suggest_ui(ui);
             return;
         }
+        if self.lib_writeback_plan.is_some() {
+            self.lib_writeback_ui(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             // 已在库里的零件(按名称 / 别名 / 规格认出来)→ 先链接, 不重复建条目
             let sugg: Vec<(bool, String, String, String)> = self.lib_unlinked_rows().into_iter().filter_map(|(r, mn)| r.suggest.clone().map(|s| (true, r.key.clone(), if mn.is_empty() { r.key.clone() } else { mn }, s))).collect();
@@ -5019,6 +5140,14 @@ impl PlaApp {
                 .clicked()
             {
                 self.lib_scan_start();
+            }
+            let wb = self.lib_pending_writeback();
+            if ui
+                .add_enabled(!wb.is_empty(), egui::Button::new(t!("同步 BOM 改动({})", "Sync BOM edits ({})", wb.len())))
+                .on_hover_text(tr("当前 BOM 里已链接的零件在本文档改过的属性(橙色格): 列出 库里 → 本文档, 确认后写进零件库", "Properties of linked parts edited in the current BOM (orange cells): lists library → this document, writes them to the library after you confirm"))
+                .clicked()
+            {
+                self.lib_writeback_plan = Some(wb.into_iter().map(|(k, p, d)| (true, k, p, d)).collect());
             }
             ui.add(egui::TextEdit::singleline(&mut self.lib_search).hint_text(tr("搜索料号 / 名称 / 型号…", "Search part number / name / model…")).desired_width(220.0));
             if ui.button(tr("＋ 新建", "+ New")).clicked() {
@@ -8250,7 +8379,7 @@ impl PlaApp {
                         let (rows, totals) = pla_ui::bom_table::build_tree(&v, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
                         let lib_list: Vec<(String, String)> = self.lib.entries.iter().map(|e| (e.key(), e.name.clone())).collect();
                         let model_names: std::collections::HashMap<String, String> = v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
-                        enum LibAct { Link(String, String), Unlink(String), Add(usize), Edit(String), Bind(String, String, pla_ui::part_revs::Bind), Ignore(String, String), Split(usize, String) }
+                        enum LibAct { Link(String, String), Unlink(String), Add(usize), Edit(String), Bind(String, String, pla_ui::part_revs::Bind), Ignore(String, String), Split(usize, String), WriteBack(String, String) }
                         // B5: 相似候选(没链接的行)+ 版本状态(链接的行), 每次重画按当前库算(库不大, 纯数值比较)
                         let match_pool = pla_ui::part_match::pool_of(&self.lib);
                         let row_match: std::collections::HashMap<String, (pla_ui::part_revs::RowRev, Vec<pla_ui::part_match::Candidate>)> = rows
@@ -8262,6 +8391,15 @@ impl PlaApp {
                                 let c = if r.spec.is_some() || r.link.is_some() { Vec::new() } else { pla_ui::part_revs::row_candidates(&match_pool, &self.bom_edits, &r.key, nm) };
                                 (r.key.clone(), (rev, c))
                             })
+                            .collect();
+                        // 零件库批量: 链接建议 / 存入新零件 / 写回改动(用户 2026-12-20: BOM 界面也要有)
+                        self.bom_lib_batch_bar(ui);
+                        // 已链接行的待写回改动(行 key → 改动), 「库」菜单里单行写回用
+                        let wb_map: std::collections::HashMap<String, Vec<(String, String, String, String)>> = rows
+                            .iter()
+                            .filter(|r| r.link.is_some())
+                            .map(|r| (r.key.clone(), pla_ui::doc_jobs::writeback_diff(&self.lib, &self.bom_tpl, r)))
+                            .filter(|(_, d)| !d.is_empty())
                             .collect();
                         let mut lib_acts: Vec<LibAct> = Vec::new();
                         let link_search = &mut self.lib_link_search;
@@ -9260,6 +9398,14 @@ impl PlaApp {
                                                         }
                                                         RowRev::None => {}
                                                     }
+                                                    if let Some(d) = wb_map.get(&r.key) {
+                                                        let tip = d.iter().map(|(_, h, o, n)| format!("{h}: {o} → {n}")).collect::<Vec<_>>().join("\n");
+                                                        let tip = t!("{tip}\n\n零件库是共用的: 用到 {pn} 的其他文档也会跟着变", "{tip}\n\nThe library is shared: other documents using {pn} change too");
+                                                        if ui.button(t!("把本行改动写回零件库({} 项)", "Write this row's edits to the library ({})", d.len())).on_hover_text(tip).clicked() {
+                                                            lib_acts.push(LibAct::WriteBack(r.key.clone(), pn.clone()));
+                                                            ui.memory_mut(|m| m.close_popup());
+                                                        }
+                                                    }
                                                     if ui.button(tr("在零件库里编辑", "Edit in the library")).clicked() {
                                                         lib_acts.push(LibAct::Edit(pn.clone()));
                                                         ui.memory_mut(|m| m.close_popup());
@@ -9560,6 +9706,18 @@ impl PlaApp {
                                             e.notes = if e.notes.trim().is_empty() { note } else { format!("{}; {note}", e.notes.trim()) };
                                             self.lib_save();
                                         }
+                                    }
+                                }
+                                LibAct::WriteBack(rk, pn) => {
+                                    let d = wb_map.get(&rk).cloned().unwrap_or_default();
+                                    match pla_ui::doc_jobs::writeback_apply(&mut self.lib, &mut self.bom_edits, &self.bom_tpl, &rk, &pn, &d) {
+                                        Ok(n) => {
+                                            self.lib_save();
+                                            self.bom_cell_buf.clear();
+                                            edits_changed = true;
+                                            self.set_notice((false, t!("已把 {n} 项写回零件库 {pn}", "Wrote {n} field(s) back to library {pn}")));
+                                        }
+                                        Err(e) => self.set_notice((true, e)),
                                     }
                                 }
                                 LibAct::Edit(pn) => {

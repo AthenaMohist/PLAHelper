@@ -395,9 +395,89 @@ pub fn lib_commit(lib: &mut Library, edits: &mut Edits, mut en: parts_lib::Entry
     }
     pn
 }
+
+/// 能写回零件库的列: 名称、材料、单价(首选供应商的价)、模板里来源 = 字段的普通列;
+/// 料号(改号走零件库)、公式列、本文档自己的用途 / 套数不算。
+fn writeback_col(c: &bom_table::Col) -> bool {
+    c.formula.is_none()
+        && !matches!(c.id.as_str(), "pn" | "usage" | "sets")
+        && (c.id == "name" || c.id == "unit_price" || matches!(c.source.as_deref(), Some("field") | Some("name") | Some("material")))
+}
+
+/// 已链接的一行: 本文档改过(橙色覆盖)、和零件库不一样的格 → [(列 id, 列名, 库里的值, 本文档的值)](用户 2026-12-20)。
+pub fn writeback_diff(lib: &Library, tpl: &Template, row: &Row) -> Vec<(String, String, String, String)> {
+    let Some(en) = row.link.as_deref().and_then(|pn| lib.find_any(pn)) else { return Vec::new() };
+    let libf = en.bom_fields();
+    tpl.columns
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| row.overridden.get(*i).copied().unwrap_or(false) && writeback_col(c))
+        .filter_map(|(i, c)| {
+            let id = if c.source.as_deref() == Some("name") { "name" } else { c.id.as_str() };
+            let old = libf.get(id).cloned().unwrap_or_default();
+            let new = row.cells[i].trim().to_string();
+            (old.trim() != new).then(|| (c.id.clone(), c.header.clone(), old, new))
+        })
+        .collect()
+}
+
+/// 把一行的改动写进零件库条目, 并去掉本文档里对应的覆盖(之后这些格显示库里的值)。返回写了几项。不存盘。
+pub fn writeback_apply(lib: &mut Library, edits: &mut Edits, tpl: &Template, row_key: &str, pn: &str, changes: &[(String, String, String, String)]) -> Result<usize, String> {
+    let cur = lib.find_any(pn).map(|e| e.key()).ok_or_else(|| pla_bridge::t!("零件库里没有 {pn}", "{pn} is not in the parts library"))?;
+    let en = lib.find_mut(&cur).ok_or_else(|| pla_bridge::t!("零件库里没有 {pn}", "{pn} is not in the parts library"))?;
+    for (id, _, _, new) in changes {
+        let is_name = id == "name" || tpl.columns.iter().any(|c| &c.id == id && c.source.as_deref() == Some("name"));
+        if is_name {
+            en.name = new.clone();
+        } else if id == "unit_price" {
+            if en.suppliers.is_empty() {
+                en.suppliers.push(parts_lib::Supplier { currency: "CNY".into(), ..Default::default() });
+                en.preferred = 0;
+            }
+            let i = if en.preferred < en.suppliers.len() { en.preferred } else { 0 };
+            en.suppliers[i].price = new.clone();
+            en.suppliers[i].date = parts_lib::today();
+        } else if new.is_empty() {
+            en.fields.remove(id);
+        } else {
+            en.fields.insert(id.clone(), new.clone());
+        }
+        if let Some(m) = edits.parts.get_mut(row_key) {
+            m.remove(id);
+        }
+    }
+    if edits.parts.get(row_key).is_some_and(|m| m.is_empty()) {
+        edits.parts.remove(row_key);
+    }
+    Ok(changes.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writeback_moves_overrides_into_the_library() {
+        let t = bom_table::builtin();
+        let mut lib = Library::default();
+        let mut en = parts_lib::Entry { pn: "P1".into(), name: "Plate".into(), category: "001".into(), ..Default::default() };
+        en.fields.insert("material".into(), "6061".into());
+        lib.upsert(en);
+        let mut e = Edits::default();
+        e.links.insert("k".into(), "P1".into());
+        e.set_cell("k", "material", "7075 Al", "\u{0}");
+        let row = |e: &Edits, lib: &Library| {
+            let scan = serde_json::json!({ "lines": [{ "key": "k", "name": "Solid", "qty": 1, "material": "", "path": "", "members": [] }] });
+            bom_table::build(&scan, &t, e, lib).0.into_iter().find(|r| r.key == "k").unwrap()
+        };
+        let d = writeback_diff(&lib, &t, &row(&e, &lib));
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].0.as_str(), d[0].2.as_str(), d[0].3.as_str()), ("material", "6061", "7075 Al"));
+        assert_eq!(writeback_apply(&mut lib, &mut e, &t, "k", "P1", &d), Ok(1));
+        assert_eq!(lib.find("P1").unwrap().fields["material"], "7075 Al");
+        assert!(!e.parts.contains_key("k"));
+        assert!(writeback_diff(&lib, &t, &row(&e, &lib)).is_empty());
+    }
 
     #[test]
     fn ensure_sheet_creates_and_follows_member() {
