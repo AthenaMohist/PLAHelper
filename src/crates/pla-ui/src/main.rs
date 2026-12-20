@@ -4832,7 +4832,7 @@ impl PlaApp {
         });
         if let Some(i) = detail {
             let (_, e, key) = plan.remove(i);
-            let pn = pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, e, &key);
+            let pn = pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, &self.bom_tpl, e, &key);
             self.lib_save();
             self.bom_edits_save();
             self.bom_cell_buf.clear();
@@ -4863,7 +4863,7 @@ impl PlaApp {
                         }
                     }
                     None => {
-                        pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, e, &key);
+                        pla_ui::doc_jobs::lib_commit(&mut self.lib, &mut self.bom_edits, &self.bom_tpl, e, &key);
                     }
                 }
                 n += 1;
@@ -5363,12 +5363,14 @@ impl PlaApp {
         });
         // ---- 供应商 ----
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(tr("供应商(选中的 = 首选, BOM 单价取它)", "Suppliers (the selected one is preferred; BOM price uses it)")).strong());
+        ui.label(egui::RichText::new(tr("供应商 / 报价(选中的 = 首选; BOM 按每个配置选的加工方式取同加工方式的报价, 没有就用加工方式未定的)", "Suppliers / quotes (selected = preferred; the BOM takes the quote of the process chosen in each configuration, else one with no process)")).strong());
         let mut remove: Option<usize> = None;
         let known_sups = self.known_suppliers();
+        // 加工方式候选 = 当前 BOM 模板的加工方式列(用户 2026-12-21: 报价注明属于哪个加工方式)
+        let procs: Vec<String> = self.bom_tpl.role_col(pla_ui::bom_table::ROLE_PROCESS).map(|(_, c)| c.options.clone()).unwrap_or_default();
         egui::ScrollArea::horizontal().id_salt("lib-sup-h").show(ui, |ui| {
-            egui::Grid::new("lib-sup").num_columns(10).spacing([6.0, 3.0]).show(ui, |ui| {
-                for h in ["", tr("名称", "Name"), tr("供应商料号", "Supplier P/N"), tr("链接", "Link"), "", tr("单价", "Price"), tr("币种", "Currency"), tr("起订量", "MOQ"), tr("交期", "Lead time"), tr("记录日期", "Recorded")] {
+            egui::Grid::new("lib-sup").num_columns(11).spacing([6.0, 3.0]).show(ui, |ui| {
+                for h in ["", tr("名称", "Name"), tr("加工方式", "Process"), tr("供应商料号", "Supplier P/N"), tr("链接", "Link"), "", tr("单价", "Price"), tr("币种", "Currency"), tr("起订量", "MOQ"), tr("交期", "Lead time"), tr("记录日期", "Recorded")] {
                     ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.0));
                 }
                 ui.label("");
@@ -5376,6 +5378,17 @@ impl PlaApp {
                 for (i, s) in e.suppliers.iter_mut().enumerate() {
                     ui.radio_value(&mut e.preferred, i, "");
                     supplier_pick(ui, ("lib-sup-name", i), &mut s.name, &known_sups, 90.0);
+                    let shown = if s.process.is_empty() { tr("(未定)", "(any)").to_string() } else { s.process.clone() };
+                    egui::ComboBox::from_id_salt(("lib-sup-proc", i)).width(80.0).selected_text(shown).show_ui(ui, |ui| {
+                        if ui.selectable_label(s.process.is_empty(), tr("(未定)", "(any)")).on_hover_text(tr("哪种加工方式都可用(该加工方式没有专门的报价时)", "Usable for any process (when that process has no quote of its own)")).clicked() {
+                            s.process.clear();
+                        }
+                        for p in &procs {
+                            if ui.selectable_label(&s.process == p, p).clicked() {
+                                s.process = p.clone();
+                            }
+                        }
+                    });
                     ui.add(egui::TextEdit::singleline(&mut s.sku).desired_width(110.0));
                     ui.add(egui::TextEdit::singleline(&mut s.url).desired_width(140.0));
                     if ui.add_enabled(s.url.starts_with("http"), egui::Button::new("↗").small()).on_hover_text(tr("在浏览器里打开", "Open in the browser")).clicked() {
@@ -6475,7 +6488,7 @@ impl PlaApp {
                     if ui.add_enabled(!self.rel_new_col.trim().is_empty(), egui::Button::new(tr("加列", "Add")).small()).clicked() {
                         let header = std::mem::take(&mut self.rel_new_col).trim().to_string();
                         let id = (1..).map(|n| format!("{}_x{n}", sp.id)).find(|id| !sp.extra.iter().any(|c| &c.id == id)).unwrap_or_default();
-                        sp.extra.push(pla_ui::bom_table::Col { id, header, source: Some("field".into()), formula: None, default: None, sum: false, options: Vec::new() });
+                        sp.extra.push(pla_ui::bom_table::Col { id, header, source: Some("field".into()), formula: None, default: None, sum: false, options: Vec::new(), role: String::new() });
                         sups_dirty = true;
                     }
                 });
@@ -8172,6 +8185,8 @@ impl PlaApp {
                 }
                 // ---- 标签: 清单 / 零件库(B4) ----
                 self.lib_tick();
+                // 类型列的候选 = 零件库的分类表(用户 2026-12-21: 同一个字段)
+                pla_ui::bom_table::sync_lib_options(&mut self.bom_tpl, &self.lib);
                 {
                     let labels = vec![
                         tr("BOM", "BOM").to_string(),
@@ -8236,7 +8251,7 @@ impl PlaApp {
                     if let Some(n) = pick {
                         self.bom_tpl_select(n);
                     }
-                    if ui.small_button(tr("编辑", "Edit")).on_hover_text(tr("用系统默认程序打开模板 JSON(列 / 默认值 / 公式 / 候选值); 保存后自动生效", "Open the template JSON (columns / defaults / formulas / options) in the default app; applies on save")).clicked() {
+                    if ui.small_button(tr("编辑", "Edit")).on_hover_text(tr("用系统默认程序打开模板 JSON(列 / 默认值 / 公式 / 候选值 / 角色); 保存后自动生效。\n角色 role: part = 零件自身属性, 已链接的行改它就改零件库(如来源); type = 零件库的类型, 候选跟零件库分类表走; process = 加工方式, 每个 BOM 配置各选各的, 单价取零件库里同加工方式的报价", "Open the template JSON (columns / defaults / formulas / options / role) in the default app; applies on save.\nrole: part = part property, editing it on a linked row edits the library (e.g. origin); type = the library type, options follow the library categories; process = process, chosen per BOM configuration, price taken from the library quote for that process")).clicked() {
                         let p = pla_ui::bom_table::path_in(&pla_ui::bom_table::dir(), &self.bom_tpl_name);
                         if let Err(e) = std::process::Command::new("cmd").args(["/C", "start", "", &p.display().to_string()]).spawn() {
                             self.set_notice((true, t!("打不开 {}: {e}", "Cannot open {}: {e}", p.display())));
@@ -9734,12 +9749,25 @@ impl PlaApp {
                             self.bom_edits.add_manual();
                             edits_changed = true;
                         }
+                        // 改格(用户 2026-12-21): 加工方式 → 当前 BOM 配置; 已链接行的来源 / 类型 → 零件库; 其它 → 本文档(清空 = 去掉覆盖)
+                        let mut lib_touched: Vec<String> = Vec::new();
                         for (rk, cid, val) in cell_edits {
-                            // 清空 = 去掉覆盖(恢复模型值 / 默认值); 手动行直接存
-                            let base = if rk.starts_with("manual:") { "\u{0}".to_string() } else if val.is_empty() { String::new() } else { "\u{0}".to_string() };
-                            self.bom_edits.set_cell(&rk, &cid, &val, &base);
+                            match pla_ui::doc_jobs::apply_cell_edit(&mut self.lib, &mut self.bom_edits, &self.bom_tpl, &rk, &cid, &val) {
+                                Ok(pla_ui::doc_jobs::CellTarget::Library(pn)) => {
+                                    if !lib_touched.contains(&pn) {
+                                        lib_touched.push(pn);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => self.set_notice((true, e)),
+                            }
                             self.bom_cell_buf.clear(); // 缓冲按节点记, 同一个 key 可能有几行
                             edits_changed = true;
+                        }
+                        if !lib_touched.is_empty() {
+                            self.lib_save();
+                            let list = lib_touched.join(", ");
+                            self.set_notice((false, t!("来源 / 类型是零件自身属性: 已改零件库 {list}(用到这些料号的文档都跟着变)", "Origin / type are part properties: updated library {list} (every document using these part numbers follows)")));
                         }
                         let mut removes: Vec<String> = remove_row.into_iter().collect();
                         if excl_sel {

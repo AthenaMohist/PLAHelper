@@ -31,6 +31,9 @@ pub struct Supplier {
     /// 价格记录日期(YYYY-MM-DD; 改价格时自动更新), 便于判断是否过期。
     #[serde(default)]
     pub date: String,
+    /// 这条报价对应的加工方式(用户 2026-12-21: 零件库汇总各种加工方式的报价, BOM 按每个配置选的加工方式取价); 空 = 未定(哪种都可用)。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub process: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -133,6 +136,9 @@ impl Default for PnRule {
             ("008", "包装 / 标签 / 耗材"),
             ("009", "配件工具(工具 / 量具)"),
             ("010", PCBA_CATEGORY),
+            ("011", OTHER_STD_CATEGORY),
+            ("012", SEMI_CATEGORY),
+            ("013", FINISHED_CATEGORY),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -143,8 +149,24 @@ impl Default for PnRule {
 
 /// PCBA 分类的说明(用户 2026-12-16: PCBA 是一个零件类型; 组标成 PCBA 后整组一个料号)。
 pub const PCBA_CATEGORY: &str = "PCBA(电路板组件, 整组一个料号)";
+/// 用户 2026-12-21 与 OYM 模板的类型合并后新加的三类: 其他标品(区别于紧固件等标品)、半成品、成品。
+pub const OTHER_STD_CATEGORY: &str = "其他标品";
+pub const SEMI_CATEGORY: &str = "半成品";
+pub const FINISHED_CATEGORY: &str = "成品";
 
 impl PnRule {
+    /// 补上 011 其他标品 / 012 半成品 / 013 成品(码空着、表里也还没有这个名字时)。返回是否补了。
+    pub fn ensure_merged_types(&mut self) -> bool {
+        let mut changed = false;
+        for (code, name) in [("011", OTHER_STD_CATEGORY), ("012", SEMI_CATEGORY), ("013", FINISHED_CATEGORY)] {
+            if !self.categories.contains_key(code) && !self.categories.values().any(|v| v == name) {
+                self.categories.insert(code.into(), name.into());
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// PCBA 的类型码: 说明里带 PCBA 的那个(用户的表可能改过码)。
     pub fn pcba_code(&self) -> String {
         self.categories.iter().find(|(_, v)| v.to_lowercase().contains("pcba")).map(|(k, _)| k.clone()).unwrap_or_else(|| "010".into())
@@ -210,7 +232,10 @@ pub fn pn_class(category: &str, pcba_code: &str, ctx: &PnCtx) -> (char, u32) {
     match category {
         c if c == pcba_code => ('E', ctx.series),
         "008" | "009" => ('C', 9),
-        "003" | "004" | "005" | "006" | "007" => ('C', 0),
+        "003" | "004" | "005" | "006" | "007" | "011" => ('C', 0),
+        // 半成品 / 成品(用户 2026-12-21 合并进类型): S 半成品装配 / A 装配
+        "012" => ('S', ctx.series),
+        "013" => ('A', ctx.series),
         "002" if ctx.jig => ('J', 2),
         _ if ctx.jig => ('J', 1),
         _ => ('P', ctx.series),
@@ -466,6 +491,7 @@ pub fn load_in(dir: &Path) -> Library {
         lib.pn_rule.categories = PnRule::default().categories;
     }
     lib.pn_rule.ensure_pcba();
+    lib.pn_rule.ensure_merged_types();
     lib
 }
 
@@ -697,6 +723,28 @@ impl Library {
 
 impl Entry {
     /// 带进 BOM 的字段: 自身字段 + name + pn + 首选供应商单价(列 id "unit_price")。
+    /// 给 BOM 用的报价下标: 加工方式相同的报价里首选那条(首选供应商正好是这个加工方式就用它, 否则第一条有价的);
+    /// 这个加工方式没有报价 → 退到加工方式未定的报价(首选优先)。process 空 = 首选供应商。
+    pub fn quote_for(&self, process: &str) -> Option<usize> {
+        let has = |i: usize| self.suppliers.get(i).is_some_and(|s| !s.price.trim().is_empty());
+        let pick = |want: &str| -> Option<usize> {
+            if self.suppliers.get(self.preferred).is_some_and(|s| s.process.trim() == want) && has(self.preferred) {
+                return Some(self.preferred);
+            }
+            (0..self.suppliers.len()).find(|&i| self.suppliers[i].process.trim() == want && has(i))
+        };
+        let p = process.trim();
+        if p.is_empty() {
+            return Some(self.preferred).filter(|&i| has(i)).or_else(|| (0..self.suppliers.len()).find(|&i| has(i)));
+        }
+        pick(p).or_else(|| pick(""))
+    }
+
+    /// 按加工方式取单价(见 quote_for)。
+    pub fn price_for(&self, process: &str) -> Option<String> {
+        self.quote_for(process).map(|i| self.suppliers[i].price.trim().to_string())
+    }
+
     pub fn bom_fields(&self) -> BTreeMap<String, String> {
         let mut f = self.fields.clone();
         f.insert("pn".into(), self.pn.clone());

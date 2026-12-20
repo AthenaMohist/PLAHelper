@@ -30,12 +30,15 @@ impl DocState {
         let dir = bom_table::dir();
         let list = bom_table::list_in(&dir);
         let name = if !edits.template.is_empty() && list.contains(&edits.template) { edits.template.clone() } else { list.first().cloned().unwrap_or_default() };
-        let tpl = if name.is_empty() { bom_table::builtin() } else { bom_table::load_in(&dir, &name).unwrap_or_else(|_| bom_table::builtin()) };
+        let mut tpl = if name.is_empty() { bom_table::builtin() } else { bom_table::load_in(&dir, &name).unwrap_or_else(|_| bom_table::builtin()) };
+        let lib = parts_lib::load_in(&parts_lib::dir());
+        // 类型列的候选 = 零件库分类表(同 pla-ui)
+        bom_table::sync_lib_options(&mut tpl, &lib);
         DocState {
             key: key.to_string(),
             tpl,
             edits,
-            lib: parts_lib::load_in(&parts_lib::dir()),
+            lib,
             suppliers: Suppliers::load(),
             sheets: drawing::load_in(&drawing::dir(key)),
         }
@@ -295,7 +298,7 @@ pub fn write_part_spec(doc_key: &str, key: &str, sheets: &Sheets, prefs: &Prefs,
 pub fn lib_add_from_row(lib: &mut Library, edits: &mut Edits, tpl: &Template, row: &Row, model_name: &str) -> String {
     let kind = bom_table::row_kit_id(&row.key).map(|k| edits.kind_of(k));
     let en = lib_proposal(lib, &edits.pn_ctx(), tpl, row, model_name, kind);
-    lib_commit(lib, edits, en, &row.key)
+    lib_commit(lib, edits, tpl, en, &row.key)
 }
 
 /// 零件库里出现过的供应商名(用得多的在前): 条目表单 / 扫描新零件的供应商下拉。
@@ -342,18 +345,23 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
     let pcba_code = lib.pn_rule.pcba_code();
     // 组件行: 分类 / 料号类型按它的类别(PCBA / 组件 / 模组 …)
     let kit = kit_kind.filter(|_| bom_table::row_kit_id(&row.key).is_some()).map(|k| lib.kit_pn(ctx, k));
-    let category = match &kit {
-        Some((c, _)) => c.as_str(),
-        None if row.key.starts_with(bom_table::GROUP_KEY) || parts_lib::looks_pcba(&get("name")) => pcba_code.as_str(),
-        None => parts_lib::guess_category(&get("name"), &get("model"), &get("material"), &origin).unwrap_or("001"),
+    // 类型列手动选过(橙色)→ 按它; 只是模板默认值 → 照旧按名称 / 型号 / 材料猜
+    let picked = tpl.role_col(bom_table::ROLE_TYPE).filter(|(i, _)| row.overridden.get(*i).copied().unwrap_or(false)).and_then(|(i, _)| bom_table::type_code(lib, &row.cells[i]));
+    let category = match (&kit, &picked) {
+        (_, Some(c)) => c.as_str(),
+        (Some((c, _)), None) => c.as_str(),
+        (None, None) if row.key.starts_with(bom_table::GROUP_KEY) || parts_lib::looks_pcba(&get("name")) => pcba_code.as_str(),
+        (None, None) => parts_lib::guess_category(&get("name"), &get("model"), &get("material"), &origin).unwrap_or("001"),
     };
+    let process = tpl.role_col(bom_table::ROLE_PROCESS).map(|(i, _)| row.cells[i].trim().to_string()).unwrap_or_default();
     let pn = if get("pn").trim().is_empty() || lib.find_any(get("pn").trim()).is_some() {
         kit.as_ref().map(|k| k.1.clone()).unwrap_or_else(|| lib.auto_pn(ctx, category))
     } else {
         get("pn").trim().to_string()
     };
     let mut en = parts_lib::Entry { pn, name: get("name"), category: category.into(), ..Default::default() };
-    for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && c.id != "pn" && c.id != "unit_price") {
+    // 类型进 category、加工方式是每个 BOM 配置自己的(报价上注明), 都不当条目字段存
+    for c in cols.iter().filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && c.id != "pn" && c.id != "unit_price" && c.role != bom_table::ROLE_TYPE && c.role != bom_table::ROLE_PROCESS) {
         let v = get(&c.id);
         if !v.trim().is_empty() {
             en.fields.insert(c.id.clone(), v);
@@ -363,7 +371,7 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
     let has_price = price.trim().parse::<f64>().is_ok_and(|p| p != 0.0);
     let sup = suggest_supplier(lib, category).unwrap_or_default();
     if has_price || !sup.is_empty() {
-        en.suppliers.push(parts_lib::Supplier { name: sup, price: if has_price { price } else { String::new() }, currency: "CNY".into(), date: parts_lib::today(), ..Default::default() });
+        en.suppliers.push(parts_lib::Supplier { name: sup, price: if has_price { price } else { String::new() }, currency: "CNY".into(), date: parts_lib::today(), process: if has_price { process } else { String::new() }, ..Default::default() });
     }
     if !model_name.is_empty() && model_name != en.name {
         en.aliases.push(model_name.to_string());
@@ -382,7 +390,7 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
 }
 
 /// 建议的条目存进库并链接到这一行(料号空了 / 被占了就重新给); 已进库的字段不再作为文档覆盖重复保存。返回料号。不存盘。
-pub fn lib_commit(lib: &mut Library, edits: &mut Edits, mut en: parts_lib::Entry, row_key: &str) -> String {
+pub fn lib_commit(lib: &mut Library, edits: &mut Edits, tpl: &Template, mut en: parts_lib::Entry, row_key: &str) -> String {
     en.pn = en.pn.trim().to_string();
     if en.pn.is_empty() || lib.find_any(&en.pn).is_some() {
         en.pn = lib.auto_pn(&edits.pn_ctx(), &en.category);
@@ -391,24 +399,37 @@ pub fn lib_commit(lib: &mut Library, edits: &mut Edits, mut en: parts_lib::Entry
     let pn = en.pn.clone();
     lib.upsert(en);
     edits.links.insert(row_key.to_string(), pn.clone());
+    // 进了库的去掉(字段 / 名称 / 料号 / 单价 / 类型); 本文档自己的(用途 / 套数)、加工方式(每个配置各自)、没进库的(如材料)留着
+    let type_col = tpl.role_col(bom_table::ROLE_TYPE).map(|(_, c)| c.id.clone());
+    let proc_col = tpl.role_col(bom_table::ROLE_PROCESS).map(|(_, c)| c.id.clone());
+    let en = lib.find(&pn).cloned().unwrap_or_default();
     if let Some(m) = edits.parts.get_mut(row_key) {
-        m.retain(|k, _| k == "usage" || k == "sets");
+        m.retain(|k, _| k == "usage" || k == "sets" || Some(k) == proc_col.as_ref() || !(en.fields.contains_key(k) || matches!(k.as_str(), "name" | "pn" | "unit_price") || Some(k) == type_col.as_ref()));
+        if m.is_empty() {
+            edits.parts.remove(row_key);
+        }
     }
     pn
 }
 
-/// 能写回零件库的列: 名称、材料、单价(首选供应商的价)、模板里来源 = 字段的普通列;
-/// 料号(改号走零件库)、公式列、本文档自己的用途 / 套数不算。
+/// 能写回零件库的列: 名称、材料、单价(按加工方式记成报价)、类型(→ 分类)、模板里来源 = 字段的普通列;
+/// 料号(改号走零件库)、公式列、本文档自己的用途 / 套数、每个 BOM 配置各自的加工方式不算。
 fn writeback_col(c: &bom_table::Col) -> bool {
     c.formula.is_none()
+        && c.role != bom_table::ROLE_PROCESS
         && !matches!(c.id.as_str(), "pn" | "usage" | "sets")
         && (c.id == "name" || c.id == "unit_price" || matches!(c.source.as_deref(), Some("field") | Some("name") | Some("material")))
+}
+
+/// 一行当前的加工方式(模板没有加工方式列 = 空)。
+pub fn row_process(tpl: &Template, row: &Row) -> String {
+    tpl.role_col(bom_table::ROLE_PROCESS).and_then(|(i, _)| row.cells.get(i)).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 /// 已链接的一行: 本文档改过(橙色覆盖)、和零件库不一样的格 → [(列 id, 列名, 库里的值, 本文档的值)](用户 2026-12-20)。
 pub fn writeback_diff(lib: &Library, tpl: &Template, row: &Row) -> Vec<(String, String, String, String)> {
     let Some(en) = row.link.as_deref().and_then(|pn| lib.find_any(pn)) else { return Vec::new() };
-    let libf = en.bom_fields();
+    let libf = bom_table::lib_values(lib, tpl, en, &row_process(tpl, row));
     tpl.columns
         .iter()
         .enumerate()
@@ -422,27 +443,70 @@ pub fn writeback_diff(lib: &Library, tpl: &Template, row: &Row) -> Vec<(String, 
         .collect()
 }
 
-/// 把一行的改动写进零件库条目, 并去掉本文档里对应的覆盖(之后这些格显示库里的值)。返回写了几项。不存盘。
-pub fn writeback_apply(lib: &mut Library, edits: &mut Edits, tpl: &Template, row_key: &str, pn: &str, changes: &[(String, String, String, String)]) -> Result<usize, String> {
-    let cur = lib.find_any(pn).map(|e| e.key()).ok_or_else(|| pla_bridge::t!("零件库里没有 {pn}", "{pn} is not in the parts library"))?;
-    let en = lib.find_mut(&cur).ok_or_else(|| pla_bridge::t!("零件库里没有 {pn}", "{pn} is not in the parts library"))?;
-    for (id, _, _, new) in changes {
-        let is_name = id == "name" || tpl.columns.iter().any(|c| &c.id == id && c.source.as_deref() == Some("name"));
-        if is_name {
-            en.name = new.clone();
-        } else if id == "unit_price" {
-            if en.suppliers.is_empty() {
-                en.suppliers.push(parts_lib::Supplier { currency: "CNY".into(), ..Default::default() });
-                en.preferred = 0;
-            }
-            let i = if en.preferred < en.suppliers.len() { en.preferred } else { 0 };
-            en.suppliers[i].price = new.clone();
-            en.suppliers[i].date = parts_lib::today();
-        } else if new.is_empty() {
-            en.fields.remove(id);
+/// 把一个值写进零件库条目的某一列(名称 / 类型 → 分类 / 单价 → 这个加工方式的报价 / 其它 → 字段)。
+fn set_entry_value(lib: &mut Library, tpl: &Template, cur: &str, id: &str, new: &str, process: &str) -> Result<(), String> {
+    let col = tpl.columns.iter().find(|c| c.id == id);
+    let code = if col.is_some_and(|c| c.role == bom_table::ROLE_TYPE) {
+        Some(bom_table::type_code(lib, new).ok_or_else(|| pla_bridge::t!("类型「{new}」不在零件库的分类表里", "Type {new} is not in the library's categories"))?)
+    } else {
+        None
+    };
+    let en = lib.find_mut(cur).ok_or_else(|| pla_bridge::t!("零件库里没有 {cur}", "{cur} is not in the parts library"))?;
+    let is_name = id == "name" || col.is_some_and(|c| c.source.as_deref() == Some("name"));
+    if let Some(code) = code {
+        en.category = code;
+    } else if is_name {
+        en.name = new.to_string();
+    } else if id == "unit_price" {
+        // 这个加工方式的报价: 首选正好是它就改首选, 否则第一条同加工方式的; 都没有 → 新加一条(供应商之后在零件库里填)
+        let p = process.trim();
+        let i = if en.suppliers.get(en.preferred).is_some_and(|s| s.process.trim() == p) {
+            Some(en.preferred)
         } else {
-            en.fields.insert(id.clone(), new.clone());
-        }
+            (0..en.suppliers.len()).find(|&i| en.suppliers[i].process.trim() == p)
+        };
+        let i = match i {
+            Some(i) => i,
+            None => {
+                en.suppliers.push(parts_lib::Supplier { currency: "CNY".into(), process: p.to_string(), ..Default::default() });
+                if en.suppliers.len() == 1 {
+                    en.preferred = 0;
+                }
+                en.suppliers.len() - 1
+            }
+        };
+        en.suppliers[i].price = new.to_string();
+        en.suppliers[i].date = parts_lib::today();
+    } else if new.is_empty() {
+        en.fields.remove(id);
+    } else {
+        en.fields.insert(id.to_string(), new.to_string());
+    }
+    Ok(())
+}
+
+/// 一行当前的加工方式(按编辑数据算, 同 fill_row: 当前 BOM 配置选的 > 本文档的 > 文档默认 > 模板默认)。
+pub fn edits_process(edits: &Edits, tpl: &Template, row_key: &str) -> String {
+    let Some((_, c)) = tpl.role_col(bom_table::ROLE_PROCESS) else { return String::new() };
+    edits
+        .config()
+        .and_then(|cf| cf.cells.get(row_key))
+        .and_then(|m| m.get(&c.id))
+        .or_else(|| edits.parts.get(row_key).and_then(|m| m.get(&c.id)))
+        .or_else(|| edits.defaults.get(&c.id))
+        .or(c.default.as_ref())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 把一行的改动写进零件库条目, 并去掉本文档里对应的覆盖(之后这些格显示库里的值)。单价记到这一行加工方式的报价上。
+/// 返回写了几项。不存盘。
+pub fn writeback_apply(lib: &mut Library, edits: &mut Edits, tpl: &Template, row_key: &str, pn: &str, changes: &[(String, String, String, String)]) -> Result<usize, String> {
+    let process = edits_process(edits, tpl, row_key);
+    let process = process.as_str();
+    let cur = lib.find_any(pn).map(|e| e.key()).ok_or_else(|| pla_bridge::t!("零件库里没有 {pn}", "{pn} is not in the parts library"))?;
+    for (id, _, _, new) in changes {
+        set_entry_value(lib, tpl, &cur, id, new, process)?;
         if let Some(m) = edits.parts.get_mut(row_key) {
             m.remove(id);
         }
@@ -453,9 +517,123 @@ pub fn writeback_apply(lib: &mut Library, edits: &mut Edits, tpl: &Template, row
     Ok(changes.len())
 }
 
+/// 改一格写到哪了。
+#[derive(Debug, Clone, PartialEq)]
+pub enum CellTarget {
+    /// 本文档(覆盖 / 手动行)。
+    Doc,
+    /// 当前 BOM 配置(加工方式; 模型视图 = 本文档的默认)。
+    Config,
+    /// 零件库条目(零件自身属性: 来源 / 类型; 已链接的行)。
+    Library(String),
+}
+
+/// BOM 里改一格(用户 2026-12-21): 加工方式 → 当前 BOM 配置; 已链接的行改零件自身属性(来源 / 类型)→ 直接改零件库;
+/// 其它 → 本文档覆盖(空 = 去掉覆盖)。类型的值统一成零件库分类名。界面和 MCP 共用。不存盘。
+pub fn apply_cell_edit(lib: &mut Library, edits: &mut Edits, tpl: &Template, row_key: &str, col_id: &str, value: &str) -> Result<CellTarget, String> {
+    let Some(col) = tpl.columns.iter().find(|c| c.id == col_id) else { return Err(format!("no column {col_id}")) };
+    let value = value.trim();
+    let value = if col.role == bom_table::ROLE_TYPE && !value.is_empty() {
+        bom_table::type_code(lib, value).and_then(|c| lib.pn_rule.categories.get(&c).cloned()).ok_or_else(|| pla_bridge::t!("类型「{value}」不在零件库的分类表里", "Type {value} is not in the library's categories"))?
+    } else {
+        value.to_string()
+    };
+    let manual = row_key.starts_with("manual:");
+    if col.role == bom_table::ROLE_PROCESS && !manual {
+        edits.set_config_cell(row_key, col_id, &value);
+        return Ok(CellTarget::Config);
+    }
+    if col.is_part_prop() && !value.is_empty() {
+        if let Some(cur) = edits.links.get(row_key).and_then(|pn| lib.find_any(pn)).map(|e| e.key()) {
+            set_entry_value(lib, tpl, &cur, col_id, &value, "")?;
+            if let Some(m) = edits.parts.get_mut(row_key) {
+                m.remove(col_id);
+                if m.is_empty() {
+                    edits.parts.remove(row_key);
+                }
+            }
+            return Ok(CellTarget::Library(cur));
+        }
+    }
+    let base = if manual || !value.is_empty() { "\u{0}" } else { "" };
+    edits.set_cell(row_key, col_id, &value, base);
+    Ok(CellTarget::Doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// OYM 式模板: 类型 / 加工方式 / 来源 三列认出角色。
+    fn oym_tpl() -> Template {
+        let mut t = bom_table::builtin();
+        let f = |id: &str, h: &str, d: &str| bom_table::Col { id: id.into(), header: h.into(), source: Some("field".into()), formula: None, default: Some(d.into()), sum: false, options: Vec::new(), role: String::new() };
+        t.columns.insert(2, f("type", "类型", "标品"));
+        t.columns.insert(3, f("ManufactureMethod", "加工方式", "CNC"));
+        for c in t.columns.iter_mut() {
+            c.role.clear();
+        }
+        assert!(bom_table::assign_roles(&mut t));
+        t
+    }
+
+    #[test]
+    fn type_and_origin_sync_with_library_process_per_config() {
+        let t = oym_tpl();
+        assert_eq!(t.role_col(bom_table::ROLE_TYPE).unwrap().1.id, "type");
+        assert_eq!(t.role_col(bom_table::ROLE_PROCESS).unwrap().1.id, "ManufactureMethod");
+        assert_eq!(t.role_col(bom_table::ROLE_PART).unwrap().1.id, "origin");
+        let mut lib = Library::default();
+        assert!(!lib.pn_rule.ensure_merged_types(), "默认表已含 011-013");
+        let mut en = parts_lib::Entry { pn: "P1".into(), name: "Plate".into(), category: "001".into(), ..Default::default() };
+        en.suppliers.push(parts_lib::Supplier { name: "A".into(), price: "50".into(), process: "CNC".into(), ..Default::default() });
+        en.suppliers.push(parts_lib::Supplier { name: "B".into(), price: "20".into(), process: "3D 打印".into(), ..Default::default() });
+        en.suppliers.push(parts_lib::Supplier { name: "C".into(), price: "99".into(), ..Default::default() });
+        lib.upsert(en);
+        let mut e = Edits::default();
+        e.links.insert("k".into(), "P1".into());
+        let scan = serde_json::json!({ "lines": [{ "key": "k", "name": "Solid", "qty": 1, "material": "", "path": "", "members": [{ "id": "s1", "name": "Solid", "path": [], "gpath": [] }] }] });
+        let ci = |id: &str| t.columns.iter().position(|c| c.id == id).unwrap();
+        let row = |e: &Edits, lib: &Library| bom_table::build_tree(&scan, &t, e, lib, e.config()).0.into_iter().find(|r| r.key == "k").unwrap();
+        // 类型 = 零件库分类名; 单价 = 默认加工方式 CNC 的报价
+        let r = row(&e, &lib);
+        assert_eq!(r.cells[ci("type")], lib.pn_rule.categories["001"]);
+        assert!(r.from_lib[ci("type")]);
+        assert_eq!(r.cells[ci("unit_price")], "50");
+        // 已链接的行改类型(老的 OYM 名也认)→ 改零件库分类
+        assert_eq!(apply_cell_edit(&mut lib, &mut e, &t, "k", "type", "五金件"), Ok(CellTarget::Library("P1".into())));
+        assert_eq!(lib.find("P1").unwrap().category, "002");
+        assert!(apply_cell_edit(&mut lib, &mut e, &t, "k", "type", "不存在的类型").is_err());
+        // 来源 = 零件自身属性 → 零件库
+        assert_eq!(apply_cell_edit(&mut lib, &mut e, &t, "k", "origin", "代工"), Ok(CellTarget::Library("P1".into())));
+        assert_eq!(lib.find("P1").unwrap().fields["origin"], "代工");
+        assert!(!e.parts.contains_key("k"));
+        // 加工方式按 BOM 配置: 配置 1 选 3D 打印 → 单价 20; 模型视图仍是 CNC
+        e.add_config(None);
+        assert_eq!(apply_cell_edit(&mut lib, &mut e, &t, "k", "ManufactureMethod", "3D 打印"), Ok(CellTarget::Config));
+        let r = row(&e, &lib);
+        assert_eq!((r.cells[ci("ManufactureMethod")].as_str(), r.cells[ci("unit_price")].as_str()), ("3D 打印", "20"));
+        let c1 = e.active_config.clone();
+        e.active_config.clear();
+        assert_eq!(row(&e, &lib).cells[ci("unit_price")], "50");
+        // 没有专门报价的加工方式 → 用加工方式未定的
+        e.active_config = c1;
+        apply_cell_edit(&mut lib, &mut e, &t, "k", "ManufactureMethod", "钣金").unwrap();
+        assert_eq!(row(&e, &lib).cells[ci("unit_price")], "99");
+        // BOM 里填新价 → 写回 = 记成这个加工方式的报价
+        apply_cell_edit(&mut lib, &mut e, &t, "k", "unit_price", "77").unwrap();
+        let r = row(&e, &lib);
+        let d = writeback_diff(&lib, &t, &r);
+        assert_eq!(d.len(), 1);
+        writeback_apply(&mut lib, &mut e, &t, "k", "P1", &d).unwrap();
+        let en = lib.find("P1").unwrap();
+        assert!(en.suppliers.iter().any(|s| s.process == "钣金" && s.price == "77"));
+        assert_eq!(row(&e, &lib).cells[ci("unit_price")], "77");
+        // 新建配置(复制当前)带上加工方式
+        let cur = e.active_config.clone();
+        e.add_config(Some(&cur));
+        assert_eq!(row(&e, &lib).cells[ci("ManufactureMethod")], "钣金");
+    }
 
     #[test]
     fn virtual_kit_rows_can_be_saved_to_the_library() {

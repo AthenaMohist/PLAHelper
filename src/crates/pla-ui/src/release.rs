@@ -45,7 +45,7 @@ pub struct Suppliers {
 }
 
 fn field(id: &str, header: &str, default: Option<&str>) -> Col {
-    Col { id: id.into(), header: header.into(), source: Some("field".into()), formula: None, default: default.map(String::from), sum: false, options: Vec::new() }
+    Col { id: id.into(), header: header.into(), source: Some("field".into()), formula: None, default: default.map(String::from), sum: false, options: Vec::new(), role: String::new() }
 }
 
 fn sup(id: &str, name: &str, files: &[&str], columns: &[&str], extra: Vec<Col>) -> Supplier {

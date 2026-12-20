@@ -33,6 +33,67 @@ pub struct Col {
     /// 候选值(非空 = 单选下拉, 只能从这里选; 要加新值改模板)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// 这一列的值放在哪(用户 2026-12-21): "" = 本文档; "part" = 零件自身属性, 和零件库同步(如来源);
+    /// "type" = 零件库的类型(分类), 候选 = 零件库的分类表; "process" = 加工方式, 每个 BOM 配置各选各的, 单价按它取零件库的报价。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+}
+
+pub const ROLE_PART: &str = "part";
+pub const ROLE_TYPE: &str = "type";
+pub const ROLE_PROCESS: &str = "process";
+/// 模板编辑器里可选的列角色。
+pub const ROLES: [&str; 4] = ["", ROLE_PART, ROLE_TYPE, ROLE_PROCESS];
+
+impl Col {
+    /// 零件自身属性(来源 / 类型): 已链接的行改它 = 改零件库。
+    pub fn is_part_prop(&self) -> bool {
+        self.role == ROLE_PART || self.role == ROLE_TYPE
+    }
+}
+
+impl Template {
+    /// 某个角色的列(第一列)。
+    pub fn role_col(&self, role: &str) -> Option<(usize, &Col)> {
+        self.columns.iter().enumerate().find(|(_, c)| c.role == role)
+    }
+}
+
+/// 类型列的候选 = 零件库的分类表(按码排序)。改了返回 true。只改内存里的模板(候选跟着零件库走, 不写文件)。
+pub fn sync_lib_options(t: &mut Template, lib: &crate::parts_lib::Library) -> bool {
+    let names: Vec<String> = lib.pn_rule.categories.values().cloned().collect();
+    let mut changed = false;
+    for c in t.columns.iter_mut().filter(|c| c.role == ROLE_TYPE) {
+        if c.options != names {
+            c.options = names.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// OYM 模板早先自己的类型名 → 零件库分类码(用户 2026-12-21 合并: 塑料 / 五金 / 软胶 / 耗材 用库的, 标品 → 其他标品)。
+const TYPE_ALIASES: [(&str, &str); 8] = [("塑料件", "001"), ("五金件", "002"), ("软胶件", "003"), ("耗材", "008"), ("PCBA", "010"), ("标品", "011"), ("半成品", "012"), ("成品", "013")];
+
+/// 类型列的一个值 → 零件库分类码(码 / 分类名 / 早先的 OYM 类型名都认)。
+pub fn type_code(lib: &crate::parts_lib::Library, v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let cats = &lib.pn_rule.categories;
+    if cats.contains_key(v) {
+        return Some(v.to_string());
+    }
+    if let Some((k, _)) = cats.iter().find(|(_, n)| n.as_str() == v) {
+        return Some(k.clone());
+    }
+    TYPE_ALIASES.iter().find(|(a, _)| *a == v).map(|(_, c)| c.to_string()).filter(|c| cats.contains_key(c))
+}
+
+/// 类型列显示的值: 认得的 → 零件库分类名; 认不得的原样(界面标红, 让人重选)。
+pub fn type_name(lib: &crate::parts_lib::Library, v: &str) -> String {
+    type_code(lib, v).and_then(|c| lib.pn_rule.categories.get(&c).cloned()).unwrap_or_else(|| v.to_string())
 }
 
 /// 来源列的默认候选(老模板没写 options 时补上并写回文件, 用户 2026-12-20: 来源是单选)。
@@ -48,7 +109,8 @@ pub const BUILTIN_NAME: &str = "OYM";
 
 fn col(id: &str, header: &str, source: Option<&str>, formula: Option<&str>, default: Option<&str>, sum: bool) -> Col {
     let options = if id == "origin" { ORIGIN_OPTIONS.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
-    Col { id: id.into(), header: header.into(), source: source.map(String::from), formula: formula.map(String::from), default: default.map(String::from), sum, options }
+    let role = if id == "origin" { ROLE_PART.to_string() } else { String::new() };
+    Col { id: id.into(), header: header.into(), source: source.map(String::from), formula: formula.map(String::from), default: default.map(String::from), sum, options, role }
 }
 
 /// 内置模板: OYM testbed BOM 的列与公式(总数量 = 一套用量 × 套数; unit quantity = ⌈总数量 × 冗余系数 ÷ pcs/unit⌉; total cost = unit quantity × unit price)。
@@ -110,11 +172,37 @@ pub fn load_in(dir: &Path, name: &str) -> Result<Template, String> {
         return Err("no columns".into());
     }
     // 老模板: 来源列补上候选并写回(之后在模板里改候选)
+    let mut dirty = false;
     if let Some(c) = t.columns.iter_mut().find(|c| c.id == "origin" && c.options.is_empty()) {
         c.options = ORIGIN_OPTIONS.iter().map(|s| s.to_string()).collect();
+        dirty = true;
+    }
+    dirty |= assign_roles(&mut t);
+    if dirty {
         let _ = write_in(dir, name, &t);
     }
     Ok(t)
+}
+
+/// 老模板还没写列角色: 来源 → part, 类型 → type, 加工方式 → process(各认第一列; 已经有这个角色的列就不动)。改了返回 true。
+pub fn assign_roles(t: &mut Template) -> bool {
+    let mut changed = false;
+    let rules: [(&str, fn(&Col) -> bool); 3] = [
+        (ROLE_PART, |c| c.id == "origin" || c.header == "来源"),
+        (ROLE_TYPE, |c| c.id == "type" || c.header == "类型"),
+        // 不认 id "process": 外发的"归哪家"已经用了这个字段 id(release::PROCESS_COL)
+        (ROLE_PROCESS, |c| c.id == "ManufactureMethod" || c.header == "加工方式"),
+    ];
+    for (role, hit) in rules {
+        if t.columns.iter().any(|c| c.role == role) {
+            continue;
+        }
+        if let Some(c) = t.columns.iter_mut().find(|c| c.role.is_empty() && c.formula.is_none() && hit(c)) {
+            c.role = role.to_string();
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn write_in(dir: &Path, name: &str, t: &Template) -> Result<(), String> {
@@ -296,6 +384,9 @@ pub struct BomConfig {
     /// 空 = 老数据, 第一次在某个模型配置下编辑时认领。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model_config: String,
+    /// 这个配置自己的格(行 key → 列 id → 值): 加工方式等"每一版不一样"的列(用户 2026-12-21)。没有 = 用本文档的值。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cells: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// 配置里新建的组件(模型里没有这个组)。类别存在 Edits.kit_kind, 行填写存在 Edits.parts[id]。
@@ -1047,6 +1138,24 @@ impl Edits {
         id
     }
 
+    /// 设一个"每个 BOM 配置各自"的格(加工方式): 有激活的配置 → 记在配置里; 模型视图 → 记在本文档(各配置没选时的默认)。空 = 去掉。
+    pub fn set_config_cell(&mut self, row_key: &str, col: &str, value: &str) {
+        let active = self.active_config.clone();
+        if let Some(c) = self.configs.iter_mut().find(|c| !active.is_empty() && c.name == active) {
+            let m = c.cells.entry(row_key.into()).or_default();
+            if value.is_empty() {
+                m.remove(col);
+            } else {
+                m.insert(col.into(), value.into());
+            }
+            if m.is_empty() {
+                c.cells.remove(row_key);
+            }
+            return;
+        }
+        self.set_cell(row_key, col, value, if value.is_empty() { "" } else { "\u{0}" });
+    }
+
     /// 设一个单元格(零件行 = key; 手动行 = "manual:<id>")。值等于"未覆盖时的值"就去掉覆盖。
     pub fn set_cell(&mut self, row_key: &str, col: &str, value: &str, base: &str) {
         if let Some(mid) = row_key.strip_prefix("manual:") {
@@ -1157,7 +1266,18 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
     // 链接写的可能是改号前的旧料号 → 认到现条目, 显示现料号
     let linked = e.links.get(&key).and_then(|pn| lib.find_any(pn));
     let link = linked.map(|en| en.key());
-    let libf = linked.map(|en| en.bom_fields()).unwrap_or_default();
+    // 加工方式(每个 BOM 配置各自): 配置里选的 > 本文档的 > 默认
+    let cfg_cells = e.config().and_then(|c| c.cells.get(&key));
+    let over_of = |c: &Col| -> Option<&String> {
+        if c.role == ROLE_PROCESS {
+            if let Some(v) = cfg_cells.and_then(|m| m.get(&c.id)) {
+                return Some(v);
+            }
+        }
+        over.and_then(|m| m.get(&c.id))
+    };
+    let process = t.role_col(ROLE_PROCESS).map(|(_, c)| over_of(c).cloned().unwrap_or_else(|| base(c))).unwrap_or_default();
+    let libf = linked.map(|en| lib_values(lib, t, en, &process)).unwrap_or_default();
     let suggest = if link.is_none() { lib.suggest(name_hint, &key, spec.as_ref().map(|s| s.key.as_str())) } else { None };
     let mut vals: BTreeMap<String, String> = BTreeMap::new();
     let mut overridden = vec![false; t.columns.len()];
@@ -1169,7 +1289,7 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
             let v = if let Some(f) = &c.formula {
                 eval_formula(f, &vals)
             } else {
-                match (over.and_then(|m| m.get(&c.id)), libf.get(&c.id)) {
+                match (over_of(c), libf.get(&c.id)) {
                     (Some(o), _) => {
                         overridden[i] = !manual;
                         o.clone()
@@ -1181,6 +1301,8 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
                     (None, None) => base(c),
                 }
             };
+            // 类型列: 统一显示成零件库的分类名(码 / 早先的 OYM 类型名都换过来)
+            let v = if c.role == ROLE_TYPE && c.formula.is_none() { type_name(lib, &v) } else { v };
             vals.insert(c.id.clone(), v);
         }
     }
@@ -1199,6 +1321,25 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
     }
 }
 
+/// 已链接的零件库条目给 BOM 的值(列 id → 值): 条目字段 + 料号 + 名称 + 类型列(分类名)+ 单价(按加工方式取报价)。
+pub fn lib_values(lib: &crate::parts_lib::Library, t: &Template, en: &crate::parts_lib::Entry, process: &str) -> BTreeMap<String, String> {
+    let mut f = en.bom_fields();
+    if let Some((_, c)) = t.role_col(ROLE_TYPE) {
+        if let Some(n) = lib.pn_rule.categories.get(&en.category) {
+            f.insert(c.id.clone(), n.clone());
+        }
+    }
+    // 加工方式不是零件库的字段(每个 BOM 配置各自选)
+    if let Some((_, c)) = t.role_col(ROLE_PROCESS) {
+        f.remove(&c.id);
+    }
+    match en.price_for(process) {
+        Some(p) => f.insert("unit_price".into(), p),
+        None => f.remove("unit_price"),
+    };
+    f
+}
+
 fn field_default(e: &Edits, c: &Col) -> String {
     e.defaults.get(&c.id).cloned().or_else(|| c.default.clone()).unwrap_or_default()
 }
@@ -1207,11 +1348,14 @@ fn field_default(e: &Edits, c: &Col) -> String {
 fn kit_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, id: &str, name: &str, path: &str, qty: u64) -> Row {
     let key = kit_row_key(id);
     let origin = lib.kit_kind(e.kind_of(id)).map(|k| k.origin_default()).unwrap_or_else(|| "采购".into());
+    // 组件行的类型默认 = 它的类别对应的分类(同 kit_pn 给料号用的)
+    let cat = lib.kit_kind(e.kind_of(id)).map(|k| k.category.trim().to_string()).filter(|c| !c.is_empty()).unwrap_or_else(|| lib.pn_rule.pcba_code());
     let base = |c: &Col| match c.source.as_deref() {
         Some("name") => name.to_string(),
         Some("qty") => qty.to_string(),
         Some("group") => path.to_string(),
         Some("remark") => e.kind_of(id).to_string(),
+        Some("field") | None if c.role == ROLE_TYPE && !e.defaults.contains_key(&c.id) => cat.clone(),
         Some("field") | None if c.id == "origin" => origin.clone(),
         Some("field") | None => field_default(e, c),
         _ => String::new(),
@@ -1315,6 +1459,17 @@ fn per_parent_text(x: f64) -> String {
 /// **树形 BOM**(BOM 面板 / 导出 / MCP 带配置): 配置(None = 模型视图)的组件树按深度优先展开成行。
 /// 组件在前、零件在后; 底层组件的下级不出; 一套用量 = 一套里的总数; 合计只加计数行。手动行放最后(根下)。
 pub fn build_tree(scan: &Value, t: &Template, e: &Edits, lib: &crate::parts_lib::Library, cfg: Option<&BomConfig>) -> (Vec<Row>, Vec<String>) {
+    // 各行的"每个配置各自"的格(加工方式)按 cfg 取: cfg 不是激活的那个(如按配置导出)→ 临时换成它
+    let want = cfg.map(|c| c.name.as_str()).unwrap_or("");
+    let swapped;
+    let e = if e.active_config != want {
+        let mut x = e.clone();
+        x.active_config = want.to_string();
+        swapped = x;
+        &swapped
+    } else {
+        e
+    };
     let tree = kit_tree(scan, e, lib, cfg);
     let lines: BTreeMap<&str, &Value> = scan["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or(""), l)).collect();
     let mut rows = Vec::new();

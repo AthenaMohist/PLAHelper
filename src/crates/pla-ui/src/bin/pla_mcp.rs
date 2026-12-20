@@ -197,7 +197,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "description": "The BOM of a document as PLAhelper computes it (template columns with formulas, user entries, part library, part identity tracking): columns (id, header, editable, formula, default), rows (row key, cells by column id, which cells were overridden, supplier for release, drawing status), totals, excluded rows, document defaults, available templates and suppliers. doc = foreground (default, the document open in the user's Plasticity) / background. scope = a Plasticity configuration name (default: currently visible). rows = the production list (one row per part key; bought kits as one row; parts of contract / in-house kits listed so they get drawings). tree = the kit tree of a BOM configuration (level numbers 1 / 1.1 / …, kit rows with expandable / bought_leaf, qty_per_set = total in one set, per_parent like ×2, parent_kit); config = BOM configuration name for tree (\"\" = model view; default = the active one); configs / active_config list them. Use it before bom_edit to see row keys and column ids.",
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"}, "config": {"type": "string"}}}},
         {"name": "bom_edit", "annotations": {"destructiveHint": true},
-         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. kits (old name pcba also accepted): {mark: [group], unmark: [group], kind: category} (group name or group id; stored by id so a renamed group keeps the mark; kind = a kit category from the parts library, default PCBA / 组件 / 模组, editable in the BOM window; marking again with another kind changes it) = a kit: row key \"@grp:<group id>\" (qty = copies of the group, remark = category). Kits marked inside kits are their children (unmarked groups are not levels). A kit whose origin column says 采购 / 外购 (default for PCBA / 组件) is bought: always a leaf, one row in the production list, no part drawings; 代工 / 自制 kits (default 模组) are expandable and their parts are drawn. config: BOM configuration (levels only in the BOM, never the model): {name?, create?, copy_from?, rename?, delete?, leaf: {kit: bool}, reparent: {kit: parent kit or \"\"}, move: [{row, from, to, qty?}] (qty = how many of the per-set total, default all), new_kit: {name, kind?, parent?, kits?: [kit], parts?: [{row, from, qty?}]} (a kit that exists only in the configuration, id @vk:n, origin 自制), remove_kit: \"@vk:n\", restore_kit: kit, put_back: [{row, at}]}; kits = id or name, \"\" = top level; structural changes on the model view create a configuration automatically. Returns the updated table and what changed.",
+         "description": "Change BOM entries the way the user would in PLAhelper's BOM tab (saved per document; PLAhelper picks the change up at once). set: [{part, column, value}] (part = row key / part number / name; column = id or header, also a supplier's own columns like finish / color; value null = back to the computed / default value; a role=process column is stored in the active BOM configuration; on a linked row a role=part/type column (origin, type) edits the parts library entry). assign: [{part, supplier}] = which supplier makes it in a release (supplier id or name, \"buy\" = bought, \"\" = unassigned). exclude / include: [part] (leave out of / back into the BOM). add_rows: [{column: value}] (manual rows for parts not in the model, e.g. purchased items). remove_rows: [\"manual:<id>\"]. defaults: {column: value} (document-wide defaults, e.g. sets = 5; null clears). template: BOM template name (\"\" = default; edit templates with bom_template). project: project code for part numbers (e.g. MLX40900 → MLX40900-P-2001; a 3-digit code like 904 keeps the old 904CCCNNN rule). project_name: e.g. OYM. doc_kind: \"jig\" (fixture: made parts get J-1xxx plastic / J-2xxx metal) or \"product\". series: product number block 0 global / 1 thumb / 2 index / 3 pinky. kits (old name pcba also accepted): {mark: [group], unmark: [group], kind: category} (group name or group id; stored by id so a renamed group keeps the mark; kind = a kit category from the parts library, default PCBA / 组件 / 模组, editable in the BOM window; marking again with another kind changes it) = a kit: row key \"@grp:<group id>\" (qty = copies of the group, remark = category). Kits marked inside kits are their children (unmarked groups are not levels). A kit whose origin column says 采购 / 外购 (default for PCBA / 组件) is bought: always a leaf, one row in the production list, no part drawings; 代工 / 自制 kits (default 模组) are expandable and their parts are drawn. config: BOM configuration (levels only in the BOM, never the model): {name?, create?, copy_from?, rename?, delete?, leaf: {kit: bool}, reparent: {kit: parent kit or \"\"}, move: [{row, from, to, qty?}] (qty = how many of the per-set total, default all), new_kit: {name, kind?, parent?, kits?: [kit], parts?: [{row, from, qty?}]} (a kit that exists only in the configuration, id @vk:n, origin 自制), remove_kit: \"@vk:n\", restore_kit: kit, put_back: [{row, at}]}; kits = id or name, \"\" = top level; structural changes on the model view create a configuration automatically. Returns the updated table and what changed.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]}, "scope": {"type": "string"},
             "set": {"type": "array", "items": {"type": "object", "properties": {"part": {"type": "string"}, "column": {"type": "string"}, "value": {}}, "required": ["part", "column"]}},
@@ -242,7 +242,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
          "inputSchema": {"type": "object", "properties": {"doc": {"type": "string", "enum": ["foreground", "background"]}, "action": {"type": "string", "enum": ["list", "set", "set_param"]},
             "changes": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "number"}}, "required": ["name", "value"]}}, "name": {"type": "string"}, "expr": {}}, "required": ["action"]}},
         {"name": "parts_library", "annotations": {"destructiveHint": true},
-         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: <project>-<type>-<4 digits>, e.g. MLX40900-P-2001; types P part / A assembly / E electronic assembly / C standard or purchased component (C-0xxx; tools & consumables are project-independent: MLX00000-C-9xxx) / S semi-assembly / J jig (J-0xxx jig assemblies, J-1xxx plastic, J-2xxx metal jig parts); product blocks 0xxx global / 1xxx thumb / 2xxx index / 3xxx pinky; old 3-digit projects keep prefix + category + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers with price / currency / MOQ / lead time / price date, preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields and preferred price (document overrides still win). action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto from category + project / doc_kind / series, or type? = a type letter such as S or A), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row) / match (doc?, part?: geometry-similarity candidates for unlinked rows - score 0-100, exact / mirror / similar, diff text, suggestMajor - plus each linked row's revision state: unreleased / current / old_revision / modified) / bind (doc?, part, pn, mode: same (geometry joins revision rev? or the current one) | new_rev (major?: true = letter bump B01, else A01->A02; note?) - revisions are only set at release together with the ECN, a human decides minor vs major) / ignore (doc?, part, pn: stop suggesting it for that row) / revs (pn: revision history A01, A02, B01... with date, note, drawing path, ECN) / rev_note (pn, rev, note).",
+         "description": "PLAhelper's parts library (global, all documents): purchase name, part number (rule: <project>-<type>-<4 digits>, e.g. MLX40900-P-2001; types P part / A assembly / E electronic assembly / C standard or purchased component (C-0xxx; tools & consumables are project-independent: MLX00000-C-9xxx) / S semi-assembly / J jig (J-0xxx jig assemblies, J-1xxx plastic, J-2xxx metal jig parts); product blocks 0xxx global / 1xxx thumb / 2xxx index / 3xxx pinky; old 3-digit projects keep prefix + category + serial), BOM fields (model / origin / unit / pcs_unit / ... by BOM column id), suppliers (quotes) with price / currency / MOQ / lead time / price date / process (the manufacturing process the quote is for, "" = any), preferred supplier, aliases, standard-part spec. A BOM row linked to an entry takes its name, fields, type (category) and price (document overrides still win); the price is the quote for the process that row's BOM configuration chose (preferred first), else a quote with no process. action=search (query?, category?, limit?) / get (pn; former numbers and sku:<supplier>:<sku> keys work too) / add (name, category? (guessed when omitted), pn? (auto from category + project / doc_kind / series, or type? = a type letter such as S or A), no_pn? (true = leave the part number empty for now; the entry is keyed by its supplier P/N as sku:<supplier>:<sku>, and an entry with the same supplier P/N is updated instead), project?, fields?, suppliers?: [{name, sku (supplier part number), price, currency, moq, lead, url}], aliases?, spec?, notes?) / update (pn, name?, fields? (null value removes), supplier?: {name, price, ...} (updates that supplier or adds it; a new price stamps today's date), suppliers? (replace all), preferred? (supplier name or index), category? (renumbers, old number kept as former), aliases?, spec?, notes?) / remove (pn) / link (doc?, part, pn; empty pn unlinks) / from_bom (doc?, part: save that BOM row as a new entry and link it) / suggest (doc?: library suggestions per BOM row) / match (doc?, part?: geometry-similarity candidates for unlinked rows - score 0-100, exact / mirror / similar, diff text, suggestMajor - plus each linked row's revision state: unreleased / current / old_revision / modified) / bind (doc?, part, pn, mode: same (geometry joins revision rev? or the current one) | new_rev (major?: true = letter bump B01, else A01->A02; note?) - revisions are only set at release together with the ECN, a human decides minor vs major) / ignore (doc?, part, pn: stop suggesting it for that row) / revs (pn: revision history A01, A02, B01... with date, note, drawing path, ECN) / rev_note (pn, rev, note).",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["search", "get", "add", "update", "remove", "link", "from_bom", "suggest", "match", "bind", "ignore", "revs", "rev_note"]},
             "mode": {"type": "string", "enum": ["same", "new_rev"]}, "major": {"type": "boolean"}, "rev": {"type": "string"}, "note": {"type": "string"},
@@ -251,7 +251,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "fields": {"type": "object"}, "supplier": {"type": "object"}, "suppliers": {"type": "array", "items": {"type": "object"}}, "preferred": {}, "aliases": {"type": "array", "items": {"type": "string"}},
             "spec": {"type": "string"}, "notes": {"type": "string"}, "doc": {"type": "string", "enum": ["foreground", "background"]}, "part": {"type": "string"}, "scope": {"type": "string"}}, "required": ["action"]}},
         {"name": "bom_template", "annotations": {"destructiveHint": true},
-         "description": "BOM templates (global; each is a list of columns that every document's BOM uses; a document picks one with bom_edit template). Column: id, header, source (model data: name / qty / material / volume / group / remark / spec; \"field\" = editable, with default) or formula (e.g. \"ROUNDUP({total_qty}*{redundancy}/{pcs_unit},0)\", {id} = another column; ROUNDUP / CEILING / IF ...), sum (total row). action=list / get (name) / create (name, from?: template name or \"builtin\") / rename (name, new_name) / remove (name; not the last) / edit (name; add_columns: [{id, header, source|formula, default?, sum?, after?: column id}], update_columns: [{id, header?, source?, formula?, default?, sum?}] (null clears an item), remove_columns: [id], order: [ids first], columns: [...] replaces all). Checked before saving: unique ids, known sources, formulas only refer to existing columns, no formula loops. Removing a column keeps the documents' entries for it on file (they come back if the column is re-added with the same id). PLAhelper picks changes up within a second.",
+         "description": "BOM templates (global; each is a list of columns that every document's BOM uses; a document picks one with bom_edit template). Column: id, header, source (model data: name / qty / material / volume / group / remark / spec; \"field\" = editable, with default) or formula (e.g. \"ROUNDUP({total_qty}*{redundancy}/{pcs_unit},0)\", {id} = another column; ROUNDUP / CEILING / IF ...), sum (total row), options (non-empty = single choice), role ("" = per document; "part" = part property kept in the parts library, e.g. origin - editing it on a linked row edits the library; "type" = the library type/category, options follow the library categories; "process" = manufacturing process, chosen per BOM configuration, picks the library quote for the price). action=list / get (name) / create (name, from?: template name or \"builtin\") / rename (name, new_name) / remove (name; not the last) / edit (name; add_columns: [{id, header, source|formula, default?, sum?, after?: column id}], update_columns: [{id, header?, source?, formula?, default?, sum?, options?, role?}] (null clears an item), remove_columns: [id], order: [ids first], columns: [...] replaces all). Checked before saving: unique ids, known sources, formulas only refer to existing columns, no formula loops. Removing a column keeps the documents' entries for it on file (they come back if the column is re-added with the same id). PLAhelper picks changes up within a second.",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "get", "create", "rename", "remove", "edit"]}, "name": {"type": "string"}, "new_name": {"type": "string"}, "from": {"type": "string"},
             "add_columns": {"type": "array", "items": {"type": "object"}}, "update_columns": {"type": "array", "items": {"type": "object"}},
@@ -1902,6 +1902,8 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
     let (scan, _) = doc_scan(d, a["scope"].as_str().filter(|s| !s.is_empty()))?;
     let mut st = pla_ui::doc_jobs::DocState::load(&d.key);
     let mut log: Vec<String> = Vec::new();
+    // 改了零件自身属性(已链接行的来源 / 类型)→ 最后存零件库
+    let mut lib_dirty = false;
     // 模板
     if let Some(t) = a["template"].as_str() {
         // "" = 回到默认(列表第一个)
@@ -2046,7 +2048,10 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
         let k = find_row(&rows, &st.tpl, q)?;
         let col = find_col(&st.tpl, &extra, c["column"].as_str().ok_or("each set entry needs column")?)?;
         if c["value"].is_null() {
-            if let Some(mid) = k.strip_prefix("manual:") {
+            if st.tpl.columns.iter().any(|x| x.id == col && x.role == pla_ui::bom_table::ROLE_PROCESS) && !k.starts_with("manual:") {
+                // 加工方式: 去掉当前 BOM 配置里选的(模型视图 = 本文档的)
+                st.edits.set_config_cell(&k, &col, "");
+            } else if let Some(mid) = k.strip_prefix("manual:") {
                 if let Some(m) = st.edits.manual.iter_mut().find(|m| m.id == mid) {
                     m.fields.remove(&col);
                 }
@@ -2059,14 +2064,26 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             log.push(format!("{q}.{col} reset"));
         } else {
             let val = c["value"].as_str().map(String::from).unwrap_or_else(|| c["value"].to_string());
-            // 有候选的列(如来源)只能填候选里的值; 要新值先改模板(bom_template 的 options)
-            if let Some(tc) = st.tpl.columns.iter().find(|x| x.id == col && !x.options.is_empty()) {
+            // 有候选的列(如来源)只能填候选里的值; 要新值先改模板(bom_template 的 options)。类型列的候选 = 零件库分类表(码 / 名都认)
+            if let Some(tc) = st.tpl.columns.iter().find(|x| x.id == col && !x.options.is_empty() && x.role != pla_ui::bom_table::ROLE_TYPE) {
                 if !val.is_empty() && !tc.options.contains(&val) {
                     return Err(format!("{} must be one of: {} (add new values to the column's options in the template)", tc.header, tc.options.join(" / ")));
                 }
             }
-            st.edits.set_cell(&k, &col, &val, "\u{0}");
-            log.push(format!("{q}.{col} = {val}"));
+            if st.tpl.columns.iter().any(|x| x.id == col) {
+                // 加工方式 → 当前 BOM 配置; 已链接行的来源 / 类型 → 零件库; 其它 → 本文档(同界面)
+                match pla_ui::doc_jobs::apply_cell_edit(&mut st.lib, &mut st.edits, &st.tpl, &k, &col, &val)? {
+                    pla_ui::doc_jobs::CellTarget::Library(pn) => {
+                        lib_dirty = true;
+                        log.push(format!("{q}.{col} = {val} (part property: library {pn} updated)"));
+                    }
+                    pla_ui::doc_jobs::CellTarget::Config => log.push(format!("{q}.{col} = {val} (this BOM configuration)")),
+                    pla_ui::doc_jobs::CellTarget::Doc => log.push(format!("{q}.{col} = {val}")),
+                }
+            } else {
+                st.edits.set_cell(&k, &col, &val, "\u{0}");
+                log.push(format!("{q}.{col} = {val}"));
+            }
         }
     }
     // 归哪家(外发): 供应商 id 或名字 / "buy" = 外购 / "" = 不分配
@@ -2092,6 +2109,9 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
     }
     if log.is_empty() {
         return Err("nothing to change (set / assign / exclude / include / add_rows / remove_rows / defaults / template / project)".into());
+    }
+    if lib_dirty {
+        pla_ui::parts_lib::save_in(&pla_ui::parts_lib::dir(), &st.lib)?;
     }
     pla_ui::bom_table::save_edits(&d.key, &st.edits)?;
     let mut out = table_json(d, &scan, &st);
@@ -2299,7 +2319,7 @@ fn suppliers_tool(a: &Value) -> Result<Value, String> {
                 .filter_map(|c| {
                     let header = c["header"].as_str().or_else(|| c.as_str())?.to_string();
                     let id = c["id"].as_str().map(String::from).unwrap_or_else(|| header.to_lowercase().chars().map(|ch| if ch.is_alphanumeric() { ch } else { '_' }).collect());
-                    Some(pla_ui::bom_table::Col { id, header, source: Some("field".into()), formula: None, default: c["default"].as_str().map(String::from), sum: false, options: Vec::new() })
+                    Some(pla_ui::bom_table::Col { id, header, source: Some("field".into()), formula: None, default: c["default"].as_str().map(String::from), sum: false, options: Vec::new(), role: String::new() })
                 })
                 .collect()
         })
@@ -2458,7 +2478,7 @@ fn lib_entry_json(e: &pla_ui::parts_lib::Entry, full: bool) -> Value {
         "price": pref.map(|s| s.price.clone()), "supplier": pref.map(|s| s.name.clone()), "spec": e.spec,
     });
     if full {
-        v["suppliers"] = json!(e.suppliers.iter().map(|s| json!({ "name": s.name, "sku": s.sku, "url": s.url, "price": s.price, "currency": s.currency, "moq": s.moq, "lead": s.lead, "date": s.date })).collect::<Vec<_>>());
+        v["suppliers"] = json!(e.suppliers.iter().map(|s| json!({ "name": s.name, "sku": s.sku, "url": s.url, "price": s.price, "currency": s.currency, "moq": s.moq, "lead": s.lead, "date": s.date, "process": s.process })).collect::<Vec<_>>());
         v["preferred"] = json!(e.preferred);
         v["aliases"] = json!(e.aliases);
         v["keys"] = json!(e.keys.len());
@@ -2500,6 +2520,8 @@ fn lib_supplier(v: &Value, old: Option<&pla_ui::parts_lib::Supplier>) -> pla_ui:
     if let Some(x) = get("currency") { s.currency = x; }
     if let Some(x) = get("moq") { s.moq = x; }
     if let Some(x) = get("lead") { s.lead = x; }
+    // 这条报价对应的加工方式("" = 未定)
+    if let Some(x) = get("process") { s.process = x; }
     s
 }
 
@@ -2772,7 +2794,7 @@ fn val_str(v: &Value) -> Option<String> {
 
 /// 一列的 JSON → Col(在 old 上改; null = 去掉该项)。
 fn tpl_col(v: &Value, old: Option<&pla_ui::bom_table::Col>) -> Result<pla_ui::bom_table::Col, String> {
-    let mut c = old.cloned().unwrap_or(pla_ui::bom_table::Col { id: String::new(), header: String::new(), source: None, formula: None, default: None, sum: false, options: Vec::new() });
+    let mut c = old.cloned().unwrap_or(pla_ui::bom_table::Col { id: String::new(), header: String::new(), source: None, formula: None, default: None, sum: false, options: Vec::new(), role: String::new() });
     if let Some(x) = v["id"].as_str() {
         c.id = x.trim().to_string();
     }
@@ -2801,6 +2823,13 @@ fn tpl_col(v: &Value, old: Option<&pla_ui::bom_table::Col>) -> Result<pla_ui::bo
     if let Some(xs) = v["options"].as_array() {
         c.options = xs.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
     }
+    // 角色: "" 本文档 / part 零件自身属性(和零件库同步)/ type 零件库类型 / process 加工方式(每个 BOM 配置各自)
+    if let Some(r) = v["role"].as_str() {
+        if !pla_ui::bom_table::ROLES.contains(&r) {
+            return Err(format!("role must be one of: (empty) / {}", pla_ui::bom_table::ROLES[1..].join(" / ")));
+        }
+        c.role = r.to_string();
+    }
     if c.header.is_empty() {
         c.header = c.id.clone();
     }
@@ -2813,7 +2842,7 @@ fn tpl_col(v: &Value, old: Option<&pla_ui::bom_table::Col>) -> Result<pla_ui::bo
 fn tpl_json(name: &str, t: &pla_ui::bom_table::Template) -> Value {
     json!({
         "name": name,
-        "columns": t.columns.iter().map(|c| json!({ "id": c.id, "header": c.header, "source": c.source, "formula": c.formula, "default": c.default, "sum": c.sum })).collect::<Vec<_>>(),
+        "columns": t.columns.iter().map(|c| json!({ "id": c.id, "header": c.header, "source": c.source, "formula": c.formula, "default": c.default, "sum": c.sum, "options": c.options, "role": c.role })).collect::<Vec<_>>(),
     })
 }
 
