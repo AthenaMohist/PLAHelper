@@ -414,6 +414,11 @@ impl Edits {
 /// 虚拟组件 id 前缀(也是它的行 key)。
 pub const VKIT_PREFIX: &str = "@vk:";
 
+/// 行 key → 组件 id(kit_row_key 的反向; 零件行 / 手动行 = None)。
+pub fn row_kit_id(key: &str) -> Option<&str> {
+    key.strip_prefix(GROUP_KEY).or_else(|| key.starts_with(VKIT_PREFIX).then_some(key))
+}
+
 /// 组件 id → 行 key(标记的组 = @grp:<id>, 虚拟组件 = 自己)。
 pub fn kit_row_key(id: &str) -> String {
     if id.starts_with(VKIT_PREFIX) { id.to_string() } else { group_key(id) }

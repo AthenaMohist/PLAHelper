@@ -293,7 +293,7 @@ pub fn write_part_spec(doc_key: &str, key: &str, sheets: &Sheets, prefs: &Prefs,
 /// B4: BOM 的一行存成零件库新条目(料号按规则自动给 —— 行里已有且库里没占用就用它; 字段 / 单价取这一行的当前值;
 /// 记下零件 key 与模型名作匹配; 认出的标准件规格记进 spec)并链接到这一行; 已进库的字段不再作为文档覆盖重复保存。返回料号。不存盘。
 pub fn lib_add_from_row(lib: &mut Library, edits: &mut Edits, tpl: &Template, row: &Row, model_name: &str) -> String {
-    let kind = row.key.strip_prefix(bom_table::GROUP_KEY).map(|k| edits.kind_of(k));
+    let kind = bom_table::row_kit_id(&row.key).map(|k| edits.kind_of(k));
     let en = lib_proposal(lib, &edits.pn_ctx(), tpl, row, model_name, kind);
     lib_commit(lib, edits, en, &row.key)
 }
@@ -341,7 +341,7 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
     let origin = get("origin");
     let pcba_code = lib.pn_rule.pcba_code();
     // 组件行: 分类 / 料号类型按它的类别(PCBA / 组件 / 模组 …)
-    let kit = kit_kind.filter(|_| row.key.starts_with(bom_table::GROUP_KEY)).map(|k| lib.kit_pn(ctx, k));
+    let kit = kit_kind.filter(|_| bom_table::row_kit_id(&row.key).is_some()).map(|k| lib.kit_pn(ctx, k));
     let category = match &kit {
         Some((c, _)) => c.as_str(),
         None if row.key.starts_with(bom_table::GROUP_KEY) || parts_lib::looks_pcba(&get("name")) => pcba_code.as_str(),
@@ -368,7 +368,8 @@ pub fn lib_proposal(lib: &Library, ctx: &parts_lib::PnCtx, tpl: &Template, row: 
     if !model_name.is_empty() && model_name != en.name {
         en.aliases.push(model_name.to_string());
     }
-    if !row.manual {
+    // 虚拟组件的 id(@vk:n)只在本文档里有意义, 不当匹配用的零件 key 记进库
+    if !row.manual && !row.key.starts_with(bom_table::VKIT_PREFIX) {
         en.keys.push(row.key.clone());
     }
     if let Some(sp) = &row.spec {
@@ -455,6 +456,23 @@ pub fn writeback_apply(lib: &mut Library, edits: &mut Edits, tpl: &Template, row
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_kit_rows_can_be_saved_to_the_library() {
+        let t = bom_table::builtin();
+        let mut lib = Library::default();
+        let mut e = Edits::default();
+        let vk = e.new_vkit_id();
+        e.kit_kind.insert(vk.clone(), "模组".into());
+        let row = Row { key: vk.clone(), kit_id: Some(vk.clone()), cells: vec![String::new(); t.columns.len()], overridden: vec![false; t.columns.len()], from_lib: vec![false; t.columns.len()], ..Default::default() };
+        let pn = lib_add_from_row(&mut lib, &mut e, &t, &row, "");
+        let en = lib.find(&pn).unwrap();
+        assert!(en.keys.is_empty(), "虚拟组件 id 不进库的匹配 key");
+        assert_eq!(e.links.get(&vk), Some(&pn));
+        assert_eq!(bom_table::row_kit_id(&vk), Some(vk.as_str()));
+        assert_eq!(bom_table::row_kit_id(&bom_table::group_key("7")), Some("7"));
+        assert_eq!(bom_table::row_kit_id("partkey"), None);
+    }
 
     #[test]
     fn writeback_moves_overrides_into_the_library() {

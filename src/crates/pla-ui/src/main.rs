@@ -4688,7 +4688,7 @@ impl PlaApp {
 
     /// 当前 BOM(激活的 BOM 配置, 和 BOM 面板看到的同一棵树)里还没链接零件库的行 (行, 模型里的名字)。
     /// 用户 2026-12-20: 原来按生产清单 build() 算, 代工的底层组件被拆成里面的零件(一堆 "Solid"), 和面板对不上。
-    /// 同一个零件挂在几个上级下只算一次; 虚拟组件只在 BOM 里, 不进库。
+    /// 同一个零件挂在几个上级下只算一次; 虚拟组件(中间步骤的半成品)也算(用户 2026-12-20)。
     fn lib_unlinked_rows(&self) -> Vec<(pla_ui::bom_table::Row, String)> {
         let Some(Ok(v)) = &self.bom_result else { return Vec::new() };
         let (rows, _) = pla_ui::bom_table::build_tree(v, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
@@ -4696,7 +4696,7 @@ impl PlaApp {
             v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
         let mut seen = std::collections::HashSet::new();
         rows.into_iter()
-            .filter(|r| r.link.is_none() && !r.key.starts_with(pla_ui::bom_table::VKIT_PREFIX) && seen.insert(r.key.clone()))
+            .filter(|r| r.link.is_none() && seen.insert(r.key.clone()))
             .map(|r| {
                 let n = names.get(&r.key).cloned().unwrap_or_default();
                 (r, n)
@@ -4732,7 +4732,7 @@ impl PlaApp {
                     self.lib_scan_rev.insert(r.key.clone(), (c, true));
                 }
             }
-            let kind = r.key.strip_prefix(pla_ui::bom_table::GROUP_KEY).map(|k| self.bom_edits.kind_of(k).to_string());
+            let kind = pla_ui::bom_table::row_kit_id(&r.key).map(|k| self.bom_edits.kind_of(k).to_string());
             let en = pla_ui::doc_jobs::lib_proposal(&tmp, &self.bom_edits.pn_ctx(), &self.bom_tpl, &r, &mn, kind.as_deref());
             if !self.lib_scan_rev.contains_key(&r.key) {
                 tmp.upsert(en.clone());
