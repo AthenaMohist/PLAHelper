@@ -599,7 +599,7 @@
     'vp.state':  { needs: ['vp.camera', 'vp.orbit', 'ed.shading.mode', 'ed.shading.changed', 'ed.sections'],
                    optional: ['ed.shading.section', 'vp.cplane', 'vp.settings.renderer', 'vp.settings.ao', 'vp.settings.grid', 'vp.container',
                               'vp.snapshot', 'vp.init', 'vp.isRenderMode', 'vp.toggleRenderMode', 'vp.togglePerspective', 'ed.layers', 'ed.docSettings',
-                              'ed.originator', 'ed.shadingDb', 'nodes.state', 'sh.section', 'sh.isSectioned'] },
+                              'ed.originator', 'ed.shadingDb', 'nodes.state', 'sh.section', 'sh.isSectioned', 'groups.root', 'groups.children', 'nodes.key2item'] },
     'keymap':    { needs: ['km.add', 'km.bindings'], optional: ['kb.update'] },
     'cmd.dispatch': { needs: ['reg.add', 'reg.listeners'] },
     'err.hook':  { needs: ['ed.errorSignal'] },
@@ -611,7 +611,7 @@
     // D 导出 STEP: 选择增删 + 导出入口; 站内对话框是普通 DOM 元素, 运行时查(不用 dom 标记 —— 那个指 Preact 树可读, 且会跳过 needs)
     'file.export': { needs: ['ed.export', 'sel.selected', 'sel.add', 'sel.removeAll', 'geo.items', 'nodes.state', 'nodes.item2key'] },
     // C0 配置: 可见性 + 材质指派(与 vp.state 的可见性段、mat.state 同一批内部结构)
-    'cfg.state': { needs: ['ed.originator', 'nodes.state', 'ed.nodes', 'nodes.item2key', 'nodes.getName', 'geo.items'], optional: ['mat.textures', 'tex.get', 'nodes.isolate', 'nodes.unisolate', 'mats.snapshot'] },
+    'cfg.state': { needs: ['ed.originator', 'nodes.state', 'ed.nodes', 'nodes.item2key', 'nodes.getName', 'geo.items'], optional: ['mat.textures', 'tex.get', 'nodes.isolate', 'nodes.unisolate', 'mats.snapshot', 'groups.root', 'groups.children', 'nodes.key2item'] },
     'mat.set':     { todo: 'N1' },
     'geo.read':  { needs: ['geo.items', 'geo.lookupTopo', 'geo.lookupItem', 'ed.docUnit'] },
     'hist.write': { needs: ['ed.undoStack', 'exec.cancel'] },
@@ -4038,11 +4038,26 @@
     var isoSaved = Array.isArray(V[NAMES.nodeIsolations]) && V[NAMES.nodeIsolations].every(Array.isArray) ? V[NAMES.nodeIsolations] : null;
     var isoTop = isoSaved ? isoSaved.map(keysOf).filter(function (l) { return l.length > 0; }).pop() : null;
     if (isoTop) {
-      var keep = new Set(isoTop), hid = new Set(want[NAMES.nodeVisSets[0]]);
+      var keep = new Set(isoTop), hid = new Set(want[NAMES.nodeVisSets[0]]), seen = new Set();
+      // 按大纲走一遍(用户 2026-12-20: 隔离 newindex 组后存配置, 恢复时还显示了很多 instance —— instance 等不在 geo.items 里,
+      // 原来只隐藏 geo.items 漏了它们)。在隔离集合里的组 → 整组保留; 其余叶子节点不在集合里就隐藏。
+      try {
+        var walk = function (k, kept, depth) {
+          if (seen.has(k) || depth > 32) return;
+          seen.add(k);
+          var it = invokeOn('nodes.key2item', [k]);
+          var inKeep = kept || keep.has(k);
+          if (it && it.constructor && it.constructor.name === NAMES.outline.groupCtor) {
+            Array.from(invokeOn('groups.children', [it]) || []).forEach(function (c) { walk(c, inKeep, depth + 1); });
+          } else if (!inKeep) hid.add(k);
+        };
+        Array.from(invokeOn('groups.children', [outlineRoot()]) || []).forEach(function (c) { walk(c, false, 0); });
+      } catch (e) {}
+      // 兜底: 大纲里没走到的几何物体(读不到大纲时 = 原来的做法)
       Array.from(need('geo.items') || []).forEach(function (it) {
         var v = it && it[NAMES.lookupViewKey], k;
         try { k = invokeOn('nodes.item2key', [v]); } catch (e) { return; }
-        if (k !== null && k !== undefined && !keep.has(k)) hid.add(k);
+        if (k !== null && k !== undefined && !seen.has(k) && !keep.has(k)) hid.add(k);
       });
       want[NAMES.nodeVisSets[0]] = Array.from(hid);
     }
