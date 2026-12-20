@@ -2059,6 +2059,12 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             log.push(format!("{q}.{col} reset"));
         } else {
             let val = c["value"].as_str().map(String::from).unwrap_or_else(|| c["value"].to_string());
+            // 有候选的列(如来源)只能填候选里的值; 要新值先改模板(bom_template 的 options)
+            if let Some(tc) = st.tpl.columns.iter().find(|x| x.id == col && !x.options.is_empty()) {
+                if !val.is_empty() && !tc.options.contains(&val) {
+                    return Err(format!("{} must be one of: {} (add new values to the column's options in the template)", tc.header, tc.options.join(" / ")));
+                }
+            }
             st.edits.set_cell(&k, &col, &val, "\u{0}");
             log.push(format!("{q}.{col} = {val}"));
         }
@@ -2293,7 +2299,7 @@ fn suppliers_tool(a: &Value) -> Result<Value, String> {
                 .filter_map(|c| {
                     let header = c["header"].as_str().or_else(|| c.as_str())?.to_string();
                     let id = c["id"].as_str().map(String::from).unwrap_or_else(|| header.to_lowercase().chars().map(|ch| if ch.is_alphanumeric() { ch } else { '_' }).collect());
-                    Some(pla_ui::bom_table::Col { id, header, source: Some("field".into()), formula: None, default: c["default"].as_str().map(String::from), sum: false })
+                    Some(pla_ui::bom_table::Col { id, header, source: Some("field".into()), formula: None, default: c["default"].as_str().map(String::from), sum: false, options: Vec::new() })
                 })
                 .collect()
         })
@@ -2766,7 +2772,7 @@ fn val_str(v: &Value) -> Option<String> {
 
 /// 一列的 JSON → Col(在 old 上改; null = 去掉该项)。
 fn tpl_col(v: &Value, old: Option<&pla_ui::bom_table::Col>) -> Result<pla_ui::bom_table::Col, String> {
-    let mut c = old.cloned().unwrap_or(pla_ui::bom_table::Col { id: String::new(), header: String::new(), source: None, formula: None, default: None, sum: false });
+    let mut c = old.cloned().unwrap_or(pla_ui::bom_table::Col { id: String::new(), header: String::new(), source: None, formula: None, default: None, sum: false, options: Vec::new() });
     if let Some(x) = v["id"].as_str() {
         c.id = x.trim().to_string();
     }
@@ -2790,6 +2796,10 @@ fn tpl_col(v: &Value, old: Option<&pla_ui::bom_table::Col>) -> Result<pla_ui::bo
     }
     if let Some(b) = v["sum"].as_bool() {
         c.sum = b;
+    }
+    // 候选值: 非空 = 单选(BOM 里只能从这里选), [] = 自由填写
+    if let Some(xs) = v["options"].as_array() {
+        c.options = xs.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
     }
     if c.header.is_empty() {
         c.header = c.id.clone();

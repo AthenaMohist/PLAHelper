@@ -30,7 +30,13 @@ pub struct Col {
     /// 合计行里对这一列求和。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sum: bool,
+    /// 候选值(非空 = 单选下拉, 只能从这里选; 要加新值改模板)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
 }
+
+/// 来源列的默认候选(老模板没写 options 时补上并写回文件, 用户 2026-12-20: 来源是单选)。
+pub const ORIGIN_OPTIONS: [&str; 3] = ["自制", "代工", "采购"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Template {
@@ -41,7 +47,8 @@ pub struct Template {
 pub const BUILTIN_NAME: &str = "OYM";
 
 fn col(id: &str, header: &str, source: Option<&str>, formula: Option<&str>, default: Option<&str>, sum: bool) -> Col {
-    Col { id: id.into(), header: header.into(), source: source.map(String::from), formula: formula.map(String::from), default: default.map(String::from), sum }
+    let options = if id == "origin" { ORIGIN_OPTIONS.iter().map(|s| s.to_string()).collect() } else { Vec::new() };
+    Col { id: id.into(), header: header.into(), source: source.map(String::from), formula: formula.map(String::from), default: default.map(String::from), sum, options }
 }
 
 /// 内置模板: OYM testbed BOM 的列与公式(总数量 = 一套用量 × 套数; unit quantity = ⌈总数量 × 冗余系数 ÷ pcs/unit⌉; total cost = unit quantity × unit price)。
@@ -98,9 +105,14 @@ pub fn list_in(dir: &Path) -> Vec<String> {
 
 pub fn load_in(dir: &Path, name: &str) -> Result<Template, String> {
     let txt = std::fs::read_to_string(path_in(dir, name)).map_err(|e| e.to_string())?;
-    let t: Template = serde_json::from_str(txt.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+    let mut t: Template = serde_json::from_str(txt.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     if t.columns.is_empty() {
         return Err("no columns".into());
+    }
+    // 老模板: 来源列补上候选并写回(之后在模板里改候选)
+    if let Some(c) = t.columns.iter_mut().find(|c| c.id == "origin" && c.options.is_empty()) {
+        c.options = ORIGIN_OPTIONS.iter().map(|s| s.to_string()).collect();
+        let _ = write_in(dir, name, &t);
     }
     Ok(t)
 }
