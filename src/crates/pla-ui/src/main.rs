@@ -9018,16 +9018,17 @@ impl PlaApp {
                         let voff: f32 = ui.data(|d| d.get_temp::<f32>(voff_id)).unwrap_or(0.0);
                         let mut fz_off = voff;
                         let mut rt_off = voff;
+                        // 表头冻结(用户 2026-12-20): 表头单独一个 Grid 放在滚动区外面, 列宽都是固定的 ws[j] 所以和表体对齐;
+                        // 右边表头跟着表体横向滚(偏移下一帧跟上)
+                        let hoff_id = egui::Id::new("bom-hoff");
+                        let hoff: f32 = ui.data(|d| d.get_temp::<f32>(hoff_id)).unwrap_or(0.0);
+                        let mut rt_hoff = hoff;
+                        let head_h = RH + 2.0 + 3.0;
+                        let body_h = (tbl_h - head_h).max(120.0);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         // 冻结块: 序号 + 前 nf 列
-                        fz_off = egui::ScrollArea::vertical()
-                            .id_salt("bom-fz")
-                            .max_height(tbl_h)
-                            .auto_shrink([true, true])
-                            .vertical_scroll_offset(voff)
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                            .show(ui, |ui| {
-                        egui::Grid::new("bom-grid-frozen").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                        egui::Grid::new("bom-grid-frozen-h").min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let mut all = !row_keys.is_empty() && row_keys.iter().all(|k| sel.contains(k));
                                 if ui.checkbox(&mut all, "").on_hover_text(tr("全选 / 全不选", "Select all / none")).changed() {
@@ -9043,6 +9044,15 @@ impl PlaApp {
                                 head(ui, j, &mut ws[j]);
                             }
                             ui.end_row();
+                        });
+                        fz_off = egui::ScrollArea::vertical()
+                            .id_salt("bom-fz")
+                            .max_height(body_h)
+                            .auto_shrink([true, true])
+                            .vertical_scroll_offset(voff)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                        egui::Grid::new("bom-grid-frozen").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
                             for (i, r) in rows.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     let mut on = sel.contains(&r.key);
@@ -9082,24 +9092,40 @@ impl PlaApp {
                             .state
                             .offset
                             .y;
+                        });
                         if nf > 0 {
                             ui.separator();
                         }
                         // 右边让出整个面板滚动条的位置: 不然表格的纵向条和面板的叠在一起, 点不到(用户 2026-12-20)
                         let gutter = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin + ui.spacing().scroll.bar_inner_margin + 6.0;
-                        rt_off = egui::ScrollArea::both()
+                        let rt_w = (ui.available_width() - gutter).max(120.0);
+                        ui.vertical(|ui| {
+                        // 右边表头: 不能自己滚(滚轮 / 拖都不响应), 横向偏移跟表体
+                        egui::ScrollArea::horizontal()
+                            .id_salt("bom-hh")
+                            .max_width(rt_w)
+                            .auto_shrink([false, true])
+                            .horizontal_scroll_offset(hoff)
+                            .enable_scrolling(false)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .show(ui, |ui| {
+                            egui::Grid::new("bom-grid-h").min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
+                                for j in nf..cols.len() {
+                                    head(ui, j, &mut ws[j]);
+                                }
+                                // 留足宽度(≥ 表体最后的"库"列 + 纵向滚动条), 不然表头能滚的距离比表体短, 滚到最右会错位
+                                ui.allocate_space(egui::vec2(260.0, 1.0));
+                                ui.end_row();
+                            });
+                        });
+                        let rt = egui::ScrollArea::both()
                             .id_salt("bom-h")
-                            .max_height(tbl_h)
-                            .max_width((ui.available_width() - gutter).max(120.0))
+                            .max_height(body_h)
+                            .max_width(rt_w)
                             .auto_shrink([false, true])
                             .vertical_scroll_offset(voff)
                             .show(ui, |ui| {
                             egui::Grid::new("bom-grid").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
-                                for j in nf..cols.len() {
-                                    head(ui, j, &mut ws[j]);
-                                }
-                                ui.label("");
-                                ui.end_row();
                                 for (i, r) in rows.iter().enumerate() {
                                     for j in nf..cols.len() {
                                         cell(ui, r, j, ws[j]);
@@ -9307,9 +9333,15 @@ impl PlaApp {
                             });
                         })
                         .state
-                        .offset
-                        .y;
+                        .offset;
+                        rt_off = rt.y;
+                        rt_hoff = rt.x;
                         });
+                        });
+                        if (rt_hoff - hoff).abs() > 0.5 {
+                            ui.data_mut(|d| d.insert_temp(hoff_id, rt_hoff));
+                            ui.ctx().request_repaint();
+                        }
                         // 组件树: 展开 / 收起 + 右键「作为底层」(当前配置里; 模型视图存在 Edits.leaf)
                         if let Some(n) = tree_toggle {
                             if !collapsed.remove(&n) {
