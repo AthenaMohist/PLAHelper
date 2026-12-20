@@ -726,6 +726,33 @@ pub fn member_groups(member: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 一行在模型里对应的实体(当前版本 id, 在视口里选中用; 用户 2026-12-20):
+/// 零件行 = 这个零件的全部实例; 组件 / 整组行(@grp:) = 这个组件(含内容相同的另一份)里的全部实体; 手动行 / 虚拟组件 = 空。
+pub fn row_solids(scan: &Value, marks: &[String], row_key: &str) -> Vec<String> {
+    let sid = |m: &Value| match &m["solid"] {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let members = || scan["lines"].as_array().into_iter().flatten().flat_map(|l| l["members"].as_array().into_iter().flatten());
+    let mut out: Vec<String> = Vec::new();
+    if let Some(mark) = row_key.strip_prefix(GROUP_KEY) {
+        let kset = Kits::resolve(scan, marks);
+        for m in members() {
+            let hit = member_groups(m).iter().any(|(id, name)| id == mark || kset.mark_of(id, name).as_deref() == Some(mark));
+            if hit {
+                out.extend(sid(m));
+            }
+        }
+    } else {
+        for l in scan["lines"].as_array().into_iter().flatten().filter(|l| l["key"].as_str() == Some(row_key)) {
+            out.extend(l["members"].as_array().into_iter().flatten().filter_map(sid));
+        }
+    }
+    out.dedup();
+    out
+}
+
 /// 标记的组件 + 内容相同的组(用户 2026-12-20: testjig 里 index1/newindex.001 与 index2/newindex 是同一个模组,
 /// 不该标两次)。内容 = 组里各零件 key 及个数(含子组里的); 与某个标记的组内容完全一样、又不是它的上 / 下级的组, 算这个组件的另一份。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1503,6 +1530,24 @@ mod tests {
             { "key": "screw", "name": "M2", "qty": 8, "material": "", "path": "",
               "members": [m("s1", &m1), m("s2", &m1), m("s3", &m2), m("s4", &m2), m("s5", &p), m("s6", &p), m("s7", &p), m("s8", &p)] },
         ]})
+    }
+
+    #[test]
+    fn row_solids_cover_instances_and_kit_copies() {
+        let mut scan = tree_scan();
+        for l in scan["lines"].as_array_mut().unwrap() {
+            for m in l["members"].as_array_mut().unwrap() {
+                m["solid"] = json!(format!("v{}", m["id"].as_str().unwrap()));
+            }
+        }
+        let marks: Vec<String> = vec!["1".into(), "11".into()];
+        assert_eq!(row_solids(&scan, &marks, "arm"), vec!["va1", "va2"]);
+        // 组件 11 的另一份是组 12(内容一样): 两份都选
+        let mut k = row_solids(&scan, &marks, &group_key("11"));
+        k.sort();
+        assert_eq!(k, vec!["va1", "va2", "vc1", "vc2", "vs1", "vs2", "vs3", "vs4"]);
+        assert!(row_solids(&scan, &marks, "manual:1").is_empty());
+        assert!(row_solids(&scan, &marks, "@vk:1").is_empty());
     }
 
     #[test]

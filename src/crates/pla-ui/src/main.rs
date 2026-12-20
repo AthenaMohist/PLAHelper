@@ -8848,6 +8848,8 @@ impl PlaApp {
                         let ws0 = ws.clone();
                         const RH: f32 = 20.0;
                         // 料号列: 两行用了同一个料号 → 红底高亮(用户 2026-12-18; pn_dups 在搜索筛选前按全表算)
+                        // 右键「在视口里选中」: 行 key(表格画完后再发选择命令)
+                        let sel_act: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
                         let mut cell = |ui: &mut egui::Ui, r: &pla_ui::bom_table::Row, j: usize, w: f32| {
                             let c = &cols[j];
                             let val = &r.cells[j];
@@ -8939,8 +8941,12 @@ impl PlaApp {
                                 let is_vk = r.kit_id.as_deref().is_some_and(|k| k.starts_with(pla_ui::bom_table::VKIT_PREFIX));
                                 let reparented = r.kit_id.as_ref().is_some_and(|k| !is_vk && cfg_parented.contains(k));
                                 let moved_here = r.kit_id.is_none() && cfg_moved.contains(&(r.key.clone(), r.parent_kit.clone()));
-                                if r.kit_id.is_some() || moved_here {
+                                if !r.manual {
                                     te.context_menu(|ui| {
+                                        sel_menu_item(ui, r, &sel_act);
+                                        if r.kit_id.is_some() || moved_here {
+                                            ui.separator();
+                                        }
                                         if let Some(kid) = &r.kit_id {
                                             let mut leaf = !r.expandable;
                                             let cb = ui.add_enabled(!r.forced_leaf, egui::Checkbox::new(&mut leaf, tr("作为底层(不展开)", "Leaf (not expandable)")));
@@ -8964,6 +8970,8 @@ impl PlaApp {
                                         }
                                     });
                                 }
+                            } else if !r.manual {
+                                te.context_menu(|ui| sel_menu_item(ui, r, &sel_act));
                             }
                             if dup {
                                 mark_dup(ui, &te);
@@ -9072,8 +9080,11 @@ impl PlaApp {
                                         *sel_anchor = Some(i);
                                     }
                                     let txt = if r.manual { egui::RichText::new(format!("{}*", i + 1)).color(COL_MUTED) } else { egui::RichText::new(format!("{}", i + 1)) };
-                                    fixed_label(ui, 22.0, if on { txt.color(COL_ACCENT) } else { txt })
-                                        .on_hover_text(if r.manual { tr("手动行(模型里没有)", "Manual row (not in the model)") } else { "" });
+                                    let nl = fixed_label(ui, 22.0, if on { txt.color(COL_ACCENT) } else { txt });
+                                    if !r.manual {
+                                        nl.context_menu(|ui| sel_menu_item(ui, r, &sel_act));
+                                    }
+                                    nl.on_hover_text(if r.manual { tr("手动行(模型里没有)", "Manual row (not in the model)") } else { tr("右键: 在视口里选中", "Right-click: select in the viewport") });
                                 });
                                 for j in 0..nf {
                                     cell(ui, r, j, ws[j]);
@@ -9343,6 +9354,16 @@ impl PlaApp {
                             ui.ctx().request_repaint();
                         }
                         // 组件树: 展开 / 收起 + 右键「作为底层」(当前配置里; 模型视图存在 Edits.leaf)
+                        // 右键「在视口里选中」: 走选择命令(和手点同一条链路, 一个撤销步)
+                        if let Some(key) = sel_act.borrow_mut().take() {
+                            let ids = pla_ui::bom_table::row_solids(&v, &self.bom_edits.pcba, &key);
+                            if ids.is_empty() {
+                                self.set_notice((false, tr("这一行在模型里找不到实体(扫描结果太旧? 先重新扫描)", "No solids found for this row (stale scan? rescan first)").into()));
+                            } else {
+                                let entries = ids.into_iter().map(|id| pla_bridge::cdp::ApplyEntry { kind: "solid".into(), id, key: None, camera: None }).collect();
+                                self.send_apply(entries);
+                            }
+                        }
                         if let Some(n) = tree_toggle {
                             if !collapsed.remove(&n) {
                                 collapsed.insert(n);
@@ -12621,6 +12642,17 @@ fn supplier_pick(ui: &mut egui::Ui, id: impl std::hash::Hash, name: &mut String,
             }
         });
     });
+}
+
+/// BOM 行右键菜单的「在视口里选中」(用户 2026-12-20): 零件 = 全部实例, 组件 = 组件里的全部零件; 虚拟组件不在模型里, 灰掉。
+fn sel_menu_item(ui: &mut egui::Ui, r: &pla_ui::bom_table::Row, act: &std::cell::RefCell<Option<String>>) {
+    let vk = r.kit_id.as_deref().is_some_and(|k| k.starts_with(pla_ui::bom_table::VKIT_PREFIX));
+    let text = if r.kit_id.is_some() { tr("在视口里选中这个组件的所有零件", "Select all parts of this kit in the viewport") } else { tr("在视口里选中这个零件(所有实例)", "Select this part in the viewport (all instances)") };
+    let b = ui.add_enabled(!vk, egui::Button::new(text)).on_disabled_hover_text(tr("虚拟组件只在 BOM 里, 模型里没有对应的组", "A virtual kit exists only in the BOM; there is no group in the model"));
+    if b.clicked() {
+        *act.borrow_mut() = Some(r.key.clone());
+        ui.close_menu();
+    }
 }
 
 fn fixed_label(ui: &mut egui::Ui, w: f32, text: egui::RichText) -> egui::Response {
