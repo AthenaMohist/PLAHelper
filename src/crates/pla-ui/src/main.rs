@@ -231,6 +231,8 @@ struct PlaApp {
     bom_vk_kind: String,
     /// 配置改名的输入框(Some = 正在改)。
     bom_cfg_rename: Option<String>,
+    /// 当前 BOM 范围对应的模型配置(BOM 配置的可见性前提); 缓存 2 s, 扫描回包 / 换文档时清掉。
+    bom_mscope: Option<(Instant, Result<String, String>)>,
     bom_batch_col: String,
     bom_batch_val: String,
     /// B4 零件库: BOM 窗口标签(0 清单 / 1 零件库); 库内容 + 修改时间 / 上次检查(外部改了热生效);
@@ -2773,6 +2775,7 @@ impl PlaApp {
             bom_vk_name: String::new(),
             bom_vk_kind: String::new(),
             bom_cfg_rename: None,
+            bom_mscope: None,
             bom_batch_col: String::new(),
             bom_batch_val: String::new(),
             bom_tab: 0,
@@ -3331,6 +3334,7 @@ impl PlaApp {
                         }
                         self.bom_result = Some(result);
                         self.bom_result_scope = scope;
+                        self.bom_mscope = None;
                         match queue.pop_front() {
                             Some(next) => {
                                 self.bom_batch = Some((queue, done));
@@ -3341,6 +3345,7 @@ impl PlaApp {
                     } else {
                         self.bom_result = Some(result);
                         self.bom_result_scope = scope;
+                        self.bom_mscope = None;
                     }
                     self.asm_after_scan();
                 }
@@ -5470,6 +5475,22 @@ impl PlaApp {
         self.lib_tick();
         let (rows, totals) = pla_ui::bom_table::build_tree(scan, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
         pla_ui::bom::export_text(&self.doc_key, scope_label, &pla_ui::bom_table::to_csv(&self.bom_tpl, &rows, &totals))
+    }
+
+    /// 当前 BOM 结果对应哪个模型配置: 按配置扫的 = 那个配置; 按当前可见扫的 = 可见集合恰好等于的那个配置, 对不上 = 报警文字。
+    fn bom_model_scope(&mut self) -> Result<String, String> {
+        if let Some((at, r)) = &self.bom_mscope {
+            if at.elapsed() < Duration::from_secs(2) {
+                return r.clone();
+            }
+        }
+        let r = match (&self.bom_result, &self.bom_result_scope) {
+            (Some(Ok(_)), Some(cf)) => Ok(cf.clone()),
+            (Some(Ok(scan)), None) => pla_ui::configs::match_visible(&self.doc_key, &pla_ui::configs::scan_ids(scan)),
+            _ => Err(tr("先扫描 BOM", "Scan the BOM first").to_string()),
+        };
+        self.bom_mscope = Some((Instant::now(), r.clone()));
+        r
     }
 
     fn bom_scope_label(scope: &Option<String>) -> String {
@@ -8163,6 +8184,14 @@ impl PlaApp {
                     }
                     Some(Ok(v)) => {
                         let v = v.clone();
+                        // BOM 配置的可见性前提: 当前范围 → 模型配置; 当前 BOM 配置能不能改(属于别的模型配置 / 可见性被手动改过 → 不能)
+                        let mscope = self.bom_model_scope();
+                        let cfg_guard: Result<String, String> = match (&mscope, self.bom_edits.config()) {
+                            (Err(e), _) => Err(e.clone()),
+                            (Ok(s), Some(c)) if !c.model_config.is_empty() && c.model_config != *s => Err(t!("BOM 配置「{}」属于模型配置「{}」, 当前范围是「{s}」: 先切到「{}」再改", "BOM configuration {} belongs to model configuration {}, the current scope is {s}: switch to {} first", c.name, c.model_config, c.model_config)),
+                            (Ok(s), _) => Ok(s.clone()),
+                        };
+                        let mut want_scope: Option<String> = None;
                         let (rows, totals) = pla_ui::bom_table::build_tree(&v, &self.bom_tpl, &self.bom_edits, &self.lib, self.bom_edits.config());
                         let lib_list: Vec<(String, String)> = self.lib.entries.iter().map(|e| (e.key(), e.name.clone())).collect();
                         let model_names: std::collections::HashMap<String, String> = v["lines"].as_array().into_iter().flatten().map(|l| (l["key"].as_str().unwrap_or("").to_string(), l["name"].as_str().unwrap_or("").to_string())).collect();
@@ -8220,8 +8249,16 @@ impl PlaApp {
                                     }
                                 });
                                 if ui.small_button(tr("新建(复制当前)", "New (copy current)")).on_hover_text(tr("新建一个配置, 层级 / 底层设置从当前视图复制; 之后拖拽改层级、多选新建组件, 只在这个配置里生效", "New configuration copying the current view's levels / leaf settings; then drag rows or group selected rows into new kits - only in that configuration")).clicked() {
-                                    let from = if act.is_empty() { None } else { Some(act.clone()) };
-                                    act = self.bom_edits.add_config(from.as_deref());
+                                    match &mscope {
+                                        Ok(m) => {
+                                            let from = if act.is_empty() { None } else { Some(act.clone()) };
+                                            act = self.bom_edits.add_config(from.as_deref());
+                                            if let Some(c) = self.bom_edits.configs.iter_mut().find(|c| c.name == act) {
+                                                c.model_config = m.clone();
+                                            }
+                                        }
+                                        Err(e) => rename_err = Some(t!("不能新建 BOM 配置: {e}", "Can't create a BOM configuration: {e}")),
+                                    }
                                 }
                                 if !act.is_empty() {
                                     match &mut self.bom_cfg_rename {
@@ -8270,12 +8307,32 @@ impl PlaApp {
                                 };
                                 ui.label(egui::RichText::new(hint).size(11.0).color(COL_MUTED));
                             });
+                            // 可见性前提(用户 2026-12-20): BOM 配置只在它的模型配置下有意义
+                            let mc = self.bom_edits.config_named(&act).map(|c| c.model_config.clone()).unwrap_or_default();
+                            ui.horizontal_wrapped(|ui| match (&mscope, act.is_empty()) {
+                                (Ok(s), _) if mc.is_empty() || mc == *s => {
+                                    ui.label(egui::RichText::new(t!("模型配置: {s}", "Model configuration: {s}")).size(11.0).color(COL_MUTED));
+                                }
+                                (_, false) if !mc.is_empty() => {
+                                    ui.label(egui::RichText::new(t!("⚠ 这个 BOM 配置属于模型配置「{mc}」, 当前范围不是它: 层级 / 数量可能对不上, 不能编辑", "⚠ This BOM configuration belongs to model configuration {mc}, which is not the current scope: levels / quantities may not fit, editing is blocked")).color(COL_RED));
+                                    if ui.small_button(t!("切到「{mc}」", "Switch to {mc}")).on_hover_text(tr("BOM 范围改成这个模型配置(按它存的可见零件扫, 不改 Plasticity 里的显示)", "Set the BOM scope to that model configuration (scans its saved visible parts; the display in Plasticity is not changed)")).clicked() {
+                                        want_scope = Some(mc.clone());
+                                    }
+                                }
+                                (Err(e), _) if !names.is_empty() || !act.is_empty() => {
+                                    ui.label(egui::RichText::new(format!("⚠ {e}")).color(COL_RED));
+                                }
+                                _ => {}
+                            });
                             if let Some(e) = rename_err {
                                 // (link_search 还借着 self 的一个字段: 直接写提示字段)
                                 self.notice = Some((true, e));
                                 self.notice_at = Instant::now();
                             }
                             if act != self.bom_edits.active_config {
+                                if !mc.is_empty() && mscope.as_ref().ok() != Some(&mc) {
+                                    want_scope = Some(mc.clone());
+                                }
                                 self.bom_edits.active_config = act;
                                 self.bom_cell_buf.clear();
                                 edits_changed = true;
@@ -8283,6 +8340,7 @@ impl PlaApp {
                             // 拖零件后问挪几个
                             let mut close_dlg = false;
                             let mut created_notice: Option<String> = None;
+                            let mut guard_alarm: Option<String> = None;
                             if let Some((key, from, to, max, qty)) = &mut self.bom_move_dlg {
                                 let nm = |id: &str| -> String {
                                     if id.is_empty() {
@@ -8298,9 +8356,16 @@ impl PlaApp {
                                         ui.label(egui::RichText::new(t!("把「{pname}」从「{fname}」挪到「{tname}」", "Move \"{pname}\" from \"{fname}\" to \"{tname}\"")).strong().color(COL_ACCENT));
                                         ui.add(egui::DragValue::new(qty).range(1..=*max));
                                         ui.label(t!("个(一套里共 {max} 个)", "(of {max} per set)"));
-                                        if ui.button(tr("确定", "OK")).clicked() {
+                                        let ok = ui.button(tr("确定", "OK")).clicked();
+                                        if ok && cfg_guard.is_err() {
+                                            guard_alarm = cfg_guard.clone().err();
+                                            close_dlg = true;
+                                        } else if let (true, Ok(m)) = (ok, &cfg_guard) {
                                             let (k, f, t_, q) = (key.clone(), from.clone(), to.clone(), *qty);
                                             let (c, created) = self.bom_edits.config_for_edit();
+                                            if c.model_config.is_empty() {
+                                                c.model_config = m.clone();
+                                            }
                                             c.move_part(&k, &f, &t_, q);
                                             if !t_.is_empty() {
                                                 c.leaf.insert(t_, false);
@@ -8322,6 +8387,10 @@ impl PlaApp {
                             }
                             if let Some(n) = created_notice {
                                 self.notice = Some((false, t!("模型视图不改层级 —— 已新建配置「{n}」", "The model view keeps its levels - created configuration {n}")));
+                                self.notice_at = Instant::now();
+                            }
+                            if let Some(e) = guard_alarm {
+                                self.notice = Some((true, e));
                                 self.notice_at = Instant::now();
                             }
                         }
@@ -9136,11 +9205,16 @@ impl PlaApp {
                             }
                         }
                         ui.data_mut(|d| d.insert_temp(collapsed_id, collapsed));
+                        let mut cfg_notice: Option<(bool, String)> = None;
                         if let Some((kid, leaf)) = leaf_set {
                             let active = self.bom_edits.active_config.clone();
                             match self.bom_edits.configs.iter_mut().find(|c| !active.is_empty() && c.name == active) {
+                                Some(_) if cfg_guard.is_err() => cfg_notice = cfg_guard.clone().err().map(|e| (true, e)),
                                 Some(c) => {
                                     c.leaf.insert(kid, leaf);
+                                    if let (true, Ok(m)) = (c.model_config.is_empty(), &cfg_guard) {
+                                        c.model_config = m.clone();
+                                    }
                                 }
                                 None => {
                                     self.bom_edits.leaf.insert(kid, leaf);
@@ -9148,8 +9222,20 @@ impl PlaApp {
                             }
                             edits_changed = true;
                         }
-                        // ---- 配置: 拖放 / 右键 / 新建组件(模型视图时先自动新建配置) ----
-                        let mut cfg_notice: Option<(bool, String)> = None;
+                        // ---- 配置: 拖放 / 右键 / 新建组件(模型视图时先自动新建配置); 可见性前提不满足 → 报警不改 ----
+                        let structural = drop_act.is_some() || root_drop.is_some() || ctx_act.is_some() || vk_create;
+                        let (drop_act, root_drop, ctx_act, vk_create) = match &cfg_guard {
+                            Err(e) if structural => {
+                                cfg_notice = Some((true, t!("BOM 配置没改: {e}", "BOM configuration unchanged: {e}")));
+                                (None, None, None, false)
+                            }
+                            _ => (drop_act, root_drop, ctx_act, vk_create),
+                        };
+                        let claim = |c: &mut pla_ui::bom_table::BomConfig| {
+                            if let (true, Ok(m)) = (c.model_config.is_empty(), &cfg_guard) {
+                                c.model_config = m.clone();
+                            }
+                        };
                         let created_msg = |n: &str| t!("模型视图不改层级 —— 已新建配置「{n}」并切过去", "The model view keeps its levels - created configuration {n} and switched to it");
                         let sel_items = |rows: &[pla_ui::bom_table::Row], sel: &std::collections::BTreeSet<String>| -> Vec<BomDrag> {
                             let sel_kits: Vec<&String> = rows.iter().filter(|r| sel.contains(&r.key)).filter_map(|r| r.kit_id.as_ref()).collect();
@@ -9176,6 +9262,7 @@ impl PlaApp {
                                 }
                             } else if !items.is_empty() {
                                 let (c, created) = self.bom_edits.config_for_edit();
+                                claim(c);
                                 for it in &items {
                                     match &it.kit {
                                         Some(k) if *k != to => c.reparent(k, &to),
@@ -9195,6 +9282,7 @@ impl PlaApp {
                         if let Some((op, a, b)) = ctx_act {
                             let active = self.bom_edits.active_config.clone();
                             if let Some(c) = self.bom_edits.configs.iter_mut().find(|c| c.name == active) {
+                                claim(c);
                                 match op {
                                     0 => c.restore_kit(&a),
                                     1 => c.remove_virtual(&a),
@@ -9221,6 +9309,7 @@ impl PlaApp {
                                 self.bom_edits.parts.entry(id.clone()).or_default().insert("origin".into(), "自制".into());
                                 let name = self.bom_vk_name.trim().to_string();
                                 let (c, created) = self.bom_edits.config_for_edit();
+                                claim(c);
                                 c.add_virtual(&id, &name, &parent);
                                 c.leaf.insert(id.clone(), false);
                                 for it in &items {
@@ -9243,6 +9332,11 @@ impl PlaApp {
                         }
                         if let Some(n) = cfg_notice {
                             self.set_notice(n);
+                        }
+                        if let Some(s) = want_scope {
+                            self.set_notice((false, t!("BOM 范围切到模型配置「{s}」(按它存的可见零件扫)", "BOM scope switched to model configuration {s} (scanning its saved visible parts)")));
+                            self.bom_scope = Some(s.clone());
+                            self.bom_scan(Some(s));
                         }
                         // 哪边滚了就以哪边为准, 下一帧另一边跟上
                         let new_off = if (rt_off - voff).abs() > 0.5 { rt_off } else { fz_off };
@@ -11722,6 +11816,7 @@ impl PlaApp {
         self.cfg_update_target = None;
         self.bom_result = None;
         self.bom_result_scope = None;
+        self.bom_mscope = None;
         self.bom_scope = None;
         self.bom_busy = false;
         self.bom_pending_scope = None;

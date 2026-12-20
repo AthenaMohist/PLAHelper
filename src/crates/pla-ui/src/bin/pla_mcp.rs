@@ -1373,7 +1373,7 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             let geom = call(pla_bridge::shim::api::ASM_GEOM, &json!({}))?;
             let edits = pla_ui::bom_table::load_edits(&d.key);
             let lib = pla_ui::parts_lib::load_in(&pla_ui::parts_lib::dir());
-            let (n, kept) = asm::replan(&mut data, &scan, &geom, &edits, &lib)?;
+            let (n, kept) = asm::replan(&d.key, &mut data, &scan, &geom, &edits, &lib)?;
             save(&data)?;
             Ok(json!({ "planned": n, "kept_manual": kept, "bound_bom_config": data.bom_config, "assembly": asm_json(&data) }))
         }
@@ -1390,6 +1390,7 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
                 }
                 let (scan, _) = doc_scan(d, None)?;
                 let lib = pla_ui::parts_lib::load_in(&pla_ui::parts_lib::dir());
+                asm::bind_scope_check(&d.key, &scan, edits.config_named(name))?;
                 let tree = pla_ui::bom_table::kit_tree(&scan, &edits, &lib, edits.config_named(name));
                 asm::bind_check(&tree)?;
             }
@@ -1664,6 +1665,8 @@ fn table_json(d: &Doc, scan: &Value, st: &pla_ui::doc_jobs::DocState) -> Value {
         "suppliers": st.suppliers.list.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
         "processColumn": pla_ui::release::PROCESS_COL,
         "configs": st.edits.configs.iter().map(|c| c.name.clone()).collect::<Vec<_>>(), "active_config": st.edits.active_config,
+        // 每个 BOM 配置属于哪个模型配置(可见性前提; "" = 还没认领)
+        "config_model_configs": st.edits.configs.iter().map(|c| (c.name.clone(), Value::String(c.model_config.clone()))).collect::<serde_json::Map<_, _>>(),
         "tree": tree_json(scan, st, None),
     })
 }
@@ -1683,22 +1686,40 @@ fn bom_table_tool(d: &Doc, a: &Value) -> Result<Value, String> {
 
 /// bom_edit 的 config 参数: 新建 / 复制 / 改名 / 删除 / 切换配置, 底层设置, 组件改挂, 挪零件, 新建 / 删除虚拟组件, 放回原处。
 /// 组件写组件 id(组 id / @vk:n)或名字, "" = 根; 零件写行 key / 料号 / 名字。
-fn config_ops(st: &mut pla_ui::doc_jobs::DocState, scan: &Value, c: &Value, log: &mut Vec<String>) -> Result<(), String> {
+fn config_ops(st: &mut pla_ui::doc_jobs::DocState, scan: &Value, c: &Value, mscope: &Result<String, String>, log: &mut Vec<String>) -> Result<(), String> {
     use pla_ui::bom_table::{build, build_tree};
     let s = |k: &str| c[k].as_str().map(str::trim);
+    let new_cfg = |st: &mut pla_ui::doc_jobs::DocState| -> Result<String, String> {
+        let m = mscope.clone().map_err(|e| format!("can't create a BOM configuration: {e}"))?;
+        let made = st.edits.add_config(s("copy_from").filter(|x| !x.is_empty()));
+        if let Some(cf) = st.edits.configs.iter_mut().find(|x| x.name == made) {
+            cf.model_config = m;
+        }
+        Ok(made)
+    };
     if let Some(n) = s("name") {
         if !n.is_empty() && st.edits.config_named(n).is_none() {
             if c["create"].as_bool() != Some(true) {
                 return Err(format!("no BOM configuration {n:?} - pass create: true (configurations: {})", st.edits.configs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")));
             }
-            let made = st.edits.add_config(s("copy_from").filter(|x| !x.is_empty()));
+            let made = new_cfg(st)?;
             st.edits.rename_config(&made, n)?;
-            log.push(format!("configuration {n} created"));
+            log.push(format!("configuration {n} created (model configuration {})", mscope.as_deref().unwrap_or("")));
         }
         st.edits.active_config = n.to_string();
     } else if c["create"].as_bool() == Some(true) {
-        let made = st.edits.add_config(s("copy_from").filter(|x| !x.is_empty()));
-        log.push(format!("configuration {made} created"));
+        let made = new_cfg(st)?;
+        log.push(format!("configuration {made} created (model configuration {})", mscope.as_deref().unwrap_or("")));
+    }
+    // 结构修改: 可见性前提必须满足, 且 BOM 配置记的模型配置就是当前范围
+    let structural = ["leaf", "reparent", "move", "new_kit", "remove_kit", "restore_kit", "put_back"].iter().any(|k| !c[*k].is_null());
+    if structural {
+        let m = mscope.as_ref().map_err(|e| format!("BOM configuration unchanged: {e}"))?;
+        if let Some(cf) = st.edits.config() {
+            if !cf.model_config.is_empty() && cf.model_config != *m {
+                return Err(format!("BOM configuration {} belongs to model configuration {}, but the scope is {m}: pass scope: {:?}", cf.name, cf.model_config, cf.model_config));
+            }
+        }
     }
     if c["delete"].as_bool() == Some(true) {
         let n = st.edits.active_config.clone();
@@ -1805,6 +1826,9 @@ fn config_ops(st: &mut pla_ui::doc_jobs::DocState, scan: &Value, c: &Value, log:
     let (cf, created) = st.edits.config_for_edit();
     if let Some(n) = created {
         log.push(format!("the model view keeps its levels - created configuration {n}"));
+    }
+    if let (true, Ok(m)) = (cf.model_config.is_empty(), mscope) {
+        cf.model_config = m.clone();
     }
     for (k, to) in reparent {
         cf.reparent(&k, &to);
@@ -1956,7 +1980,12 @@ fn bom_edit_tool(d: &Doc, a: &Value) -> Result<Value, String> {
     }
     // BOM 配置(组件树的层级 / 底层 / 虚拟组件; 只在 BOM 里, 不动模型)
     if a["config"].is_object() {
-        config_ops(&mut st, &scan, &a["config"], &mut log)?;
+        // 可见性前提: 按模型配置扫的 = 那个配置; 按当前可见扫的 = 可见集合恰好等于的配置(对不上 = 不能建 / 改 BOM 配置)
+        let mscope = match a["scope"].as_str().filter(|s| !s.is_empty()) {
+            Some(cf) => Ok(cf.to_string()),
+            None => pla_ui::configs::match_visible(&d.key, &pla_ui::configs::scan_ids(&scan)),
+        };
+        config_ops(&mut st, &scan, &a["config"], &mscope, &mut log)?;
     }
     // 供应商自有列也能当列名用(填表面处理 / 颜色 …)
     let extra: Vec<pla_ui::bom_table::Col> = st.suppliers.list.iter().flat_map(|s| s.extra.clone()).collect();

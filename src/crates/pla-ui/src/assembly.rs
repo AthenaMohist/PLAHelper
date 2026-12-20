@@ -1073,9 +1073,22 @@ pub fn plan_bound(scan: &Value, geom: &Value, e: &crate::bom_table::Edits, lib: 
     Ok(a.steps)
 }
 
+/// 绑定 BOM 配置的可见性前提(用户 2026-12-20): scan = 当前可见零件的扫描; 必须正好是一个模型配置,
+/// BOM 配置记了模型配置的还必须就是那个。→ Ok(模型配置名) / Err(报警文字)。
+pub fn bind_scope_check(doc_key: &str, scan: &Value, cfg: Option<&crate::bom_table::BomConfig>) -> Result<String, String> {
+    let vis = crate::configs::match_visible(doc_key, &crate::configs::scan_ids(scan)).map_err(|e| format!("装配绑定 BOM 配置时, Plasticity 里显示的零件必须正好是一个模型配置 / With a bound BOM configuration the parts shown in Plasticity must be exactly one model configuration: {e}"))?;
+    match cfg {
+        Some(c) if !c.model_config.is_empty() && c.model_config != vis => Err(format!(
+            "BOM 配置「{}」属于模型配置「{}」, 但 Plasticity 里现在显示的是「{vis}」: 先应用「{}」 / BOM configuration {} belongs to model configuration {}, but Plasticity currently shows {vis}: apply {} first",
+            c.name, c.model_config, c.model_config, c.name, c.model_config, c.model_config
+        )),
+        _ => Ok(vis),
+    }
+}
+
 /// 自动规划(界面 / MCP 共用)。绑定了 BOM 配置 → 按层重排全部步骤(plan_bound); 否则全局按接触规划、保留人工步骤。
 /// 新步骤按零件(和搬运的组件)对上旧步骤, 带过去确定 / 虚线开关 / 说明 / 标题。返回 (步数, 保留的人工步数)。
-pub fn replan(data: &mut Assembly, scan: &Value, geom: &Value, edits: &crate::bom_table::Edits, lib: &crate::parts_lib::Library) -> Result<(usize, usize), String> {
+pub fn replan(doc_key: &str, data: &mut Assembly, scan: &Value, geom: &Value, edits: &crate::bom_table::Edits, lib: &crate::parts_lib::Library) -> Result<(usize, usize), String> {
     let mut nid = data.next_id;
     let (steps, kept) = match &data.bom_config {
         Some(name) => {
@@ -1083,6 +1096,7 @@ pub fn replan(data: &mut Assembly, scan: &Value, geom: &Value, edits: &crate::bo
             if !name.is_empty() && cfg.is_none() {
                 return Err(format!("绑定的 BOM 配置「{name}」不存在了 / The bound BOM configuration {name} no longer exists"));
             }
+            bind_scope_check(doc_key, scan, cfg)?;
             (plan_bound(scan, geom, edits, lib, cfg, &mut nid)?, 0)
         }
         None => {

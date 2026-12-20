@@ -385,7 +385,7 @@ impl PlaApp {
         };
         // 绑定了 BOM 配置 → 按组件树分层(最深一层先装); 否则全局按接触规划
         let edits = pla_ui::bom_table::load_edits(&self.doc_key);
-        let (n, kept) = match asm::replan(&mut self.asm.data, &scan, &geom, &edits, &self.lib) {
+        let (n, kept) = match asm::replan(&self.doc_key.clone(), &mut self.asm.data, &scan, &geom, &edits, &self.lib) {
             Ok(r) => r,
             Err(e) => {
                 self.set_notice((true, t!("自动规划: {e}", "Auto plan: {e}")));
@@ -567,8 +567,11 @@ impl PlaApp {
                 // 先查是不是一棵树(有扫描结果时; 没有就等规划时再查)
                 let why = match (&pick, &self.bom_result) {
                     (Some(name), Some(Ok(scan))) => {
-                        let tree = pla_ui::bom_table::kit_tree(scan, &self.bom_edits, &self.lib, self.bom_edits.config_named(name));
-                        asm::bind_check(&tree).err()
+                        let cfg = self.bom_edits.config_named(name);
+                        let tree = pla_ui::bom_table::kit_tree(scan, &self.bom_edits, &self.lib, cfg);
+                        // 按当前可见扫的才能查可见性前提(按模型配置扫的, 规划时再查)
+                        let vis = if self.bom_result_scope.is_none() { asm::bind_scope_check(&self.doc_key, scan, cfg).err() } else { None };
+                        vis.or_else(|| asm::bind_check(&tree).err())
                     }
                     _ => None,
                 };

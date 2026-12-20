@@ -280,6 +280,10 @@ pub struct BomConfig {
     /// 按顺序应用: 把 qty 个(一套里的总数)零件从一个上级挪到另一个。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<PartMove>,
+    /// 它属于哪个模型配置(可见性前提, 用户 2026-12-20): BOM 由可见零件决定, 层级只在这个可见集合下有意义。
+    /// 空 = 老数据, 第一次在某个模型配置下编辑时认领。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_config: String,
 }
 
 /// 配置里新建的组件(模型里没有这个组)。类别存在 Edits.kit_kind, 行填写存在 Edits.parts[id]。
