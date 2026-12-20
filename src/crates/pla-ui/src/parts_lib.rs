@@ -117,6 +117,9 @@ pub struct PnRule {
     /// 工具 / 耗材(C-9xxx)不属于某个项目, 用这个公共项目编号(用户 2026-12-18: MLX00000-C-9xxx)。
     #[serde(default = "default_tools_project")]
     pub tools_project: String,
+    /// 改过名的分类: 旧名 → 码(文档里存的旧类型名照样认; 用户 2026-12-21 在零件库里改分类名)。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub renamed: BTreeMap<String, String>,
 }
 
 fn default_tools_project() -> String {
@@ -126,15 +129,16 @@ fn default_tools_project() -> String {
 impl Default for PnRule {
     fn default() -> Self {
         let c: BTreeMap<String, String> = [
-            ("001", "塑胶 / 非金属件(机加 / 注塑 / 3D 打印 / 电木)"),
-            ("002", "金属件(机加 / 钣金 / 铸件)"),
+            // 用户 2026-12-21 在 OYM 模板里定的短名(原来的括号说明太啰嗦)
+            ("001", "塑胶 / 非金属件"),
+            ("002", "五金件"),
             ("003", "橡胶 / 硅胶 / 密封件"),
-            ("004", "标准紧固件(螺钉 / 螺母 / 垫片 / 销)"),
-            ("005", "传动 / 导向件(轴承 / 光轴 / 直线轴承 / 导轨)"),
-            ("006", "电子电气(线缆 / 连接器 / 传感器 / PCB)"),
-            ("007", "外购组件(快夹 / 合页 / 搭扣 / 气动件)"),
+            ("004", "标准紧固件"),
+            ("005", "传动 / 导向件"),
+            ("006", "电子电气"),
+            ("007", "外购组件"),
             ("008", "包装 / 标签 / 耗材"),
-            ("009", "配件工具(工具 / 量具)"),
+            ("009", "配件工具"),
             ("010", PCBA_CATEGORY),
             ("011", OTHER_STD_CATEGORY),
             ("012", SEMI_CATEGORY),
@@ -143,12 +147,12 @@ impl Default for PnRule {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        PnRule { prefix: "904".into(), digits: 3, categories: c, tools_project: default_tools_project() }
+        PnRule { prefix: "904".into(), digits: 3, categories: c, tools_project: default_tools_project(), renamed: BTreeMap::new() }
     }
 }
 
 /// PCBA 分类的说明(用户 2026-12-16: PCBA 是一个零件类型; 组标成 PCBA 后整组一个料号)。
-pub const PCBA_CATEGORY: &str = "PCBA(电路板组件, 整组一个料号)";
+pub const PCBA_CATEGORY: &str = "PCBA";
 /// 用户 2026-12-21 与 OYM 模板的类型合并后新加的三类: 其他标品(区别于紧固件等标品)、半成品、成品。
 pub const OTHER_STD_CATEGORY: &str = "其他标品";
 pub const SEMI_CATEGORY: &str = "半成品";
@@ -165,6 +169,38 @@ impl PnRule {
             }
         }
         changed
+    }
+
+    /// 分类改名(旧名记进 renamed, 文档里存的旧名照样认)。名字空 / 和别的分类重名 → 错。
+    pub fn rename_category(&mut self, code: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(pla_bridge::t!("分类名不能为空", "The category name cannot be empty"));
+        }
+        if self.categories.iter().any(|(k, v)| k != code && v == name) {
+            return Err(pla_bridge::t!("已经有叫「{name}」的分类", "A category named {name} already exists"));
+        }
+        let Some(old) = self.categories.get(code).cloned() else { return Err(format!("no category {code}")) };
+        if old != name {
+            self.renamed.retain(|k, _| k != name);
+            self.renamed.insert(old, code.to_string());
+            self.categories.insert(code.to_string(), name.to_string());
+        }
+        Ok(())
+    }
+
+    /// 新加一个分类(第一个空着的码, 从 001 起)。返回码。
+    pub fn add_category(&mut self, name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(pla_bridge::t!("分类名不能为空", "The category name cannot be empty"));
+        }
+        if self.categories.values().any(|v| v == name) {
+            return Err(pla_bridge::t!("已经有叫「{name}」的分类", "A category named {name} already exists"));
+        }
+        let code = (1..1000).map(|n| format!("{n:03}")).find(|c| !self.categories.contains_key(c)).ok_or("no free category code")?;
+        self.categories.insert(code.clone(), name.to_string());
+        Ok(code)
     }
 
     /// PCBA 的类型码: 说明里带 PCBA 的那个(用户的表可能改过码)。

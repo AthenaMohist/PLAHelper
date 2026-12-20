@@ -59,7 +59,7 @@ impl Template {
     }
 }
 
-/// 类型列的候选 = 零件库的分类表(按码排序)。改了返回 true。只改内存里的模板(候选跟着零件库走, 不写文件)。
+/// 类型列的候选 = 零件库的分类表(按码排序)。改了返回 true(调用方把模板写回文件, 两边保持一模一样)。
 pub fn sync_lib_options(t: &mut Template, lib: &crate::parts_lib::Library) -> bool {
     let names: Vec<String> = lib.pn_rule.categories.values().cloned().collect();
     let mut changed = false;
@@ -67,6 +67,14 @@ pub fn sync_lib_options(t: &mut Template, lib: &crate::parts_lib::Library) -> bo
         if c.options != names {
             c.options = names.clone();
             changed = true;
+        }
+        // 默认值跟着改名走(旧名 → 现在的分类名)
+        if let Some(d) = c.default.clone() {
+            let n = type_name(lib, &d);
+            if n != d {
+                c.default = Some(n);
+                changed = true;
+            }
         }
     }
     changed
@@ -88,7 +96,8 @@ pub fn type_code(lib: &crate::parts_lib::Library, v: &str) -> Option<String> {
     if let Some((k, _)) = cats.iter().find(|(_, n)| n.as_str() == v) {
         return Some(k.clone());
     }
-    TYPE_ALIASES.iter().find(|(a, _)| *a == v).map(|(_, c)| c.to_string()).filter(|c| cats.contains_key(c))
+    // 改过名的分类(旧名) → 早先的 OYM 类型名
+    lib.pn_rule.renamed.get(v).cloned().filter(|c| cats.contains_key(c)).or_else(|| TYPE_ALIASES.iter().find(|(a, _)| *a == v).map(|(_, c)| c.to_string()).filter(|c| cats.contains_key(c)))
 }
 
 /// 类型列显示的值: 认得的 → 零件库分类名; 认不得的原样(界面标红, 让人重选)。

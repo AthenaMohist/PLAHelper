@@ -633,6 +633,16 @@ mod tests {
         let cur = e.active_config.clone();
         e.add_config(Some(&cur));
         assert_eq!(row(&e, &lib).cells[ci("ManufactureMethod")], "钣金");
+        // 零件库里改分类名: 模板候选 / 默认跟着变, 旧名照样认
+        let mut t2 = t.clone();
+        t2.columns[ci("type")].default = Some("其他标品".into());
+        lib.pn_rule.rename_category("011", "通用标品").unwrap();
+        assert!(lib.pn_rule.rename_category("001", "通用标品").is_err());
+        assert!(bom_table::sync_lib_options(&mut t2, &lib));
+        assert!(t2.columns[ci("type")].options.contains(&"通用标品".to_string()));
+        assert_eq!(t2.columns[ci("type")].default.as_deref(), Some("通用标品"));
+        assert_eq!(bom_table::type_code(&lib, "其他标品").as_deref(), Some("011"));
+        assert_eq!(lib.pn_rule.add_category("新类").unwrap(), "014");
     }
 
     #[test]

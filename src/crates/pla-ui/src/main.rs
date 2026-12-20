@@ -214,6 +214,8 @@ struct PlaApp {
     lib_suggest_plan: Option<Vec<(bool, String, String, String)>>,
     /// 「写回零件库」确认表: (勾选, 行 key, 料号, [(列 id, 列名, 库里的值, 本文档的值)])
     lib_writeback_plan: Option<Vec<(bool, String, String, Vec<(String, String, String, String)>)>>,
+    /// 零件库「类型」编辑页(用户 2026-12-21): (码, 名字, 删掉) + 新类型输入框。
+    lib_types: Option<(Vec<(String, String, bool)>, String)>,
     bom_cell_buf: std::collections::HashMap<String, String>,
     /// BOM 多选(行 key)/ 上次点的行号(Shift 连选)/ 批量改的列 id 与值(用户 2026-12-15: BOM 里不能批量改)。
     bom_sel: std::collections::BTreeSet<String>,
@@ -2767,6 +2769,7 @@ impl PlaApp {
             proj_edit: false,
             lib_suggest_plan: None,
             lib_writeback_plan: None,
+            lib_types: None,
             bom_cell_buf: Default::default(),
             bom_sel: Default::default(),
             save_ask: None,
@@ -4877,6 +4880,89 @@ impl PlaApp {
 
     /// 「写回零件库」确认表(用户 2026-12-20): 每个料号列出要改的字段(库里 → 本文档), 勾选的写进库并去掉本文档的覆盖。
     /// 零件库是所有文档共用的: 写回后用到这个料号的文档都跟着变。
+    /// 零件库「类型」编辑页: 改名(旧名记下, 文档里的旧值照样认)/ 新加 / 删掉没有零件用到的。保存后 BOM 模板的类型候选跟着写成一样。
+    fn lib_types_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((rows, new_name)) = self.lib_types.as_mut() else { return };
+        let mut used: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for e in &self.lib.entries {
+            *used.entry(e.category.clone()).or_default() += 1;
+        }
+        ui.label(egui::RichText::new(tr("零件类型", "Part types")).strong());
+        ui.label(egui::RichText::new(tr("码 = 料号里的类型(定了就不改); 名字 = BOM「类型」列里显示和可选的值。改名后文档里存的旧名照样认。", "Code = the type in the part number (fixed); name = what the BOM Type column shows and offers. After a rename, old names stored in documents are still recognised.")).color(COL_MUTED).size(11.0));
+        let mut add = false;
+        egui::ScrollArea::vertical().id_salt("lib-types").max_height(ui.available_height() - 60.0).show(ui, |ui| {
+            egui::Grid::new("lib-types-g").num_columns(4).striped(true).spacing([10.0, 3.0]).show(ui, |ui| {
+                for h in [tr("码", "Code"), tr("名字", "Name"), tr("零件数", "Parts"), ""] {
+                    ui.label(egui::RichText::new(h).color(COL_MUTED).size(11.0));
+                }
+                ui.end_row();
+                for (code, name, del) in rows.iter_mut() {
+                    let n = used.get(code.as_str()).copied().unwrap_or(0);
+                    ui.label(egui::RichText::new(code.as_str()).monospace());
+                    ui.add_enabled(!*del, egui::TextEdit::singleline(name).desired_width(220.0));
+                    ui.label(n.to_string());
+                    if n == 0 {
+                        ui.checkbox(del, tr("删掉", "Delete"));
+                    } else {
+                        ui.label("");
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(new_name).hint_text(tr("新类型的名字", "New type name")).desired_width(220.0));
+            add = ui.add_enabled(!new_name.trim().is_empty(), egui::Button::new(tr("＋ 新类型", "+ New type"))).clicked();
+        });
+        if add {
+            let n = std::mem::take(new_name);
+            let mut tmp = self.lib.pn_rule.clone();
+            tmp.categories = rows.iter().map(|(k, v, _)| (k.clone(), v.clone())).collect();
+            match tmp.add_category(&n) {
+                Ok(code) => rows.push((code, n.trim().to_string(), false)),
+                Err(e) => self.notice = Some((true, e)),
+            }
+        }
+        let mut done: Option<bool> = None;
+        ui.horizontal(|ui| {
+            if ui.button(egui::RichText::new(tr("保存", "Save")).strong()).clicked() {
+                done = Some(true);
+            }
+            if ui.button(tr("取消", "Cancel")).clicked() {
+                done = Some(false);
+            }
+        });
+        match done {
+            Some(true) => {
+                let (rows, _) = self.lib_types.clone().unwrap_or_default();
+                let mut rule = self.lib.pn_rule.clone();
+                let mut err = None;
+                for (code, name, del) in &rows {
+                    if *del {
+                        rule.categories.remove(code);
+                    } else if !rule.categories.contains_key(code) {
+                        rule.categories.insert(code.clone(), name.trim().to_string());
+                    } else if let Err(e) = rule.rename_category(code, name) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                match err {
+                    Some(e) => self.notice = Some((true, e)),
+                    None => {
+                        self.lib.pn_rule = rule;
+                        self.lib_save();
+                        self.lib_types = None;
+                        self.bom_cell_buf.clear();
+                        self.notice = Some((false, tr("类型表已保存; BOM 模板的类型候选已跟着更新", "Type table saved; the BOM template's Type options follow").to_string()));
+                    }
+                }
+            }
+            Some(false) => self.lib_types = None,
+            None => {}
+        }
+    }
+
     fn lib_writeback_ui(&mut self, ui: &mut egui::Ui) {
         let Some(mut plan) = self.lib_writeback_plan.take() else { return };
         ui.label(egui::RichText::new(t!("{} 个已链接的零件在本文档里改过属性(橙色格)", "{} linked part(s) have edited properties in this document (orange cells)", plan.len())).strong());
@@ -5123,6 +5209,10 @@ impl PlaApp {
             self.lib_writeback_ui(ui);
             return;
         }
+        if self.lib_types.is_some() {
+            self.lib_types_ui(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             // 已在库里的零件(按名称 / 别名 / 规格认出来)→ 先链接, 不重复建条目
             let sugg: Vec<(bool, String, String, String)> = self.lib_unlinked_rows().into_iter().filter_map(|(r, mn)| r.suggest.clone().map(|s| (true, r.key.clone(), if mn.is_empty() { r.key.clone() } else { mn }, s))).collect();
@@ -5156,6 +5246,9 @@ impl PlaApp {
                 self.lib_edit = Some(pla_ui::parts_lib::Entry { pn, category: cat.into(), ..Default::default() });
                 self.lib_edit_orig = None;
                 self.lib_edit_aliases.clear();
+            }
+            if ui.button(tr("类型…", "Types…")).on_hover_text(tr("零件类型表(料号中间的类型码 + 名字): 改名 / 新加 / 删掉没用到的。BOM 模板的「类型」列候选和它一模一样", "The part type table (type code in the part number + name): rename / add / delete unused ones. The BOM template's Type column options are exactly this list")).clicked() {
+                self.lib_types = Some((self.lib.pn_rule.categories.iter().map(|(k, v)| (k.clone(), v.clone(), false)).collect(), String::new()));
             }
             if ui.button(tr("按类型整理…", "Sort by type…")).on_hover_text(tr("按名称 / 型号猜类型, 列出与当前类型码不同的条目, 确认后重新编号(旧号保留)", "Guess each entry's type from name / model, list the ones whose type code differs, renumber after you confirm (old numbers are kept)")).clicked() {
                 let plan: Vec<(String, String, bool)> = self
@@ -8186,7 +8279,13 @@ impl PlaApp {
                 // ---- 标签: 清单 / 零件库(B4) ----
                 self.lib_tick();
                 // 类型列的候选 = 零件库的分类表(用户 2026-12-21: 同一个字段)
-                pla_ui::bom_table::sync_lib_options(&mut self.bom_tpl, &self.lib);
+                // 零件库是唯一来源: 分类改了 → 模板文件里的类型候选也写成一样的
+                if pla_ui::bom_table::sync_lib_options(&mut self.bom_tpl, &self.lib) && !self.bom_tpl_name.is_empty() {
+                    let dir = pla_ui::bom_table::dir();
+                    if pla_ui::bom_table::path_in(&dir, &self.bom_tpl_name).exists() && pla_ui::bom_table::write_in(&dir, &self.bom_tpl_name, &self.bom_tpl).is_ok() {
+                        self.bom_tpl_mtime = pla_ui::bom_table::mtime_in(&dir, &self.bom_tpl_name);
+                    }
+                }
                 {
                     let labels = vec![
                         tr("BOM", "BOM").to_string(),
