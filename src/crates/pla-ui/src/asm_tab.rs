@@ -18,6 +18,13 @@ use super::{PlaApp, COL_ACCENT, COL_GREEN, COL_MUTED, COL_RED, COL_TEXT};
 const TINT: u32 = 0xf0a020;
 const POLL: Duration = Duration::from_millis(250);
 const ANIM_MS: u32 = 400;
+/// 步骤列表里正在拖的: 一步(id)/ 一整道工序(名字)。
+#[derive(Clone, Debug, PartialEq)]
+enum AsmDrag {
+    Step(String),
+    Stage(String),
+}
+
 const PLAY_EVERY: Duration = Duration::from_millis(1100);
 
 /// asm.geom 回包是给谁的。
@@ -108,6 +115,7 @@ impl PlaApp {
                 if self.asm.cursor < self.asm.data.steps.len() {
                     self.asm.cursor += 1;
                     self.asm.play = Some(Instant::now());
+                    self.asm_sel_cursor();
                     self.asm_push(ANIM_MS);
                 } else {
                     self.asm.play = None;
@@ -148,8 +156,27 @@ impl PlaApp {
         }
     }
 
+    /// 选中 = 光标指着的那步(下一个要装的)。
+    fn asm_sel_cursor(&mut self) {
+        self.asm.sel = Some(self.asm.cursor).filter(|&i| i < self.asm.data.steps.len());
+    }
+
+    /// 选中一步; 「只显示当前步」时光标也跟过去(当前步 = 选中的步)。
+    fn asm_focus(&mut self, i: usize) {
+        self.asm.sel = Some(i);
+        if self.asm.data.only_current_trail {
+            self.asm.cursor = i;
+            self.asm.play = None;
+            self.asm_push(0);
+        } else if !self.asm.shown {
+            self.asm_push(0);
+        } else if self.asm.edit {
+            self.asm_send_edit();
+        }
+    }
+
     fn asm_opts(&self, anim: u32) -> ViewOpts {
-        ViewOpts { cursor: self.asm.cursor, k: self.asm.data.explode_scale, hide_after: false, tint_current: None, anim_ms: anim }
+        ViewOpts { cursor: self.asm.cursor, k: self.asm.data.explode_scale, hide_after: false, only_current: self.asm.data.only_current_trail, tint_current: None, anim_ms: anim }
     }
 
     /// 按当前光标 / 系数发一次 asm.show(编辑模式下再刷新把手)。
@@ -163,7 +190,7 @@ impl PlaApp {
     }
 
     fn asm_send_edit(&mut self) {
-        let ids: Vec<String> = self.asm.sel.and_then(|i| self.asm.data.steps.get(i)).map(|s| s.items.clone()).unwrap_or_default();
+        let ids: Vec<String> = self.asm.sel.filter(|&i| i < self.asm.data.steps.len()).map(|i| self.asm.data.refs_of(i)).unwrap_or_default();
         let on = self.asm.edit && !ids.is_empty();
         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::ASM_EDIT, args: json!({ "on": on, "ids": ids }) });
     }
@@ -257,9 +284,16 @@ impl PlaApp {
     fn asm_event(&mut self, e: &Value) {
         match e["type"].as_str().unwrap_or("") {
             "drag" => {
-                let Some(i) = self.asm.sel else { return };
+                let Some(i) = self.asm.sel.filter(|&i| i < self.asm.data.steps.len()) else { return };
                 let d = e["dir"].as_array().map(|a| [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0)]).unwrap_or([0.0; 3]);
                 let dist = e["dist"].as_f64().unwrap_or(0.0);
+                // 工序的底座: 没有装配动作, 拖的是静止位置(整道工序跟着; 用户 2026-12-22)
+                if self.asm.data.is_base(i) {
+                    self.asm.data.apply_rest_drag(i, d, dist, self.asm.data.explode_scale);
+                    self.asm_save();
+                    self.asm_push(0);
+                    return;
+                }
                 // 已装好的步拖不动(偏移为零的显示是"装好"的): 拖它 = 把光标退到它, 让它拆开
                 if i < self.asm.cursor {
                     self.asm.cursor = i;
@@ -271,6 +305,8 @@ impl PlaApp {
             "pick" => {
                 let r = e["ref"].as_str().map(String::from).or_else(|| e["id"].as_str().map(String::from));
                 match r.and_then(|r| self.asm.data.step_of_item(&r)) {
+                    // 只显示当前步时, 点到已装的零件不跳走
+                    Some(i) if self.asm.data.only_current_trail && i != self.asm.cursor => {}
                     Some(i) => {
                         self.asm.sel = Some(i);
                         if self.asm.edit {
@@ -444,7 +480,7 @@ impl PlaApp {
 
     fn asm_book_show(&mut self) {
         let Some(b) = &self.asm.book else { return };
-        let o = ViewOpts { cursor: b.i, k: 1.0, hide_after: true, tint_current: Some(TINT), anim_ms: 0 };
+        let o = ViewOpts { cursor: b.i, k: 1.0, hide_after: true, only_current: false, tint_current: Some(TINT), anim_ms: 0 };
         let args = asm::show_args(&b.data, &o);
         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::ASM_SHOW, args });
         self.asm.shown = true;
@@ -594,21 +630,23 @@ impl PlaApp {
             if ui.add_enabled(n > 0 && !busy, egui::Button::new("⏮")).on_hover_text(tr("全部拆开", "All exploded")).clicked() {
                 self.asm.cursor = 0;
                 self.asm.play = None;
+                self.asm_sel_cursor();
                 self.asm_push(ANIM_MS);
             }
             if ui.add_enabled(self.asm.cursor > 0 && !busy, egui::Button::new("◀")).on_hover_text(tr("上一步", "Previous step")).clicked() {
                 self.asm.cursor -= 1;
-                self.asm.sel = Some(self.asm.cursor);
+                self.asm_sel_cursor();
                 self.asm_push(ANIM_MS);
             }
             ui.label(egui::RichText::new(t!("已装 {} / {n}", "Installed {} / {n}", self.asm.cursor)).color(COL_TEXT));
             if ui.add_enabled(self.asm.cursor < n && !busy, egui::Button::new("▶")).on_hover_text(tr("装下一步", "Install next step")).clicked() {
-                self.asm.sel = Some(self.asm.cursor);
                 self.asm.cursor += 1;
+                self.asm_sel_cursor();
                 self.asm_push(ANIM_MS);
             }
             if ui.add_enabled(n > 0 && !busy, egui::Button::new("⏭")).on_hover_text(tr("全部装好", "All installed")).clicked() {
                 self.asm.cursor = n;
+                self.asm.sel = None;
                 self.asm.play = None;
                 self.asm_push(ANIM_MS);
             }
@@ -640,8 +678,8 @@ impl PlaApp {
             if ui
                 .add_enabled(self.asm.sel.is_some() && !busy, egui::Checkbox::new(&mut edit, tr("视口拖动", "Drag in viewport")))
                 .on_hover_text(tr(
-                    "选中的步骤在视口里出现三轴箭头: 拖箭头 = 改它的路径(1 个单位吸附, 按住 Shift 0.1); 编辑时视口左键只用于拖动 / 点选零件",
-                    "The selected step gets three axis arrows in the viewport: drag one to edit its path (snaps to 1 unit, Shift = 0.1); while editing, left clicks in the viewport only drag / pick parts",
+                    "选中的步骤在视口里出现三轴箭头: 拖箭头 = 改它的装配路径(1 个单位吸附, 按住 Shift 0.1); 工序的第一步(不动的底座)拖的是它的静止位置, 整道工序跟着走; 编辑时视口左键只用于拖动 / 点选零件",
+                    "The selected step gets three axis arrows in the viewport: drag one to edit its path (snaps to 1 unit, Shift = 0.1); for the first, fixed step of a stage this moves its rest position and the whole stage with it; while editing, left clicks in the viewport only drag / pick parts",
                 ))
                 .changed()
             {
@@ -657,7 +695,16 @@ impl PlaApp {
         ui.horizontal_wrapped(|ui| {
             let mut changed = false;
             changed |= ui.checkbox(&mut self.asm.data.trails, tr("路径虚线", "Path lines")).changed();
-            changed |= ui.add_enabled(self.asm.data.trails, egui::Checkbox::new(&mut self.asm.data.only_current_trail, tr("只显示当前步", "Current step only"))).changed();
+            if ui
+                .checkbox(&mut self.asm.data.only_current_trail, tr("只显示当前步", "Current step only"))
+                .on_hover_text(tr("视口里只留当前这一步和它要装到的零件(同一工序里已经装上的), 其余先藏起来; 虚线也只画这一步。全部装好时显示全部", "Shows only the current step and the parts it goes onto (already installed in the same stage); everything else is hidden and only this step gets its path line. With everything installed, all parts are shown"))
+                .changed()
+            {
+                changed = true;
+                if let (true, Some(i)) = (self.asm.data.only_current_trail, self.asm.sel) {
+                    self.asm.cursor = i;
+                }
+            }
             changed |= ui
                 .add_enabled(self.asm.data.trails, egui::Checkbox::new(&mut self.asm.data.trails_on_top, tr("透过零件", "Through parts")))
                 .on_hover_text(tr("虚线画在最前面, 不被零件挡住", "Draw lines on top, never hidden by parts"))
@@ -679,31 +726,80 @@ impl PlaApp {
         }
         let mut click: Option<usize> = None;
         let mut toggles: Vec<(usize, bool)> = Vec::new();
+        // 拖动排序(用户 2026-12-22): (拖的, 放到哪步(id)/ 哪道工序上, 后面?)
+        let mut drop_act: Option<(AsmDrag, String, String, bool)> = None;
+        let mut menu_act: Option<(usize, &str)> = None;
+        if n > 1 {
+            ui.label(egui::RichText::new(tr("拖步骤换顺序(同一工序里); 拖工序标题挪整道工序; 右键有更多", "Drag a step to reorder it within its stage; drag a stage title to move the stage; right-click for more")).size(11.0).color(COL_MUTED));
+        }
         egui::ScrollArea::vertical().id_salt("asm-steps").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
             let mut prev_stage = "";
+            let dragging = egui::DragAndDrop::payload::<AsmDrag>(ui.ctx());
+            // 拖到列表上下边缘 → 自动滚
+            if let (true, Some(p)) = (dragging.is_some(), ui.ctx().pointer_interact_pos()) {
+                let c = ui.clip_rect();
+                let d = if p.y < c.top() + 18.0 { 6.0 } else if p.y > c.bottom() - 18.0 { -6.0 } else { 0.0 };
+                if d != 0.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, d));
+                    ui.ctx().request_repaint();
+                }
+            }
+            // 一行: 可拖的部分 grab, 整行是放置目标
+            let mut row_dnd = |ui: &mut egui::Ui, grab: &egui::Response, row: egui::Rect, me: AsmDrag, step: &str, stage: &str, text: &str| {
+                grab.dnd_set_drag_payload(me.clone());
+                let pos = ui.ctx().pointer_interact_pos();
+                if let (true, Some(p)) = (grab.dragged(), pos) {
+                    let pt = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("asm-ghost")));
+                    pt.text(p + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(13.0), COL_ACCENT);
+                }
+                let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), row.y_range());
+                let over = ui.interact(row, grab.id.with("drop"), egui::Sense::hover());
+                let after = pos.is_some_and(|p| p.y > row.center().y);
+                if over.dnd_hover_payload::<AsmDrag>().is_some_and(|p| *p != me) {
+                    ui.painter().hline(row.x_range(), if after { row.bottom() } else { row.top() }, egui::Stroke::new(2.0_f32, COL_ACCENT));
+                }
+                if let Some(p) = over.dnd_release_payload::<AsmDrag>().filter(|p| **p != me) {
+                    drop_act = Some(((*p).clone(), step.to_string(), stage.to_string(), after));
+                }
+            };
             for (i, s) in self.asm.data.steps.iter().enumerate() {
                 let selected = self.asm.sel == Some(i);
                 let installed = i < self.asm.cursor;
                 // 工序标题(绑定 BOM 配置时)
                 if !s.stage.is_empty() && s.stage != prev_stage {
-                    ui.label(egui::RichText::new(t!("工序: {}", "Stage: {}", s.stage)).strong().color(COL_ACCENT));
+                    let r = ui.add(egui::Label::new(egui::RichText::new(t!("工序: {}", "Stage: {}", s.stage)).strong().color(COL_ACCENT)).selectable(false).sense(egui::Sense::click_and_drag()));
+                    row_dnd(ui, &r, r.rect, AsmDrag::Stage(s.stage.clone()), &s.id, &s.stage, &s.stage);
                 }
                 prev_stage = s.stage.as_str();
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
                     let mut tr_on = s.trail;
-                    if ui.add_enabled(s.confirmed && !s.path.is_empty(), egui::Checkbox::without_text(&mut tr_on)).on_hover_text(tr("这一步的路径虚线", "Path line of this step")).changed() {
+                    if ui.add_enabled(!s.path.is_empty(), egui::Checkbox::without_text(&mut tr_on)).on_hover_text(tr("这一步的路径虚线", "Path line of this step")).changed() {
                         toggles.push((i, tr_on));
                     }
                     let num = egui::RichText::new(format!("{:>2}", i + 1)).monospace().color(if installed { COL_GREEN } else { COL_MUTED });
                     ui.label(num);
                     let mut text = egui::RichText::new(s.label());
                     if selected {
-                        text = text.color(COL_ACCENT).strong();
+                        text = text.color(egui::Color32::WHITE).strong(); // 选中底色是橙的, 字不能也用橙
                     }
-                    if ui.selectable_label(selected, text).clicked() {
+                    let lab = ui.selectable_label(selected, text);
+                    // 同一块上再收拖动(点击也由它收)
+                    let grab = ui.interact(lab.rect, ui.id().with(("asm-step", &s.id)), egui::Sense::click_and_drag());
+                    if grab.clicked() {
                         click = Some(i);
                     }
+                    grab.context_menu(|ui| {
+                        for (id, zh, en) in [("up", "上移", "Move up"), ("down", "下移", "Move down"), ("del", "删除步骤", "Delete step")] {
+                            if ui.button(tr(zh, en)).clicked() {
+                                menu_act = Some((i, id));
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     let mut meta = if s.path.is_empty() { tr("不动", "fixed").to_string() } else { asm::path_text(&s.path) };
+                    if s.has_rest() {
+                        meta.push_str(&t!(" · 摆在 ({}, {}, {})", " · rests at ({}, {}, {})", asm::fmt_num(s.rest[0]), asm::fmt_num(s.rest[1]), asm::fmt_num(s.rest[2])));
+                    }
                     if let Some(f) = s.follows.as_ref().and_then(|f| self.asm.data.index_of(f)) {
                         meta.push_str(&t!("  ↳跟随 {}", "  ↳follows {}", f + 1));
                     }
@@ -713,7 +809,9 @@ impl PlaApp {
                     if s.confirmed {
                         ui.label(egui::RichText::new("✔").small().color(COL_GREEN)).on_hover_text(tr("已确定", "Confirmed"));
                     }
+                    grab
                 });
+                row_dnd(ui, &row.inner, row.response.rect, AsmDrag::Step(s.id.clone()), &s.id, &s.stage, &s.label());
             }
         });
         for (i, on) in toggles {
@@ -724,13 +822,31 @@ impl PlaApp {
             }
         }
         if let Some(i) = click {
-            self.asm.sel = if self.asm.sel == Some(i) { None } else { Some(i) };
-            if !self.asm.shown {
-                self.asm_push(0);
-            } else if self.asm.edit {
-                self.asm_send_edit();
+            if self.asm.sel == Some(i) && !self.asm.data.only_current_trail {
+                self.asm.sel = None;
+                if self.asm.edit {
+                    self.asm_send_edit();
+                }
+            } else {
+                self.asm_focus(i);
             }
         }
+        if let Some((d, step, stage, after)) = drop_act {
+            let sel = self.asm.sel.and_then(|i| self.asm.data.steps.get(i)).map(|s| s.id.clone());
+            let r = match &d {
+                AsmDrag::Step(id) => self.asm.data.move_to(id, &step, after).map(|_| ()),
+                AsmDrag::Stage(s) => self.asm.data.move_stage(s, &stage, after),
+            };
+            self.asm_reordered(r, sel);
+        }
+        if let Some((i, a)) = menu_act {
+            if a == "del" {
+                self.asm_delete(i);
+            } else {
+                self.asm_shift(i, a == "up");
+            }
+        }
+        let n = self.asm.data.steps.len();
         // ---- 选中步骤的详情 ----
         if let Some(i) = self.asm.sel.filter(|&i| i < n) {
             ui.separator();
@@ -773,12 +889,48 @@ impl PlaApp {
         });
     }
 
+    /// 换过顺序: 选中的步跟着走, 存盘, 刷新显示; 不允许的 → 说明原因。
+    fn asm_reordered(&mut self, r: Result<(), String>, sel: Option<String>) {
+        if let Err(e) = r {
+            self.set_notice((true, e));
+            return;
+        }
+        self.asm.sel = sel.and_then(|id| self.asm.data.index_of(&id));
+        if let (true, Some(i)) = (self.asm.data.only_current_trail, self.asm.sel) {
+            self.asm.cursor = i;
+        }
+        self.asm_save();
+        if self.asm.shown {
+            self.asm_push(0);
+        }
+    }
+
+    /// 上移 / 下移一格(同一工序里)。
+    fn asm_shift(&mut self, i: usize, up: bool) {
+        let st = &self.asm.data.steps;
+        let to = if up { i.checked_sub(1) } else { Some(i + 1) };
+        let (Some(me), Some(t)) = (st.get(i).map(|s| s.id.clone()), to.and_then(|j| st.get(j)).map(|s| s.id.clone())) else { return };
+        let r = self.asm.data.move_to(&me, &t, !up).map(|_| ());
+        self.asm_reordered(r, Some(me));
+    }
+
+    fn asm_delete(&mut self, i: usize) {
+        self.asm.data.remove_step(i);
+        self.asm.sel = None;
+        self.asm.cursor = self.asm.cursor.min(self.asm.data.steps.len());
+        self.asm_save();
+        if self.asm.shown {
+            self.asm_push(0);
+        }
+    }
+
     fn asm_step_ui(&mut self, ui: &mut egui::Ui, i: usize, busy: bool) {
         let n = self.asm.data.steps.len();
         let mut changed = false;
         let mut repush = false;
         let mut act: Option<&'static str> = None;
         let mut rm_item: Option<String> = None;
+        let base = self.asm.data.is_base(i);
         {
             let ids: Vec<(String, String)> = self.asm.data.steps.iter().take(i).map(|s| (s.id.clone(), s.label())).collect();
             let s = &mut self.asm.data.steps[i];
@@ -788,7 +940,7 @@ impl PlaApp {
                 changed |= r.lost_focus() && r.changed() || r.changed();
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut s.confirmed, tr("确定(画路径虚线)", "Confirmed (draw path line)")).changed() {
+                if ui.checkbox(&mut s.confirmed, tr("已核对", "Checked")).changed() {
                     changed = true;
                     repush = true;
                 }
@@ -814,6 +966,24 @@ impl PlaApp {
                 .response
                 .on_hover_text(tr("那一步拆开时本步跟着一起走(如盖板上的螺钉跟盖板)", "Moves along when that step is exploded (e.g. screws on a cover)"));
             });
+            // 静止位置(工序的底座): 摆在哪, 不是装配动作
+            if base || s.has_rest() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(tr("静止位置", "Rest position")).color(COL_MUTED)).on_hover_text(tr("这道工序摆在哪(离装好的位置多远): 同一工序的零件都跟着它; 不算装配动作, 不画虚线。也可以勾「视口拖动」直接拖箭头", "Where this stage sits (offset from the assembled position); parts of the same stage follow it. Not an assembly move, no path line. You can also tick Drag in viewport and drag an arrow"));
+                    for (k, ax) in ["X", "Y", "Z"].iter().enumerate() {
+                        ui.label(*ax);
+                        if ui.add(egui::DragValue::new(&mut s.rest[k]).speed(0.5).max_decimals(2)).changed() {
+                            changed = true;
+                            repush = true;
+                        }
+                    }
+                    if ui.add_enabled(s.has_rest(), egui::Button::new(tr("归零", "Zero")).small()).clicked() {
+                        s.rest = [0.0; 3];
+                        changed = true;
+                        repush = true;
+                    }
+                });
+            }
             // 路径段: 每段可改长度 / 删
             let mut del: Option<usize> = None;
             for (k, g) in s.path.iter_mut().enumerate() {
@@ -899,21 +1069,17 @@ impl PlaApp {
                 }
             }
             Some("up") | Some("down") => {
-                let to = self.asm.data.move_step(i, act == Some("up"));
-                self.asm.sel = Some(to);
-                changed = true;
-                repush = true;
+                self.asm_shift(i, act == Some("up"));
+                return;
             }
             Some("release") => {
                 self.asm.data.release(i);
                 changed = true;
+                repush = true;
             }
             Some("del") => {
-                self.asm.data.remove_step(i);
-                self.asm.sel = None;
-                self.asm.cursor = self.asm.cursor.min(self.asm.data.steps.len());
-                changed = true;
-                repush = true;
+                self.asm_delete(i);
+                return;
             }
             _ => {}
         }
@@ -921,7 +1087,7 @@ impl PlaApp {
             if let Some(s) = self.asm.sel.and_then(|j| self.asm.data.steps.get_mut(j)) {
                 if act.is_none() && !repush {
                     // 只改了标题 / 说明: 不算改了位置
-                } else if matches!(act, Some("up") | Some("down") | Some("rm")) {
+                } else if act == Some("rm") {
                     s.manual = true;
                 }
             }

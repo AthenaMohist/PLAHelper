@@ -2117,6 +2117,12 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
       r = call('asm.show', { parts: [{ id: 'g:7', offset: [0, 0, 5] }, { id: 'nope', offset: [1, 0, 0] }], trailsOnTop: false });
       assert.deepStrictEqual([r.v.shown, r.v.missing], [2, ['nope']]);
       assert.strictEqual(H.children.length, 0, '没有虚线了');
+      // paths: 几个件合起来一条虚线(整组装进上级), 从总中心出发; 点选用的 items 不受影响
+      r = call('asm.show', { parts: [{ id: 'sidA', offset: [0, 0, 5] }, { id: 'sidB', offset: [0, 0, 5] }], paths: [{ ids: ['sidA', 'sidB'], trail: [[0, 0, 0], [0, 0, 5]] }, { ids: ['nope'], trail: [[0, 0, 0], [1, 0, 0]] }] });
+      assert.strictEqual(r.v.items.length, 2);
+      const gl = T.children.filter((o) => o instanceof Line2 && !o.__plaAsm);
+      assert.strictEqual(gl.length, 1, '整组一条');
+      assert.deepStrictEqual(gl[0].geometry.arr.map((x) => +x.toFixed(6)), [0.015, 0.005, 0.005, 0.015, 0.005, 0.01]);
       r = call('asm.show', { parts: [{ id: 'sidB', hide: true }] });
       assert.deepStrictEqual([r.v.shown, r.v.hidden, sA.visible, sB.visible], [0, 1, true, false], '没列出的件回原件; hide 只隐藏不画克隆');
       // 编辑组: 偏移为零的件也挂上克隆(才能拖), 手柄 3 根在辅助场景

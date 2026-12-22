@@ -7666,8 +7666,8 @@ impl PlaApp {
             let cands: Vec<pla_ui::drawing::FitCand> = self.draw_report.as_ref().filter(|(k, _)| *k == key).map(|(_, r)| r.fit_candidates.clone()).unwrap_or_default();
             let sec_info = self.draw_report.as_ref().filter(|(k, _)| *k == key).and_then(|(_, r)| r.section.clone());
             ui.checkbox(&mut s.explode, tr("爆炸图(按装配步骤)", "Exploded view (from assembly steps)")).on_hover_text(tr(
-                "零件按「装配」标签的步骤全部拆开画, 确定了的步骤画路径点画线; 模型不动。爆炸图不剖。",
-                "Parts drawn fully exploded per the Assembly tab steps, confirmed steps get dash-dot path lines; the model is not moved. No section in exploded views.",
+                "零件按「装配」标签的步骤全部拆开画, 有路径的步骤画点画线; 模型不动。爆炸图不剖。",
+                "Parts drawn fully exploded per the Assembly tab steps, steps with a path get dash-dot path lines; the model is not moved. No section in exploded views.",
             ));
             ui.horizontal(|ui| {
                 ui.checkbox(&mut s.section, tr("剖视 A-A(全剖)", "Section A-A (full)")).on_hover_text(tr(

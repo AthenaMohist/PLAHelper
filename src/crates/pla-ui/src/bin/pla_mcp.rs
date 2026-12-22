@@ -214,7 +214,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "action": {"type": "string", "enum": ["get", "plan", "bind", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet", "export_step"]},
             "replan_all": {"type": "boolean"}, "step": {}, "to": {"type": "integer"}, "at": {"type": "integer"},
             "items": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}},
-            "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {},
+            "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {}, "rest": {"type": "array", "items": {"type": "number"}, "description": "set_step: rest position [x,y,z] of a stage (set it on the first, fixed step of the stage); the whole stage sits there, it is not an assembly move"},
             "path": {"type": "array", "items": {"type": "object", "properties": {"dir": {}, "dist": {"type": "number"}}, "required": ["dir", "dist"]}},
             "explode_scale": {"type": "number"}, "trails": {"type": "boolean"}, "only_current_trail": {"type": "boolean"}, "trails_on_top": {"type": "boolean"},
             "cursor": {"type": "integer"}, "scale": {"type": "number"}}, "required": ["action"]}},
@@ -1347,7 +1347,7 @@ fn asm_json(a: &pla_ui::assembly::Assembly) -> Value {
         .map(|(i, s)| {
             json!({ "index": i + 1, "id": s.id, "label": s.label(), "title": s.title, "items": s.items, "names": s.names,
                 "path": s.path, "path_text": asm::path_text(&s.path), "follows": s.follows.as_ref().and_then(|f| a.index_of(f)).map(|j| j + 1),
-                "confirmed": s.confirmed, "trail": s.trail, "manual": s.locked(), "note": s.note,
+                "confirmed": s.confirmed, "trail": s.trail, "manual": s.locked(), "rest": s.rest, "note": s.note,
                 "stage": s.stage, "installs_kit": s.kit, "carried_by": s.carrier.as_ref().and_then(|c| a.index_of(c)).map(|j| j + 1),
                 "offset_exploded": a.offset_full(i, 0, 1.0).1 })
         })
@@ -1431,6 +1431,9 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             if let Some(t) = a["note"].as_str() {
                 s.note = t.into();
             }
+            if let Some(r) = a["rest"].as_array().filter(|r| r.len() == 3) {
+                s.rest = [r[0].as_f64().unwrap_or(0.0), r[1].as_f64().unwrap_or(0.0), r[2].as_f64().unwrap_or(0.0)];
+            }
             if let Some(b) = a["confirmed"].as_bool() {
                 s.confirmed = b;
             }
@@ -1499,7 +1502,7 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
         "show" => {
             let cursor = a["cursor"].as_u64().map(|x| x as usize).unwrap_or(0).min(data.steps.len());
             let k = a["scale"].as_f64().unwrap_or(data.explode_scale);
-            let args = asm::show_args(&data, &asm::ViewOpts { cursor, k, ..Default::default() });
+            let args = asm::show_args(&data, &asm::ViewOpts { cursor, k, only_current: data.only_current_trail, ..Default::default() });
             let r = call(pla_bridge::shim::api::ASM_SHOW, &args)?;
             Ok(json!({ "cursor": cursor, "scale": k, "shown": r["shown"], "hidden": r["hidden"], "missing": r["missing"] }))
         }
@@ -1530,7 +1533,7 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             };
             let res = (|| -> Result<(), String> {
                 for i in 0..n {
-                    let args = asm::show_args(&bd, &asm::ViewOpts { cursor: i, k: 1.0, hide_after: true, tint_current: Some(0xf0a020), anim_ms: 0 });
+                    let args = asm::show_args(&bd, &asm::ViewOpts { cursor: i, k: 1.0, hide_after: true, only_current: false, tint_current: Some(0xf0a020), anim_ms: 0 });
                     call(pla_bridge::shim::api::ASM_SHOW, &args)?;
                     let shot = call(pla_bridge::shim::api::CAM_THUMBNAIL, &json!({ "maxWidth": 1800 }))?;
                     let svg = asm::book_page_svg(&docname, i + 1, n, &bd.steps[i], shot["data"].as_str().unwrap_or(""), shot["width"].as_u64().unwrap_or(1) as u32, shot["height"].as_u64().unwrap_or(1) as u32);

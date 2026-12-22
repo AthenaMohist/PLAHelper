@@ -67,7 +67,7 @@ pub struct Step {
     /// 跟随的步骤 id。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follows: Option<String>,
-    /// 确定了(才画路径虚线)。
+    /// 确定了(只是核对过的标记; 用户 2026-12-22 起虚线不再要求先确定)。
     #[serde(default)]
     pub confirmed: bool,
     /// 这一步的虚线开关。
@@ -87,11 +87,22 @@ pub struct Step {
     /// 所在组件这一份的搬运步 id: 那一步还没装时, 本步(即使已装进下级组件)跟着它整体偏移。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier: Option<String>,
+    /// 静止位置(用户 2026-12-22): 这道工序摆在哪(离装好的位置多远), 不是装配动作、不画虚线。同一工序里的零件都跟着它;
+    /// 工序装进上级以后就不再起作用。一般记在工序的底座(第一步)上。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rest: [f64; 3],
+}
+
+fn is_zero(v: &[f64; 3]) -> bool {
+    norm(*v) < 1e-9
 }
 
 impl Step {
     pub fn new(id: String, items: Vec<String>, names: Vec<String>) -> Self {
-        Step { id, title: String::new(), items, names, path: Vec::new(), follows: None, confirmed: false, trail: true, note: String::new(), manual: true, stage: String::new(), kit: None, carrier: None }
+        Step { id, title: String::new(), items, names, path: Vec::new(), follows: None, confirmed: false, trail: true, note: String::new(), manual: true, stage: String::new(), kit: None, carrier: None, rest: [0.0; 3] }
+    }
+    pub fn has_rest(&self) -> bool {
+        !is_zero(&self.rest)
     }
     /// 本步自己的总偏移(各段之和)。
     pub fn own(&self) -> [f64; 3] {
@@ -99,7 +110,7 @@ impl Step {
     }
     /// 有人定的东西(步骤本身或任一段)→ 自动规划不动它。
     pub fn locked(&self) -> bool {
-        self.manual || self.path.iter().any(|s| s.manual())
+        self.manual || self.has_rest() || self.path.iter().any(|s| s.manual())
     }
     pub fn label(&self) -> String {
         if !self.title.trim().is_empty() {
@@ -125,7 +136,7 @@ pub struct Assembly {
     /// 爆炸系数(0–1)。
     #[serde(default = "one")]
     pub explode_scale: f64,
-    /// 全局虚线总开关 / 只显示当前步的虚线 / 虚线透过零件(放最前)。
+    /// 全局虚线总开关 / 只显示当前步(虚线和零件) / 虚线透过零件(放最前)。
     #[serde(default = "yes")]
     pub trails: bool,
     #[serde(default)]
@@ -305,6 +316,92 @@ impl Assembly {
         to
     }
 
+    /// 工序的底座: 同一工序里的第一步, 自己没有装配动作 → 拖它改的是静止位置。
+    pub fn is_base(&self, i: usize) -> bool {
+        let s = &self.steps[i];
+        s.path.is_empty() && s.kit.is_none() && !self.steps[..i].iter().any(|o| o.stage == s.stage && o.carrier == s.carrier)
+    }
+
+    /// 这一步涉及的零件引用: 自己的零件; 搬运步 = 那个下级组件里的全部零件(含更下层的)。
+    pub fn refs_of(&self, i: usize) -> Vec<String> {
+        if self.steps[i].kit.is_none() {
+            return self.steps[i].items.clone();
+        }
+        (0..self.steps.len()).filter(|&j| j != i && self.chain(j).contains(&i)).flat_map(|j| self.steps[j].items.iter().cloned()).collect()
+    }
+
+    /// 自己 + 一层层往上的搬运步。
+    fn chain(&self, i: usize) -> Vec<usize> {
+        let mut v = vec![i];
+        while let Some(j) = self.steps[v[v.len() - 1]].carrier.as_ref().and_then(|c| self.index_of(c)).filter(|j| !v.contains(j)) {
+            v.push(j);
+        }
+        v
+    }
+
+    /// 「只显示当前步」时第 j 步留不留: 当前步 cur 本身, 和同一工序里已经装上的(含整体装进来的下级组件); 没有工序 = 已装的都留。
+    pub fn in_focus(&self, j: usize, cur: usize) -> bool {
+        let Some(c) = self.steps.get(cur) else { return true };
+        let ch = self.chain(j);
+        if ch.contains(&cur) {
+            return true;
+        }
+        j <= cur && (c.stage.is_empty() || ch.iter().any(|&x| x <= cur && self.steps[x].stage == c.stage))
+    }
+
+    /// 下级组件要先装好才能装进上级: 顺序反了的步数。
+    fn carrier_errors(steps: &[Step]) -> usize {
+        steps.iter().enumerate().filter(|(i, s)| s.carrier.as_ref().is_some_and(|c| steps[..*i].iter().any(|o| o.id == *c))).count()
+    }
+
+    fn set_order(&mut self, order: Vec<Step>) -> Result<(), String> {
+        if Self::carrier_errors(&order) > Self::carrier_errors(&self.steps) {
+            return Err(pla_bridge::t!("下级组件要先装好, 才能装进上级: 不能挪到「装入」它的那一步后面", "A sub-kit must be finished before it is installed: it cannot go after its Install step"));
+        }
+        self.steps = order;
+        self.fix_follows();
+        Ok(())
+    }
+
+    /// 拖动排序: 把一步挪到另一步的前 / 后(同一工序里)。→ 新下标。
+    pub fn move_to(&mut self, id: &str, target: &str, after: bool) -> Result<usize, String> {
+        let (Some(from), Some(to)) = (self.index_of(id), self.index_of(target)) else { return Err(format!("no step {id} / {target}")) };
+        if from == to {
+            return Ok(from);
+        }
+        if self.steps[from].stage != self.steps[to].stage {
+            return Err(pla_bridge::t!("步骤只能在自己的工序里换位置(哪个零件属于哪道工序由 BOM 配置决定); 整道工序可以拖它的标题", "A step can only move within its own stage (the BOM configuration decides which stage a part belongs to); drag the stage title to move the whole stage"));
+        }
+        let mut v = self.steps.clone();
+        let mut s = v.remove(from);
+        s.manual = true;
+        let p = v.iter().position(|x| x.id == target).unwrap_or(0) + after as usize;
+        v.insert(p, s);
+        self.set_order(v)?;
+        Ok(p)
+    }
+
+    /// 把整道工序挪到另一道工序的前 / 后。
+    pub fn move_stage(&mut self, stage: &str, target: &str, after: bool) -> Result<(), String> {
+        if stage == target {
+            return Ok(());
+        }
+        let (mut block, mut v): (Vec<Step>, Vec<Step>) = self.steps.iter().cloned().partition(|s| s.stage == stage);
+        let at = if after { v.iter().rposition(|s| s.stage == target).map(|p| p + 1) } else { v.iter().position(|s| s.stage == target) };
+        let (Some(at), Some(first)) = (at, block.first_mut()) else { return Err(format!("no stage {stage} / {target}")) };
+        first.manual = true;
+        v.splice(at..at, block);
+        self.set_order(v)
+    }
+
+    /// 视口里拖了底座: 改静止位置(dist = 显示上的距离, 当时爆炸系数 k)。
+    pub fn apply_rest_drag(&mut self, step: usize, dir: [f64; 3], dist: f64, k: f64) {
+        let d = if k.abs() > 1e-9 { dist / k } else { dist };
+        if let Some(s) = self.steps.get_mut(step) {
+            s.rest = r6v(add(s.rest, scale(dir, d)));
+        }
+    }
+
     /// 跟随只能指向更早的步骤(否则拆开时会互相等)。指向不存在 / 更晚的 → 去掉。
     pub fn fix_follows(&mut self) {
         let ids: Vec<String> = self.steps.iter().map(|s| s.id.clone()).collect();
@@ -351,6 +448,7 @@ impl Assembly {
     pub fn release(&mut self, step: usize) {
         if let Some(s) = self.steps.get_mut(step) {
             s.manual = false;
+            s.rest = [0.0; 3];
             for g in s.path.iter_mut() {
                 g.src = SRC_AUTO.into();
             }
@@ -386,9 +484,21 @@ impl Assembly {
         (carry, add(carry, own))
     }
 
-    /// 同上, 再加上搬运步(所在下级组件整体还没装进上级时跟着它走; 可多层)。显示 / 爆炸 STEP 都用这个。
+    /// 第 i 步所在工序的静止位置: 工序还没装进上级时起作用。
+    fn rest_of(&self, i: usize, cursor: usize, k: f64) -> [f64; 3] {
+        let s = &self.steps[i];
+        if s.carrier.as_ref().and_then(|c| self.index_of(c)).is_some_and(|j| j < cursor) {
+            return [0.0; 3];
+        }
+        self.steps.iter().filter(|o| o.stage == s.stage && o.carrier == s.carrier).fold([0.0; 3], |a, o| add(a, scale(o.rest, k)))
+    }
+
+    /// 同上, 再加上工序的静止位置和搬运步(所在下级组件整体还没装进上级时跟着它走; 可多层)。显示 / 爆炸 STEP 都用这个。
     pub fn offset_full(&self, i: usize, cursor: usize, k: f64) -> ([f64; 3], [f64; 3]) {
         let (mut carry, mut total) = self.offset_of(i, cursor, k);
+        let r = self.rest_of(i, cursor, k);
+        carry = add(carry, r);
+        total = add(total, r);
         let mut seen = BTreeSet::new();
         let mut cur = self.steps[i].carrier.clone();
         while let Some(c) = cur {
@@ -397,10 +507,13 @@ impl Assembly {
             }
             let Some(j) = self.index_of(&c) else { break };
             if j >= cursor {
-                let (_, t) = self.offset_of(j, cursor, k);
+                let t = self.offset_of(j, cursor, k).1;
                 carry = add(carry, t);
                 total = add(total, t);
             }
+            let r = self.rest_of(j, cursor, k);
+            carry = add(carry, r);
+            total = add(total, r);
             cur = self.steps[j].carrier.clone();
         }
         (carry, total)
@@ -415,12 +528,21 @@ impl Assembly {
             p = add(p, scale(s.vec(), k));
             pts.push(r6v(p));
         }
+        // 搬运步: 下级组件还没装进来时停在它自己的静止位置上
+        if self.steps[i].kit.is_some() && i >= cursor {
+            if let Some(j) = self.steps.iter().position(|s| s.carrier.as_ref() == Some(&self.steps[i].id)) {
+                let r = self.rest_of(j, cursor, k);
+                if !is_zero(&r) {
+                    pts.push(r6v(add(p, r)));
+                }
+            }
+        }
         pts
     }
 
     fn trail_visible(&self, i: usize, cursor: usize) -> bool {
         let s = &self.steps[i];
-        self.trails && s.trail && s.confirmed && !s.path.is_empty() && i >= cursor && (!self.only_current_trail || i == cursor)
+        self.trails && s.trail && !s.path.is_empty() && i >= cursor && (!self.only_current_trail || i == cursor)
     }
 }
 
@@ -433,6 +555,8 @@ pub struct ViewOpts {
     pub k: f64,
     /// 光标之后(还没轮到)的步骤隐藏(作业指导书: 每页只看到已装的 + 当前这步)。
     pub hide_after: bool,
+    /// 只显示当前这步和它要装到的零件(见 Assembly::in_focus)。
+    pub only_current: bool,
     /// 当前这步(下标 = cursor)着色。
     pub tint_current: Option<u32>,
     /// 补间毫秒(0 = 直接到位)。
@@ -441,17 +565,22 @@ pub struct ViewOpts {
 
 impl Default for ViewOpts {
     fn default() -> Self {
-        ViewOpts { cursor: 0, k: 1.0, hide_after: false, tint_current: None, anim_ms: 0 }
+        ViewOpts { cursor: 0, k: 1.0, hide_after: false, only_current: false, tint_current: None, anim_ms: 0 }
     }
 }
 
 /// 给垫片 `asm.show` 的参数。
 pub fn show_args(a: &Assembly, o: &ViewOpts) -> Value {
     let mut parts = Vec::new();
+    let mut paths = Vec::new();
     for (i, s) in a.steps.iter().enumerate() {
-        let hide = o.hide_after && i > o.cursor;
+        let hide = (o.hide_after && i > o.cursor) || (o.only_current && !a.in_focus(i, o.cursor));
         let (_, total) = a.offset_full(i, o.cursor, o.k);
         let trail = if !hide && a.trail_visible(i, o.cursor) { Some(a.trail_of(i, o.cursor, o.k)) } else { None };
+        // 搬运步自己没有零件: 整组一条, 从组的中心
+        if let (true, Some(t)) = (s.kit.is_some(), &trail) {
+            paths.push(json!({ "ids": a.refs_of(i), "trail": t }));
+        }
         for item in &s.items {
             let mut p = json!({ "id": item });
             if hide {
@@ -469,7 +598,7 @@ pub fn show_args(a: &Assembly, o: &ViewOpts) -> Value {
             parts.push(p);
         }
     }
-    let mut v = json!({ "parts": parts, "trailsOnTop": a.trails_on_top });
+    let mut v = json!({ "parts": parts, "paths": paths, "trailsOnTop": a.trails_on_top });
     if o.anim_ms > 0 {
         v["anim"] = json!(o.anim_ms);
     }
@@ -1086,6 +1215,31 @@ pub fn bind_scope_check(doc_key: &str, scan: &Value, cfg: Option<&crate::bom_tab
     }
 }
 
+/// 人工排过序 → 重新规划后按原来的顺序排(新出现的步骤跟在它前一步后面); 排完不成立(下级还没装好就装入 / 工序被拆散)→ 用自动的顺序。
+fn keep_order(old: &[Step], steps: Vec<Step>) -> Vec<Step> {
+    let mut last = 0;
+    let mut v: Vec<(usize, Step)> = steps
+        .iter()
+        .map(|s| {
+            last = old.iter().position(|o| o.items == s.items && o.kit == s.kit).unwrap_or(last);
+            (last, s.clone())
+        })
+        .collect();
+    v.sort_by_key(|x| x.0);
+    let v: Vec<Step> = v.into_iter().map(|x| x.1).collect();
+    let mut seen: Vec<&str> = Vec::new();
+    let whole = v.iter().all(|s| {
+        let ok = seen.last() == Some(&s.stage.as_str()) || !seen.contains(&s.stage.as_str());
+        seen.push(&s.stage);
+        ok
+    });
+    if whole && Assembly::carrier_errors(&v) == 0 {
+        v
+    } else {
+        steps
+    }
+}
+
 /// 自动规划(界面 / MCP 共用)。绑定了 BOM 配置 → 按层重排全部步骤(plan_bound); 否则全局按接触规划、保留人工步骤。
 /// 新步骤按零件(和搬运的组件)对上旧步骤, 带过去确定 / 虚线开关 / 说明 / 标题。返回 (步数, 保留的人工步数)。
 pub fn replan(doc_key: &str, data: &mut Assembly, scan: &Value, geom: &Value, edits: &crate::bom_table::Edits, lib: &crate::parts_lib::Library) -> Result<(usize, usize), String> {
@@ -1109,13 +1263,20 @@ pub fn replan(doc_key: &str, data: &mut Assembly, scan: &Value, geom: &Value, ed
         }
     };
     let old = std::mem::take(&mut data.steps);
-    data.steps = steps
+    let bound = data.bom_config.is_some();
+    let steps: Vec<Step> = steps
         .into_iter()
         .map(|mut s| {
             if let Some(o) = old.iter().find(|o| o.items == s.items && o.kit == s.kit) {
                 s.confirmed = o.confirmed;
                 s.trail = o.trail;
                 s.note = o.note.clone();
+                s.rest = o.rest;
+                // 绑定时整个重排: 人工改过的路径带过去(不绑定时 plan 已经保留)
+                if bound && o.locked() {
+                    s.path = o.path.clone();
+                    s.manual = o.manual;
+                }
                 if !o.title.is_empty() {
                     s.title = o.title.clone();
                 }
@@ -1123,6 +1284,7 @@ pub fn replan(doc_key: &str, data: &mut Assembly, scan: &Value, geom: &Value, ed
             s
         })
         .collect();
+    data.steps = if bound && old.iter().any(|o| o.manual) { keep_order(&old, steps) } else { steps };
     data.next_id = nid;
     data.fix_follows();
     Ok((data.steps.len(), kept))
@@ -1151,7 +1313,7 @@ pub fn trails_all(a: &Assembly, k: f64) -> Vec<(String, Vec<[f64; 3]>)> {
     a.steps
         .iter()
         .enumerate()
-        .filter(|(_, s)| a.trails && s.trail && s.confirmed && !s.path.is_empty())
+        .filter(|(_, s)| a.trails && s.trail && !s.path.is_empty())
         .flat_map(|(i, s)| s.items.iter().map(move |it| (it.clone(), a.trail_of(i, 0, k))))
         .collect()
 }
@@ -1428,13 +1590,77 @@ mod tests {
         assert_eq!(parts[1]["tint"], json!(0xff8800));
         assert_eq!(parts[2]["hide"], json!(true));
         assert!(parts[0].get("tint").is_none());
-        // 没确定的步不画虚线; 只显示当前步
+        // 没确定的步也画虚线(用户 2026-12-22); 只显示当前步
         let mut b = asm3();
         b.steps[1].confirmed = false;
-        assert!(show_args(&b, &ViewOpts::default())["parts"][1].get("trail").is_none());
+        assert!(show_args(&b, &ViewOpts::default())["parts"][1].get("trail").is_some());
         b.only_current_trail = true;
         let p = show_args(&b, &ViewOpts { cursor: 2, ..Default::default() });
         assert!(p["parts"][2].get("trail").is_some());
+        assert!(show_args(&b, &ViewOpts::default())["parts"][2].get("trail").is_none(), "不是当前步");
+        // 只显示当前步: 没有工序 → 已装的 + 当前这步, 后面的藏起来
+        let p = show_args(&b, &ViewOpts { cursor: 1, only_current: true, ..Default::default() });
+        assert!(p["parts"][0].get("hide").is_none() && p["parts"][1].get("hide").is_none());
+        assert_eq!(p["parts"][2]["hide"], json!(true));
+    }
+
+    /// 用户 2026-12-22: 底座拖动 = 改静止位置; 拖动排序; 只显示当前步; 装入步的虚线; 重新规划不丢人工顺序。
+    #[test]
+    fn rest_position_order_and_focus() {
+        let scan = bound_scan();
+        let lib = crate::parts_lib::Library::default();
+        let mut e = crate::bom_table::Edits::default();
+        e.pcba = vec!["1".into(), "11".into(), "21".into()];
+        e.kit_kind.insert("1".into(), "模组".into());
+        e.kit_kind.insert("11".into(), "模组".into());
+        let mut nid = 0;
+        let steps = plan_bound(&scan, &json!({}), &e, &lib, None, &mut nid).unwrap();
+        let mut a = Assembly { steps: steps.clone(), next_id: nid, bom_config: Some(String::new()), ..Default::default() };
+        let of = |a: &Assembly, st: &str| (0..a.steps.len()).filter(|&i| a.steps[i].stage == st).collect::<Vec<_>>();
+        let m1 = of(&a, "M #1");
+        let (b, m) = (m1[0], m1[1]);
+        assert!(a.is_base(b) && !a.is_base(m));
+        let ci = a.steps.iter().position(|s| s.kit.as_deref() == Some("11#0")).unwrap();
+        a.steps[ci].path = vec![seg([0.0, 0.0, 1.0], 30.0)];
+        // 静止位置: 整道工序跟着(装好的也跟着), 没有装配动作; 装进上级后不再起作用
+        let before = a.offset_full(m, b + 1, 1.0).1;
+        a.apply_rest_drag(b, [0.0, 1.0, 0.0], 10.0, 0.5);
+        assert_eq!(a.steps[b].rest, [0.0, 20.0, 0.0]);
+        assert!(a.steps[b].path.is_empty() && a.steps[b].locked());
+        assert_eq!(a.offset_full(b, b + 1, 1.0).1, [0.0, 20.0, 30.0]);
+        assert_eq!(a.offset_full(m, b + 1, 1.0).1, add(before, [0.0, 20.0, 0.0]));
+        let other = of(&a, "M #2")[0];
+        assert_eq!(a.offset_full(other, 0, 1.0).1[1], Assembly { steps: steps.clone(), ..Default::default() }.offset_full(other, 0, 1.0).1[1], "别的工序不动");
+        assert_eq!(a.offset_full(b, ci + 1, 1.0).1, [0.0; 3]);
+        // 装入步: 整组一条虚线, 终点 = 组现在的位置
+        let v = show_args(&a, &ViewOpts { cursor: ci, ..Default::default() });
+        let p = v["paths"].as_array().unwrap().iter().find(|p| p["ids"].as_array().unwrap().contains(&json!("arm1"))).unwrap();
+        assert!(!p["ids"].as_array().unwrap().contains(&json!("arm2")));
+        assert_eq!(p["trail"].as_array().unwrap().last().unwrap(), &json!(a.offset_full(b, ci, 1.0).1));
+        // 只显示当前步: 模组 #1 的工序里看不到别的工序; 装入步看得到整个模组
+        let vis = |a: &Assembly, cur: usize| -> Vec<String> { (0..a.steps.len()).filter(|&j| a.in_focus(j, cur)).flat_map(|j| a.steps[j].items.clone()).collect() };
+        assert_eq!(vis(&a, b), a.steps[b].items);
+        assert!(!vis(&a, m).contains(&"arm2".to_string()) && !vis(&a, m).contains(&"base".to_string()));
+        assert!(vis(&a, ci).contains(&"arm1".to_string()));
+        assert_eq!(vis(&a, a.steps.len()).len(), vis(&a, a.steps.len()).iter().collect::<BTreeSet<_>>().len());
+        // 排序: 同一工序里可以, 跨工序不行; 工序整体可以换, 但不能挪到装入它的那步后面
+        let ids: Vec<String> = m1.iter().map(|&i| a.steps[i].id.clone()).collect();
+        let last = ids[ids.len() - 1].clone();
+        assert_eq!(a.move_to(&last, &ids[1], false), Ok(m));
+        assert_eq!(a.steps[m].id, last);
+        let pid = a.steps[of(&a, "P")[0]].id.clone();
+        assert!(a.move_to(&last, &pid, true).is_err());
+        assert!(a.move_stage("M #1", "P", true).is_err());
+        let stage0 = a.steps[0].stage.clone();
+        let second = if stage0 == "M #1" { "M #2" } else { "M #1" };
+        a.move_stage(second, &stage0, false).unwrap();
+        assert_eq!(a.steps[0].stage, second);
+        // 重新规划: 人工顺序 / 静止位置留着
+        let again = keep_order(&a.steps, plan_bound(&scan, &json!({}), &e, &lib, None, &mut nid).unwrap());
+        assert_eq!(again.iter().map(|s| s.items.clone()).collect::<Vec<_>>(), a.steps.iter().map(|s| s.items.clone()).collect::<Vec<_>>());
+        // 存档往返
+        let t = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<Assembly>(&t).unwrap(), a);
     }
 
     #[test]

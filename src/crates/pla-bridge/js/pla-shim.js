@@ -4804,7 +4804,7 @@
   // 偏移 / 路径点一律文档单位(args.units 可改), 内部按 unitScale 换算。
   // ---------------------------------------------------------------------
   function asmSt() {
-    if (!state.asm) state.asm = { parts: new Map(), trails: [], handles: [], onTop: false, edit: null, events: [], timer: null, cap: null, drag: null, hover: -1, label: null, k: 0.001, lineSrc: null, items: [], anim: null };
+    if (!state.asm) state.asm = { parts: new Map(), trails: [], handles: [], onTop: false, edit: null, events: [], timer: null, cap: null, drag: null, hover: -1, label: null, k: 0.001, lineSrc: null, items: [], paths: [], anim: null };
     return state.asm;
   }
   function asmEvent(e) { var A = asmSt(); e.ts = Date.now(); A.events.push(e); if (A.events.length > NAMES.asm.maxEvents) A.events.shift(); }
@@ -4912,7 +4912,7 @@
   function asmDrawTrails() {
     var A = asmSt(), N = NAMES.asm, k = A.k;
     A.trails = asmDisposeLines(A.trails);
-    A.items.forEach(function (it) {
+    A.items.concat(A.paths || []).forEach(function (it) {
       if (!it.trail || it.trail.length < 2) return;
       var pts = it.trail.map(function (o) { return [it.center[0] + o[0], it.center[1] + o[1], it.center[2] + o[2]]; });
       var len = 0;
@@ -5060,7 +5060,8 @@
         var c = asmEditCenter(), d = [0, 0, 0];
         d[axis] = 1;
         var p0 = asmProject(c), p1 = asmProject([c[0] + d[0] * A.edit.len, c[1] + d[1] * A.edit.len, c[2] + d[2] * A.edit.len]);
-        A.drag = { axis: axis, x0: ev.clientX, y0: ev.clientY, s: [p1[0] - p0[0], p1[1] - p0[1]], start: (A.parts.get(A.edit.sids[0]) || { cur: [0, 0, 0] }).cur.slice(), dist: 0 };
+        A.drag = { axis: axis, x0: ev.clientX, y0: ev.clientY, s: [p1[0] - p0[0], p1[1] - p0[1]], start: (A.parts.get(A.edit.sids[0]) || { cur: [0, 0, 0] }).cur.slice(), dist: 0,
+                   starts: new Map(A.edit.sids.map(function (sid) { return [sid, (A.parts.get(sid) || { cur: [0, 0, 0] }).cur.slice()]; })) };
         A.eating = true; asmEat(ev);
         return;
       }
@@ -5076,9 +5077,8 @@
         var raw = ((ev.clientX - D.x0) * D.s[0] + (ev.clientY - D.y0) * D.s[1]) / s2 * A.edit.len / A.k;   // 文档单位
         var sn = ev.shiftKey ? N.snap / 10 : N.snap;
         D.dist = Math.round(raw / sn) * sn;
-        var off = D.start.slice();
-        off[D.axis] += D.dist * A.k;
-        A.edit.sids.forEach(function (sid) { var e = A.parts.get(sid); if (e) asmSetPos(e, off); });
+        // 每个件从自己拖之前的位置走同样的距离(整组搬运时各件的偏移可以不同)
+        A.edit.sids.forEach(function (sid) { var e = A.parts.get(sid), off = (D.starts.get(sid) || [0, 0, 0]).slice(); off[D.axis] += D.dist * A.k; if (e) asmSetPos(e, off); });
         asmDrawHandles();
         asmLabel('XYZ'.charAt(D.axis) + ' ' + (D.dist >= 0 ? '+' : '') + D.dist.toFixed(ev.shiftKey ? 1 : 0) + ' ' + (A.unit || ''), ev.clientX, ev.clientY);
         call0(viewport(), 'vp.render');
@@ -5166,7 +5166,7 @@
     Array.from(A.parts.keys()).forEach(asmRestorePart);
     A.trails = asmDisposeLines(A.trails);
     A.handles = asmDisposeLines(A.handles);
-    A.items = []; A.edit = null; A.active = false;
+    A.items = []; A.paths = []; A.edit = null; A.active = false;
     asmCapture(false);
     if (A.timer) { clearTimeout(A.timer); A.timer = null; }
     if (reason && n) asmEvent({ type: 'restored', reason: reason, parts: n });
@@ -5204,6 +5204,7 @@
 
   // args = { units?, parts: [{ id: '<稳定 id>' | 'g:<组 id>', offset: [x,y,z], trail?: [[x,y,z]…](件中心的偏移点, 第一个通常是 [0,0,0] 或跟随的偏移),
   //                            hide?: true(只隐藏, 不画克隆), tint?: 0xRRGGBB }],
+  //          paths?: [{ ids: [引用], trail: [[x,y,z]…] }](几个件合起来一条虚线, 从它们的总中心; 整组装进上级时用),
   //          trailsOnTop?: bool(虚线透过零件), anim?: ms(从当前位置补间过去) }
   // 没列出的件 / 偏移为零的件 → 回原件。→ { shown, hidden, missing: [引用], items: [{ id, center(文档单位) }] }
   def('asm.show', 'asm.view', function (a) {
@@ -5242,6 +5243,11 @@
       if (!anim || w.hide) asmSetPos(e, w.off);
     });
     A.items = items;
+    A.paths = (Array.isArray(a.paths) ? a.paths : []).map(function (p) {
+      var ps = [];
+      (Array.isArray(p.ids) ? p.ids : []).forEach(function (r) { asmExpand(r, idx).forEach(function (s) { if (ps.indexOf(s) < 0) ps.push(s); }); });
+      return ps.length && Array.isArray(p.trail) ? { center: asmCenter(asmBox(ps.map(function (s) { return idx.get(s); }))), trail: p.trail.map(function (o) { return asmVec(o, k); }) } : null;
+    }).filter(Boolean);
     if (A.edit) asmEditRefresh(idx);
     A.trails = asmDisposeLines(A.trails);
     if (anim) asmAnimate(Number(a.anim)); else asmFinishShow();
