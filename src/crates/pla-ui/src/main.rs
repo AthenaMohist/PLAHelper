@@ -5477,7 +5477,7 @@ impl PlaApp {
                     };
                     if sku_lbl.clicked() {
                         if let Some(s) = sup.filter(|s| s.url.starts_with("http")) {
-                            let _ = std::process::Command::new("cmd").args(["/C", "start", "", &s.url]).spawn();
+                            open_url(&s.url);
                         }
                     }
                     if ui.add(egui::Label::new(&e.name).sense(egui::Sense::click())).on_hover_text(tr("点击编辑", "Click to edit")).clicked() {
@@ -5600,7 +5600,7 @@ impl PlaApp {
                     ui.add(egui::TextEdit::singleline(&mut s.sku).desired_width(110.0));
                     ui.add(egui::TextEdit::singleline(&mut s.url).desired_width(140.0));
                     if ui.add_enabled(s.url.starts_with("http"), egui::Button::new("↗").small()).on_hover_text(tr("在浏览器里打开", "Open in the browser")).clicked() {
-                        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &s.url]).spawn();
+                        open_url(&s.url);
                     }
                     if ui.add(egui::TextEdit::singleline(&mut s.price).desired_width(60.0)).changed() {
                         s.date = pla_ui::parts_lib::today();
@@ -9061,6 +9061,28 @@ impl PlaApp {
                         let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
                         let n_all = rows.len();
                         let pn_ci = cols.iter().position(|c| c.id == "pn");
+                        // 采购链接列的 ▾: 零件库里这个零件(当前加工方式)汇总的全部链接 (说明, 网址)
+                        let lib_links: std::collections::HashMap<String, Vec<(String, String)>> = if self.bom_tpl.role_col(pla_ui::bom_table::ROLE_LINK).is_some() {
+                            rows.iter()
+                                .filter_map(|r| {
+                                    let en = self.lib.find_any(r.link.as_deref()?)?;
+                                    let p = pla_ui::doc_jobs::row_process(&self.bom_tpl, r);
+                                    let v: Vec<(String, String)> = en
+                                        .suppliers
+                                        .iter()
+                                        .filter(|s| !s.url.trim().is_empty() && (p.is_empty() || s.process.trim().is_empty() || s.process.trim() == p))
+                                        .map(|s| {
+                                            let price = if s.price.trim().is_empty() { tr("没报价", "no price").to_string() } else { format!("{} {}", s.price.trim(), s.currency.trim()) };
+                                            let name = if s.name.trim().is_empty() { tr("(未写供应商)", "(no supplier)") } else { s.name.trim() };
+                                            (format!("{name} · {price}"), s.url.trim().to_string())
+                                        })
+                                        .collect();
+                                    (!v.is_empty()).then(|| (r.key.clone(), v))
+                                })
+                                .collect()
+                        } else {
+                            Default::default()
+                        };
                         // 重复料号按全表算(筛选后也照样标红)
                         // (树形里同一个零件可以在几个上级下各一行: 按 key 去重后再找重复)
                         let mut seen_keys = std::collections::HashSet::new();
@@ -9212,7 +9234,7 @@ impl PlaApp {
                         let mut ws: Vec<f32> = cols
                             .iter()
                             .map(|c| {
-                                let d = if c.source.as_deref() == Some("name") || c.id == "model" || c.id == "usage" { 140.0 } else { 64.0 };
+                                let d = if c.source.as_deref() == Some("name") || c.id == "model" || c.id == "usage" { 140.0 } else if c.role == pla_ui::bom_table::ROLE_LINK { 180.0 } else { 64.0 };
                                 *self.bom_col_w.get(&c.id).unwrap_or(&d)
                             })
                             .collect();
@@ -9293,6 +9315,36 @@ impl PlaApp {
                                         ui.add_sized([pp, RH], egui::Label::new(egui::RichText::new(&r.per_parent).size(11.0).color(COL_MUTED))).on_hover_text(tr("每个上级里几个(一套用量 = 一套成品里的总数)", "How many per parent (qty per set = total in one finished set)"));
                                     }
                                     te
+                                })
+                                .inner
+                            } else if c.role == pla_ui::bom_table::ROLE_LINK {
+                                // 采购链接: 可粘贴 + 打开 + 从零件库汇总的链接里选(用户 2026-12-22)
+                                ui.allocate_ui_with_layout(egui::vec2(w, RH), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.set_width(w);
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let te = ui.add_sized([(w - 52.0).max(30.0), RH], egui::TextEdit::singleline(buf).text_color(col).hint_text(tr("粘贴链接", "Paste a link")));
+                                    if ui.add_enabled(is_url(val), egui::Button::new("↗").small()).on_hover_text(tr("在浏览器里打开", "Open in the browser")).clicked() {
+                                        open_url(val);
+                                    }
+                                    if let Some(list) = lib_links.get(&r.key) {
+                                        ui.menu_button("▾", |ui| {
+                                            ui.label(egui::RichText::new(tr("零件库里的链接(单价跟着选的走)", "Links in the parts library (the price follows)")).color(COL_MUTED).size(11.0));
+                                            for (label, url) in list {
+                                                if ui.selectable_label(url == val, label).on_hover_text(url).clicked() {
+                                                    if url != val {
+                                                        cell_edits.push((r.key.clone(), c.id.clone(), url.clone()));
+                                                    }
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            ui.separator();
+                                            if ui.button(tr("恢复默认", "Default")).clicked() {
+                                                cell_edits.push((r.key.clone(), c.id.clone(), String::new()));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                    if val.is_empty() { te } else { te.on_hover_text(val) }
                                 })
                                 .inner
                             } else {
@@ -13067,6 +13119,18 @@ fn sel_menu_item(ui: &mut egui::Ui, r: &pla_ui::bom_table::Row, act: &std::cell:
     if b.clicked() {
         *act.borrow_mut() = Some(r.key.clone());
         ui.close_menu();
+    }
+}
+
+fn is_url(s: &str) -> bool {
+    let s = s.trim();
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// 用默认浏览器打开网址。不走 cmd start: 网址里的 & 会被 cmd 当成命令分隔符, 后面的参数丢掉。
+fn open_url(url: &str) {
+    if is_url(url) {
+        let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url.trim()]).spawn();
     }
 }
 

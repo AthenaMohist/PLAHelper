@@ -44,8 +44,10 @@ pub const ROLE_TYPE: &str = "type";
 pub const ROLE_PROCESS: &str = "process";
 /// 供应商: 每个 BOM 配置各自选(同加工方式), 单价取这家的报价; 没选 = 单价取的那条报价的供应商。
 pub const ROLE_SUPPLIER: &str = "supplier";
+/// 采购链接(用户 2026-12-22): 每个 BOM 配置各自填 / 选, 单价取这个链接的报价; 没填 = 单价取的那条报价的链接。零件库报价汇总全部。
+pub const ROLE_LINK: &str = "link";
 /// 模板编辑器里可选的列角色。
-pub const ROLES: [&str; 5] = ["", ROLE_PART, ROLE_TYPE, ROLE_PROCESS, ROLE_SUPPLIER];
+pub const ROLES: [&str; 6] = ["", ROLE_PART, ROLE_TYPE, ROLE_PROCESS, ROLE_SUPPLIER, ROLE_LINK];
 
 /// 一列在零件库 choices 里的键: 供应商列 = 供应商名单, 其它 = 列 id。
 pub fn choice_key(c: &Col) -> &str {
@@ -57,6 +59,10 @@ pub fn choice_key(c: &Col) -> &str {
 }
 
 impl Col {
+    /// 每个 BOM 配置各自选的列(加工方式 / 供应商 / 采购链接): 三者一起决定用零件库的哪条报价。
+    pub fn per_config(&self) -> bool {
+        matches!(self.role.as_str(), ROLE_PROCESS | ROLE_SUPPLIER | ROLE_LINK)
+    }
     /// 零件自身属性(来源 / 类型): 已链接的行改它 = 改零件库。
     pub fn is_part_prop(&self) -> bool {
         self.role == ROLE_PART || self.role == ROLE_TYPE
@@ -235,12 +241,13 @@ pub fn load_in(dir: &Path, name: &str) -> Result<Template, String> {
 /// 老模板还没写列角色: 来源 → part, 类型 → type, 加工方式 → process(各认第一列; 已经有这个角色的列就不动)。改了返回 true。
 pub fn assign_roles(t: &mut Template) -> bool {
     let mut changed = false;
-    let rules: [(&str, fn(&Col) -> bool); 4] = [
+    let rules: [(&str, fn(&Col) -> bool); 5] = [
         (ROLE_PART, |c| c.id == "origin" || c.header == "来源"),
         (ROLE_TYPE, |c| c.id == "type" || c.header == "类型"),
         // 不认 id "process": 外发的"归哪家"已经用了这个字段 id(release::PROCESS_COL)
         (ROLE_PROCESS, |c| c.id == "ManufactureMethod" || c.header == "加工方式"),
         (ROLE_SUPPLIER, |c| c.id == "supplier" || c.header == "供应商"),
+        (ROLE_LINK, |c| c.id == "buy_link" || c.header == "采购链接"),
     ];
     for (role, hit) in rules {
         if t.columns.iter().any(|c| c.role == role) {
@@ -1187,7 +1194,7 @@ impl Edits {
         id
     }
 
-    /// 设一个"每个 BOM 配置各自"的格(加工方式 / 供应商): 有激活的配置 → 记在配置里; 模型视图 → 记在本文档(各配置没选时的默认)。空 = 去掉。
+    /// 设一个"每个 BOM 配置各自"的格(加工方式 / 供应商 / 采购链接): 有激活的配置 → 记在配置里; 模型视图 → 记在本文档(各配置没选时的默认)。空 = 去掉。
     pub fn set_config_cell(&mut self, row_key: &str, col: &str, value: &str) {
         let active = self.active_config.clone();
         if let Some(c) = self.configs.iter_mut().find(|c| !active.is_empty() && c.name == active) {
@@ -1318,7 +1325,7 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
     // 加工方式(每个 BOM 配置各自): 配置里选的 > 本文档的 > 默认
     let cfg_cells = e.config().and_then(|c| c.cells.get(&key));
     let over_of = |c: &Col| -> Option<&String> {
-        if c.role == ROLE_PROCESS || c.role == ROLE_SUPPLIER {
+        if c.per_config() {
             if let Some(v) = cfg_cells.and_then(|m| m.get(&c.id)) {
                 return Some(v);
             }
@@ -1326,9 +1333,9 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
         over.and_then(|m| m.get(&c.id))
     };
     let process = t.role_col(ROLE_PROCESS).map(|(_, c)| over_of(c).cloned().unwrap_or_else(|| base(c))).unwrap_or_default();
-    // BOM 里选的供应商(没选 = 空, 供应商跟着报价走)
-    let supplier = t.role_col(ROLE_SUPPLIER).and_then(|(_, c)| over_of(c).map(|v| lib.choice_value(choice_key(c), v))).unwrap_or_default();
-    let libf = linked.map(|en| lib_values(lib, t, en, &process, &supplier)).unwrap_or_default();
+    // BOM 里选的供应商 / 采购链接(没选 = 空, 跟着报价走)
+    let picked = |role: &str| t.role_col(role).and_then(|(_, c)| over_of(c).map(|v| lib.choice_value(choice_key(c), v))).unwrap_or_default();
+    let libf = linked.map(|en| lib_values(lib, t, en, &process, &picked(ROLE_SUPPLIER), &picked(ROLE_LINK))).unwrap_or_default();
     let suggest = if link.is_none() { lib.suggest(name_hint, &key, spec.as_ref().map(|s| s.key.as_str())) } else { None };
     let mut vals: BTreeMap<String, String> = BTreeMap::new();
     let mut overridden = vec![false; t.columns.len()];
@@ -1380,7 +1387,7 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
 }
 
 /// 已链接的零件库条目给 BOM 的值(列 id → 值): 条目字段 + 料号 + 名称 + 类型列(分类名)+ 单价(按加工方式取报价)。
-pub fn lib_values(lib: &crate::parts_lib::Library, t: &Template, en: &crate::parts_lib::Entry, process: &str, supplier: &str) -> BTreeMap<String, String> {
+pub fn lib_values(lib: &crate::parts_lib::Library, t: &Template, en: &crate::parts_lib::Entry, process: &str, supplier: &str, link: &str) -> BTreeMap<String, String> {
     let mut f = en.bom_fields();
     if let Some((_, c)) = t.role_col(ROLE_TYPE) {
         if let Some(n) = lib.pn_rule.categories.get(&en.category) {
@@ -1391,16 +1398,20 @@ pub fn lib_values(lib: &crate::parts_lib::Library, t: &Template, en: &crate::par
     if let Some((_, c)) = t.role_col(ROLE_PROCESS) {
         f.remove(&c.id);
     }
-    match en.quote_from(process, supplier) {
+    let priced = en.pick_quote(process, supplier, link, true);
+    match priced {
         Some(i) => f.insert("unit_price".into(), en.suppliers[i].price.trim().to_string()),
         None => f.remove("unit_price"),
     };
-    // 供应商(BOM 里没选时显示的)= 单价取的那条报价的供应商(随加工方式变)
-    if let Some((_, c)) = t.role_col(ROLE_SUPPLIER) {
-        match en.supplier_for(process) {
-            Some(n) => f.insert(c.id.clone(), n),
-            None => f.remove(&c.id),
-        };
+    // 供应商 / 采购链接(BOM 里没选时显示的)= 单价取的那条报价的; 都还没价 → 对得上的那条
+    let q = priced.or_else(|| en.pick_quote(process, supplier, link, false)).map(|i| &en.suppliers[i]);
+    for (role, v) in [(ROLE_SUPPLIER, q.map(|s| s.name.trim())), (ROLE_LINK, q.map(|s| s.url.trim()))] {
+        if let Some((_, c)) = t.role_col(role) {
+            match v.filter(|v| !v.is_empty()) {
+                Some(v) => f.insert(c.id.clone(), v.to_string()),
+                None => f.remove(&c.id),
+            };
+        }
     }
     f
 }

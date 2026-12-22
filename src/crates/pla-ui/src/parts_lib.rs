@@ -69,6 +69,13 @@ pub struct Entry {
     pub revs: Vec<crate::part_match::Rev>,
 }
 
+/// 粘进来的链接: 淘宝 / 1688 等分享文字里带着别的字 → 只留网址; 没有网址就原样(去空格)。
+pub fn clean_link(t: &str) -> String {
+    let t = t.trim();
+    let Some(i) = [t.find("https://"), t.find("http://")].into_iter().flatten().min() else { return t.to_string() };
+    t[i..].split(|c: char| c.is_whitespace() || "，。；、「」『』【】《》（）\"<>".contains(c)).next().unwrap_or("").to_string()
+}
+
 impl Entry {
     /// 条目的标识: 有料号 = 料号; 还没给料号 = `sku:<供应商>:<供应商料号>`(首选供应商, 没有就第一个有 sku 的)。
     /// 库里的查找 / 更新 / 删除 / BOM 链接都按它; 以后补料号走"改料号"流程, 旧 key 记进 former, 链接仍认得。
@@ -574,6 +581,7 @@ impl Library {
             m.remove(new);
             m.insert(old.to_string(), new.to_string());
             for e in self.entries.iter_mut() {
+                let key = e.key();
                 if e.fields.get(col).is_some_and(|x| x.trim() == old) {
                     e.fields.insert(col.to_string(), new.to_string());
                 }
@@ -586,6 +594,7 @@ impl Library {
                         s.process = new.to_string();
                     }
                 }
+                e.remember_key(&key);
             }
         }
         self.choices.insert(col.to_string(), list);
@@ -841,81 +850,73 @@ impl Library {
 }
 
 impl Entry {
-    /// 带进 BOM 的字段: 自身字段 + name + pn + 首选供应商单价(列 id "unit_price")。
-    /// 给 BOM 用的报价下标: 加工方式相同的报价里首选那条(首选供应商正好是这个加工方式就用它, 否则第一条有价的);
-    /// 这个加工方式没有报价 → 退到加工方式未定的报价(首选优先)。process 空 = 首选供应商。
-    pub fn quote_for(&self, process: &str) -> Option<usize> {
-        let has = |i: usize| self.suppliers.get(i).is_some_and(|s| !s.price.trim().is_empty());
-        let pick = |want: &str| -> Option<usize> {
-            if self.suppliers.get(self.preferred).is_some_and(|s| s.process.trim() == want) && has(self.preferred) {
-                return Some(self.preferred);
-            }
-            (0..self.suppliers.len()).find(|&i| self.suppliers[i].process.trim() == want && has(i))
+    /// 给 BOM 用的报价: 按 BOM 里选的(加工方式, 供应商, 采购链接)挑一条, 空 = 没选。唯一来源, 单价 / 供应商 / 链接都从它取。
+    /// 选了的必须对上, 或者那条报价没写(加工方式未定 / 没写供应商 / 没写链接); 对上的优先(链接 > 供应商 > 加工方式), 再首选优先。
+    /// 对不上 → None: 不拿别家 / 别的链接的价充数。priced = 只要有价的。
+    pub fn pick_quote(&self, process: &str, supplier: &str, link: &str, priced: bool) -> Option<usize> {
+        // 0 = 对上 / 没选, 1 = 报价没写, None = 写的是别的
+        let rank = |want: &str, have: &str| match (want.trim(), have.trim()) {
+            ("", _) => Some(0),
+            (w, h) if w == h => Some(0),
+            (_, "") => Some(1),
+            _ => None,
         };
-        let p = process.trim();
-        if p.is_empty() {
-            return Some(self.preferred).filter(|&i| has(i)).or_else(|| (0..self.suppliers.len()).find(|&i| has(i)));
+        self.suppliers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !priced || !s.price.trim().is_empty())
+            .filter_map(|(i, s)| Some(((rank(link, &s.url)?, rank(supplier, &s.name)?, rank(process, &s.process)?, i != self.preferred, i), i)))
+            .min()
+            .map(|(_, i)| i)
+    }
+
+    /// 库里有没有这家 / 这个链接在这个加工方式下的报价(空 = 不限; 加工方式未定的也算; 没填价也算)。
+    pub fn has_quote(&self, process: &str, supplier: &str, link: &str) -> bool {
+        let (p, n, l) = (process.trim(), supplier.trim(), link.trim());
+        self.suppliers.iter().any(|s| (n.is_empty() || s.name.trim() == n) && (l.is_empty() || s.url.trim() == l) && (p.is_empty() || s.process.trim() == p || s.process.trim().is_empty()))
+    }
+
+    /// 把供应商 / 链接记进库: 给挑中的那条报价补上没写的; 没有合适的 → 新加一条(原有的都留着)。返回下标。
+    pub fn attach_quote(&mut self, process: &str, supplier: &str, link: &str) -> usize {
+        let i = self.pick_quote(process, supplier, link, true).or_else(|| self.pick_quote(process, supplier, link, false));
+        self.fill_quote(i, process, supplier, link)
+    }
+
+    /// 写单价用: 挑中的那条正好是这个加工方式的就写它, 否则新加一条这个加工方式的。返回下标。
+    pub fn price_slot(&mut self, process: &str, supplier: &str, link: &str) -> usize {
+        let same = |i: &usize| self.suppliers[*i].process.trim() == process.trim();
+        let i = self.pick_quote(process, supplier, link, true).filter(same).or_else(|| self.pick_quote(process, supplier, link, false).filter(same));
+        self.fill_quote(i, process, supplier, link)
+    }
+
+    /// 标识变了(没料号的条目 = sku:<供应商>:<料号>, 改供应商名会变)→ 旧标识记进 former, BOM 里的链接照样认。
+    fn remember_key(&mut self, old: &str) {
+        if !old.is_empty() && self.key() != old && !self.former.iter().any(|f| f == old) {
+            self.former.push(old.to_string());
         }
-        pick(p).or_else(|| pick(""))
     }
 
-    /// 按加工方式取单价(见 quote_for)。
-    pub fn price_for(&self, process: &str) -> Option<String> {
-        self.quote_for(process).map(|i| self.suppliers[i].price.trim().to_string())
-    }
-
-    /// BOM 里选了供应商(每个 BOM 配置各自选, 用户 2026-12-22)时取哪条报价: 这家的(同加工方式 > 加工方式未定)
-    /// > 没写供应商的(同样顺序)。这家没有报价 → None(不拿别家的价充数)。supplier 空 = quote_for。
-    pub fn quote_from(&self, process: &str, supplier: &str) -> Option<usize> {
-        let (p, want) = (process.trim(), supplier.trim());
-        if want.is_empty() {
-            return self.quote_for(process);
-        }
-        let find = |name: &str, proc_: Option<&str>| {
-            let ok = |s: &Supplier| s.name.trim() == name && !s.price.trim().is_empty() && proc_.is_none_or(|x| s.process.trim() == x);
-            Some(self.preferred).filter(|&i| self.suppliers.get(i).is_some_and(ok)).or_else(|| self.suppliers.iter().position(ok))
-        };
-        [want, ""].into_iter().find_map(|n| if p.is_empty() { find(n, None) } else { find(n, Some(p)).or_else(|| find(n, Some(""))) })
-    }
-
-    /// 库里有没有这家在这个加工方式下的报价(加工方式未定的也算; 没填价也算)。
-    pub fn has_quote_from(&self, process: &str, supplier: &str) -> bool {
-        let p = process.trim();
-        self.suppliers.iter().any(|s| s.name.trim() == supplier.trim() && (p.is_empty() || s.process.trim() == p || s.process.trim().is_empty()))
-    }
-
-    /// 写报价用: 这家 + 这个加工方式的那条; 没有 → 认领同加工方式、没写供应商的那条; 再没有 → 新加一条。返回下标。
-    pub fn quote_slot(&mut self, process: &str, supplier: &str) -> usize {
-        let (p, want) = (process.trim(), supplier.trim());
-        let hit = |s: &Supplier, name: Option<&str>| s.process.trim() == p && name.is_none_or(|n| s.name.trim() == n);
-        let find = |name: Option<&str>| Some(self.preferred).filter(|&i| self.suppliers.get(i).is_some_and(|s| hit(s, name))).or_else(|| self.suppliers.iter().position(|s| hit(s, name)));
-        let i = if want.is_empty() { find(None) } else { find(Some(want)).or_else(|| find(Some(""))) };
+    fn fill_quote(&mut self, i: Option<usize>, process: &str, supplier: &str, link: &str) -> usize {
+        let key = self.key();
         let i = i.unwrap_or_else(|| {
-            self.suppliers.push(Supplier { currency: "CNY".into(), process: p.to_string(), date: today(), ..Default::default() });
+            self.suppliers.push(Supplier { currency: "CNY".into(), process: process.trim().to_string(), date: today(), ..Default::default() });
             if self.suppliers.len() == 1 {
                 self.preferred = 0;
             }
             self.suppliers.len() - 1
         });
-        if !want.is_empty() {
-            self.suppliers[i].name = want.to_string();
+        let s = &mut self.suppliers[i];
+        if !supplier.trim().is_empty() {
+            s.name = supplier.trim().to_string();
         }
+        if !link.trim().is_empty() {
+            s.url = link.trim().to_string();
+        }
+        self.remember_key(&key);
         i
     }
 
-    /// BOM「供应商」列(BOM 里没选时): 单价取的那条报价的供应商; 还没报价 → 同加工方式的第一条(首选优先)的供应商。
-    pub fn supplier_for(&self, process: &str) -> Option<String> {
-        let p = process.trim();
-        let i = self.quote_for(process).or_else(|| {
-            if self.suppliers.get(self.preferred).is_some_and(|s| s.process.trim() == p) {
-                Some(self.preferred)
-            } else {
-                self.suppliers.iter().position(|s| s.process.trim() == p)
-            }
-        })?;
-        Some(self.suppliers[i].name.trim().to_string()).filter(|n| !n.is_empty())
-    }
-
+    /// 带进 BOM 的字段: 自身字段 + name + pn + 首选供应商单价(列 id "unit_price")。
     pub fn bom_fields(&self) -> BTreeMap<String, String> {
         let mut f = self.fields.clone();
         f.insert("pn".into(), self.pn.clone());
