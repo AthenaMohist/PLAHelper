@@ -50,6 +50,8 @@ pub struct Book {
     pub plan: Vec<asm::BookPage>,
     pub pages: Vec<String>,
     pub data: Assembly,
+    /// 这一页的「装配前」已截好(有 = 正在截「装配后」)。
+    pub before: Option<asm::Shot>,
     /// 第一次取景前的相机(结束后还原)。
     pub frame: Option<Value>,
 }
@@ -77,6 +79,10 @@ pub struct AsmUi {
     pub settle: Option<Instant>,
     /// 正在给哪一步记视角(等 cam.pose 回包)。
     pub want_view: Option<String>,
+    /// 恢复某一步的标准视角: 等显示的回包(要它的包围盒来缩放)。
+    pub goto: Option<String>,
+    /// 发了 cam.view 摆用户自己的视角(不是作业指导书)。
+    pub view_sent: bool,
     /// 滑块拖动中: 上次发送时间(节流)。
     pub slider_sent: Option<Instant>,
     pub slider_dirty: bool,
@@ -193,6 +199,10 @@ impl PlaApp {
 
     /// 「只显示当前步」时看第 i 步, 光标停在哪: 会动的 = 它自己; 静止的 = 第一个装到它上面的步骤。
     fn asm_cursor_for(&self, i: usize) -> usize {
+        let l = self.asm.data.lead(i);
+        if l != i {
+            return l; // 跟着别的步骤一起装
+        }
         let c = asm::next_move(&self.asm.data.still(), i);
         if c < self.asm.data.steps.len() && self.asm.data.in_focus(i, c) { c } else { i }
     }
@@ -215,6 +225,27 @@ impl PlaApp {
         } else {
             self.asm_push(ANIM_MS);
         }
+    }
+
+    /// 把视口摆到第 i 步记下的视角。记下的视口原样恢复; 标准视角缩放到正在显示的零件。
+    fn asm_goto_view(&mut self, i: usize) {
+        if self.asm.book.is_some() {
+            return;
+        }
+        let Some(s) = self.asm.data.steps.get(i).filter(|s| s.view.is_some()) else { return };
+        if self.asm.shown && s.view.as_ref().is_some_and(|v| v.pose.is_none()) {
+            self.asm.goto = Some(s.id.clone());
+            self.asm_push(0);
+        } else {
+            self.asm_send_view(i, &Value::Null);
+        }
+    }
+
+    fn asm_send_view(&mut self, i: usize, bbox: &Value) {
+        let mut args = asm::book_cam(&self.asm.data.steps[i], bbox);
+        args["keepMode"] = json!(true);
+        self.asm.view_sent = true;
+        self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::CAM_VIEW, args });
     }
 
     /// 按当前光标 / 系数发一次 asm.show(编辑模式下再刷新把手)。
@@ -254,6 +285,7 @@ impl PlaApp {
     pub(crate) fn asm_wants(&self, name: &str) -> bool {
         matches!(name, api::ASM_SHOW | api::ASM_RESET | api::ASM_EDIT | api::ASM_POLL | api::ASM_GEOM | api::ASM_STATE | api::CAM_POSE)
             || ((name == api::CAM_THUMBNAIL || name == api::CAM_VIEW) && self.asm.book.is_some())
+            || (name == api::CAM_VIEW && self.asm.view_sent)
     }
 
     pub(crate) fn asm_on_result(&mut self, name: &'static str, result: Result<Value, String>) {
@@ -283,6 +315,9 @@ impl PlaApp {
                         self.set_notice((true, t!("{missing} 个零件在文档里找不到了(删了?), 已跳过", "{missing} part(s) no longer in the document (deleted?) — skipped")));
                     }
                     self.asm.last_missing = missing;
+                    if let Some(i) = self.asm.goto.take().and_then(|id| self.asm.data.index_of(&id)) {
+                        self.asm_send_view(i, &v["bbox"]);
+                    }
                     // 作业指导书: 这一页的零件摆好了 → 取景(步骤指定的 / 默认视角) → 截图
                     if let Some(args) = self.asm.book.as_ref().and_then(|b| Some(asm::book_cam(&b.data.steps[b.plan.get(b.i)?.step], &v["bbox"]))) {
                         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::CAM_VIEW, args });
@@ -294,6 +329,12 @@ impl PlaApp {
                 }
             },
             api::CAM_THUMBNAIL => self.asm_book_shot(result),
+            api::CAM_VIEW if self.asm.view_sent => {
+                self.asm.view_sent = false;
+                if let Err(e) = result {
+                    self.set_notice((true, t!("恢复视角失败: {e}", "Restoring the view failed: {e}")));
+                }
+            }
             api::CAM_VIEW => match result {
                 Ok(v) => {
                     if let Some(b) = self.asm.book.as_mut() {
@@ -311,7 +352,7 @@ impl PlaApp {
                 let i = self.asm.want_view.take().and_then(|id| self.asm.data.index_of(&id));
                 match (result, i) {
                     (Ok(v), Some(i)) => {
-                        self.asm.data.steps[i].view = Some(StepView::custom(v));
+                        self.asm.data.steps[i].view = Some(StepView::custom(v, self.asm.data.explode_scale));
                         self.asm_save();
                         self.set_notice((false, tr("已记下这一步的视角, 作业指导书按它截图", "View saved for this step; the instructions use it").to_string()));
                     }
@@ -522,7 +563,7 @@ impl PlaApp {
         self.asm.edit = false;
         self.asm.play = None;
         self.asm.settle = None;
-        self.asm.book = Some(Book { i: 0, plan, pages: Vec::new(), data: self.asm.data.clone(), frame: None });
+        self.asm.book = Some(Book { i: 0, plan, pages: Vec::new(), data: self.asm.data.clone(), before: None, frame: None });
         self.asm_book_show();
     }
 
@@ -534,7 +575,7 @@ impl PlaApp {
     }
 
     fn asm_book_show(&mut self) {
-        let Some(args) = self.asm.book.as_ref().and_then(|b| Some(asm::book_show(&b.data, b.plan.get(b.i)?.step, TINT))) else { return };
+        let Some(args) = self.asm.book.as_ref().and_then(|b| Some(asm::book_show(&b.data, b.plan.get(b.i)?.step, b.before.is_some(), TINT))) else { return };
         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::ASM_SHOW, args });
         self.asm.shown = true;
     }
@@ -551,9 +592,17 @@ impl PlaApp {
                 return;
             }
         };
+        // 每页两张: 先装配前, 再装配后
+        let shot = asm::Shot::from(&v);
+        let Some(before) = b.before.take() else {
+            b.before = Some(shot);
+            self.asm.book = Some(b);
+            self.asm_book_show();
+            return;
+        };
         let n = b.plan.len();
         let doc = self.doc_key.rsplit(['/', '\\']).next().unwrap_or("").to_string();
-        let svg = asm::book_page_svg(&doc, b.i + 1, n, &b.data, &b.plan[b.i], v["data"].as_str().unwrap_or(""), v["width"].as_u64().unwrap_or(1) as u32, v["height"].as_u64().unwrap_or(1) as u32);
+        let svg = asm::book_page_svg(&doc, b.i + 1, n, &b.data, &b.plan[b.i], &[before, shot]);
         let p = asm::book_dir(&self.doc_key).join(format!("step{:03}.svg", b.i + 1));
         if let Err(e) = std::fs::write(&p, svg) {
             self.asm.book = Some(b);
@@ -699,7 +748,10 @@ impl PlaApp {
                 self.asm_push(ANIM_MS);
             }
             let (done, all) = (still.iter().take(self.asm.cursor).filter(|s| !**s).count(), still.iter().filter(|s| !**s).count());
-            ui.label(egui::RichText::new(t!("已装 {done} / {all}", "Installed {done} / {all}")).color(COL_TEXT)).on_hover_text(tr("只数会移动的步骤; 静止的零件(底座)跟着一起出现, 不占一步", "Counts only steps that move something; parts that stay put (bases) appear along with them and take no step"));
+            // 正在看第几步(和列表、作业指导书的步号一样; 以前写"已装 4 / 8", 看的其实是第 5 步, 对不上)
+            let at = if self.asm.settle.is_some() { done } else { done + 1 };
+            let text = if at > all { t!("全部装好 {all} / {all}", "All installed {all} / {all}") } else { t!("第 {at} / {all} 步", "Step {at} / {all}") };
+            ui.label(egui::RichText::new(text).color(COL_TEXT)).on_hover_text(tr("正在装的步骤, 和列表、作业指导书里的步号一样。只数会移动的; 静止的零件(底座)跟着一起出现, 不占一步", "The step being installed, numbered as in the list and the instructions. Counts only steps that move something; parts that stay put (bases) appear along with them"));
             if ui.add_enabled(self.asm.cursor < n && !busy, egui::Button::new("▶")).on_hover_text(tr("装下一步", "Install next step")).clicked() {
                 self.asm_advance();
             }
@@ -853,7 +905,7 @@ impl PlaApp {
                             }
                         }
                     });
-                    let mut meta = if self.asm.data.is_kit_base(i) { tr("底座, 留在原处", "base, stays in place").to_string() } else if s.path.is_empty() { tr("不动", "fixed").to_string() } else { asm::path_text(&s.path) };
+                    let mut meta = if self.asm.data.is_kit_base(i) { tr("底座, 留在原处", "base, stays in place").to_string() } else if self.asm.data.lead(i) != i { tr("一起装", "installed together").to_string() } else if s.path.is_empty() { tr("不动", "fixed").to_string() } else { asm::path_text(&s.path) };
                     if s.has_rest() {
                         meta.push_str(&t!(" · 摆在 ({}, {}, {})", " · rests at ({}, {}, {})", asm::fmt_num(s.rest[0]), asm::fmt_num(s.rest[1]), asm::fmt_num(s.rest[2])));
                     }
@@ -864,7 +916,9 @@ impl PlaApp {
                     let badge = if s.locked() { (tr("人工", "manual"), COL_ACCENT) } else { (tr("自动", "auto"), COL_MUTED) };
                     ui.label(egui::RichText::new(badge.0).small().color(badge.1));
                     if s.view.is_some() {
-                        ui.label(egui::RichText::new(tr("视角", "view")).small().color(COL_MUTED)).on_hover_text(tr("这一步指定了作业指导书的视角", "This step has its own view for the instructions"));
+                        if ui.add_enabled(!busy, egui::Button::new(tr("视角", "view")).small()).on_hover_text(tr("把视口恢复到这一步记下的视角", "Bring the viewport back to this step's saved view")).clicked() {
+                            menu_act = Some((i, "view"));
+                        }
                     }
                     if s.confirmed {
                         ui.label(egui::RichText::new("✔").small().color(COL_GREEN)).on_hover_text(tr("已确定", "Confirmed"));
@@ -902,6 +956,8 @@ impl PlaApp {
         if let Some((i, a)) = menu_act {
             if a == "del" {
                 self.asm_delete(i);
+            } else if a == "view" {
+                self.asm_goto_view(i);
             } else {
                 self.asm_shift(i, a == "up");
             }
@@ -918,7 +974,7 @@ impl PlaApp {
             let can = n > 0 && !busy && self.asm.book_job.is_none();
             if ui
                 .add_enabled(can, egui::Button::new(tr("作业指导书 PDF", "Instructions PDF")))
-                .on_hover_text(tr("每个会移动的步骤一页: 本步零件(着色、带虚线)和它要装到的零件 + 零件表 + 说明; 静止的零件并到下一页。视角按步骤里指定的, 没指定的用默认等轴测并自动缩放, 与你当前的视角无关", "One page per step that moves something: this step's parts (tinted, with path) and what they go onto + parts table + notes; parts that stay put go on the next page. Uses the view set on the step, otherwise the default isometric view fitted to the page - never your current view"))
+                .on_hover_text(tr("每个会移动的步骤一页, 两张图: 装配前(本步零件着色、拆开、带虚线)和装配后; 另有零件表和说明。静止的零件并到下一页。视角按步骤里指定的, 没指定的用默认等轴测并自动缩放, 与你当前的视角无关", "One page per step that moves something, with two pictures: before (this step's parts tinted, exploded, with path) and after; plus parts table and notes. Parts that stay put go on the next page. Uses the view set on the step, otherwise the default isometric view fitted to the page - never your current view"))
                 .clicked()
             {
                 self.asm_book_start();
@@ -998,12 +1054,14 @@ impl PlaApp {
         let mut rm_item: Option<String> = None;
         let base = self.asm.data.is_base(i);
         let nums = self.asm.data.numbers();
+        let together = self.asm.data.lead(i) != i;
         {
             let ids: Vec<(String, String)> = self.asm.data.steps.iter().take(i).map(|s| (s.id.clone(), s.label())).collect();
             let s = &mut self.asm.data.steps[i];
             ui.horizontal(|ui| {
                 let head = match nums[i] {
                     Some(k) => t!("步骤 {k}", "Step {k}"),
+                    None if together => tr("跟随件", "Installed together").to_string(),
                     None => tr("静止件", "Stays put").to_string(),
                 };
                 ui.label(egui::RichText::new(head).strong());
@@ -1113,6 +1171,9 @@ impl PlaApp {
                     if ui.button(tr("用当前视角", "Use current view")).on_hover_text(tr("把 Plasticity 现在的视角和缩放记给这一步", "Save Plasticity's current view and zoom for this step")).clicked() {
                         act = Some("view");
                     }
+                    if ui.add_enabled(s.view.is_some() && !busy, egui::Button::new(tr("恢复到这个视角", "Go to this view"))).on_hover_text(tr("把 Plasticity 的视口摆回这一步记下的视角", "Bring the Plasticity viewport back to this step's saved view")).clicked() {
+                        act = Some("goto");
+                    }
                 });
             }
             ui.label(egui::RichText::new(tr("说明(作业指导书上显示)", "Note (shown in the instructions)")).color(COL_MUTED));
@@ -1162,6 +1223,7 @@ impl PlaApp {
                 self.asm.want_view = Some(self.asm.data.steps[i].id.clone());
                 self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::CAM_POSE, args: json!({}) });
             }
+            Some("goto") => self.asm_goto_view(i),
             Some("rm") => {
                 if let Some(r) = rm_item.take() {
                     self.asm.data.remove_item(i, &r);

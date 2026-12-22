@@ -2635,7 +2635,8 @@
 
   // args = { view?: front|back|left|right|top|bottom|iso(默认)|current(保持当前朝向), of?: [物体], bbox?: [[min],[max]](文档单位, 代替 of),
   //          margin?: 1.15, maxWidth?: 960, keep?: false, shot?: true,
-  //          pose?: cam.pose 的回包(记下的视角: 朝向 + 中心 + 可见高度; 代替 view, 不自动缩放) }
+  //          pose?: cam.pose 的回包(记下的视角: 朝向 + 中心 + 可见高度; 代替 view, 不自动缩放),
+  //          keepMode?: true(透视就留在透视, 不切正交; 给用户自己看的, 不是截图) }
   // → { view, data(PNG base64), width, height, target(文档单位), zoom, restored }
   def('cam.view', 'cam.write', function (a) {
     a = a || {};
@@ -2669,7 +2670,8 @@
     var c0 = API['cam.get'].fn();
     var mode0 = (invokeOn('vp.snapshot', [], V).camera || {}).mode;
     var toggled = false;
-    if (mode0 !== NAMES.orthoMode) { invokeOn('vp.togglePerspective', [], V); toggled = true; }
+    var persp = mode0 !== NAMES.orthoMode && !!a.keepMode;
+    if (mode0 !== NAMES.orthoMode && !persp) { invokeOn('vp.togglePerspective', [], V); toggled = true; }
     var shot, zoom, center = [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2];
     if (pose) center = pose.center.map(function (x) { return Number(x) * k; });
     try {
@@ -2685,6 +2687,8 @@
       var top = cam[NAMES.camOrthoTop], aspect = cam[NAMES.camAspect] || 1;
       zoom = top / (Math.max(hh, hw / aspect, 1e-9) * margin);
       var R = Math.max((c0.orbit && c0.orbit.radius) || 1, depth * 4);
+      // 透视: 可见高度由距离定, 缩放不动(与 cam.pose 的折算互逆)
+      if (persp) { R = Math.max(hh, hw / aspect, 1e-9) * margin * (cam.zoom || 1) / Math.tan(cam.fov * Math.PI / 360); zoom = (c0.orbit && c0.orbit.zoom) || 1; }
       var c = JSON.parse(JSON.stringify(c0));
       c.px = center[0] + B.z[0] * R; c.py = center[1] + B.z[1] * R; c.pz = center[2] + B.z[2] * R;
       c.qx = B.q[0]; c.qy = B.q[1]; c.qz = B.q[2]; c.qw = B.q[3];
@@ -5231,7 +5235,7 @@
   // 动画结束(或无动画)后: 偏移为零的件收回原件, 画虚线 / 手柄
   function asmFinishShow() {
     var A = asmSt(), keep = new Set(A.edit && A.edit.on ? A.edit.sids : []);
-    Array.from(A.parts.keys()).forEach(function (sid) { var e = A.parts.get(sid); if (!e.hide && asmZero(e.target) && !keep.has(sid)) asmRestorePart(sid); });
+    Array.from(A.parts.keys()).forEach(function (sid) { var e = A.parts.get(sid); if (!e.hide && asmZero(e.target) && (e.tint === null || e.tint === undefined) && !keep.has(sid)) asmRestorePart(sid); });
     asmDrawTrails();
     asmDrawHandles();
     A.active = A.parts.size > 0 || A.trails.length > 0 || !!(A.edit && A.edit.on);
@@ -5241,10 +5245,11 @@
   }
 
   // args = { units?, parts: [{ id: '<稳定 id>' | 'g:<组 id>', offset: [x,y,z], trail?: [[x,y,z]…](件中心的偏移点, 第一个通常是 [0,0,0] 或跟随的偏移),
-  //                            hide?: true(只隐藏, 不画克隆), tint?: 0xRRGGBB }],
+  //                            hide?: true(只隐藏, 不画克隆), tint?: 0xRRGGBB,
+  //                            also?: [x,y,z](另一个位置, 只算进回包的 bbox: 装配前 / 后两张图用同一个取景) }],
   //          paths?: [{ ids: [引用], trail: [[x,y,z]…] }](几个件合起来一条虚线, 从它们的总中心; 整组装进上级时用),
   //          trailsOnTop?: bool(虚线透过零件), anim?: ms(从当前位置补间过去) }
-  // 没列出的件 / 偏移为零的件 → 回原件。→ { shown, hidden, missing: [引用], items: [{ id, center(文档单位) }] }
+  // 没列出的件 / 偏移为零又不着色的件 → 回原件。→ { shown, hidden, missing: [引用], items: [{ id, center(文档单位) }] }
   def('asm.show', 'asm.view', function (a) {
     a = a || {};
     var U = unitOf(a), k = U.k, A = asmSt(), idx = asmIndex();
@@ -5258,7 +5263,9 @@
       var off = asmVec(p.offset, k), hide = !!p.hide, tint = p.tint === undefined ? null : p.tint;
       sids.forEach(function (sid) { want.set(sid, { off: off, hide: hide, tint: tint, view: idx.get(sid) }); });
       var box = asmBox(sids.map(function (s) { return idx.get(s); }));
-      if (box && !hide) for (var jb = 0; jb < 3; jb++) { vmn[jb] = Math.min(vmn[jb], box[0][jb] + off[jb]); vmx[jb] = Math.max(vmx[jb], box[1][jb] + off[jb]); }
+      if (box && !hide) [off].concat(p.also ? [asmVec(p.also, k)] : []).forEach(function (q) {
+        for (var jb = 0; jb < 3; jb++) { vmn[jb] = Math.min(vmn[jb], box[0][jb] + q[jb]); vmx[jb] = Math.max(vmx[jb], box[1][jb] + q[jb]); }
+      });
       items.push({ ref: String(p.id), sids: sids, center: asmCenter(box), color: p.color,
                    trail: Array.isArray(p.trail) ? p.trail.map(function (o) { return asmVec(o, k); }) : null });
     });
@@ -5276,7 +5283,7 @@
     want.forEach(function (w, sid) {
       var e = A.parts.get(sid);
       if (!e) {
-        if (!w.hide && asmZero(w.off) && !keep.has(sid) && !(anim && from.has(sid) && !asmZero(from.get(sid)))) return;
+        if (!w.hide && asmZero(w.off) && w.tint === null && !keep.has(sid) && !(anim && from.has(sid) && !asmZero(from.get(sid)))) return;
         e = asmAddPart(sid, w);
         if (from.has(sid)) asmSetPos(e, from.get(sid));
       }

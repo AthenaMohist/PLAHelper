@@ -1698,6 +1698,14 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
     const g = call('cam.view', { pose, of: [id], shot: false }).v;
     assert.ok(Math.abs(g.zoom / f.zoom - 1) < 1e-5, f.zoom + ' / ' + g.zoom);
     call('cam.pose').v.q.forEach((x, i) => assert.ok(Math.abs(x - pose.q[i]) < 1e-9));
+    // keepMode: 用户在透视里 → 留在透视, 可见范围一样
+    vp.camMode = 'perspective';
+    assert.strictEqual(call('cam.view', { pose, of: [id], shot: false, keepMode: true }).v.toggled, false);
+    assert.strictEqual(vp.camMode, 'perspective');
+    const pp = call('cam.pose').v;
+    assert.ok(Math.abs(pp.halfHeight / pose.halfHeight - 1) < 1e-5, JSON.stringify(pp));
+    pp.center.forEach((x, i) => assert.ok(Math.abs(x - pose.center[i]) < 1e-4, JSON.stringify(pp)));
+    vp.camMode = 'orthographic';
     // settle: 等画过一帧再截
     const nr = vp.renders2.length, late = callAsync('cam.thumbnail', { maxWidth: 100, settle: 2000 });
     assert.strictEqual(vp.renders2.length, nr, '还没截');
@@ -2155,6 +2163,13 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
       call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0] }, { id: 'sidB', hide: true }] });
       call('asm.show', { parts: [{ id: 'sidA', offset: [0, 0, 0], tint: 255 }, { id: 'sidB', offset: [20, 0, 0] }], anim: 500 });
       assert.deepStrictEqual([at('sidA'), at('sidB')], [10, 20], '显示着的接着原位置走(改着色也不跳), 藏着的直接到位');
+      const ext = (also) => { const b = call('asm.show', { parts: [Object.assign({ id: 'sidA', offset: [0, 0, 0], tint: 255 }, also ? { also } : {}), { id: 'sidB', offset: [20, 0, 0] }], anim: 500 }).v.bbox; return b[1][2]; };
+      assert.ok(Math.abs(ext([0, 0, 900]) - ext() - 900) < 5, 'also 只撑大包围盒');
+      call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0], tint: 255 }, { id: 'sidB', offset: [20, 0, 0] }] });
+      call('asm.show', { parts: [{ id: 'sidA', offset: [0, 0, 0], tint: 255 }, { id: 'sidB', offset: [20, 0, 0] }] });
+      assert.deepStrictEqual([at('sidA'), sA.visible], [0, false], '装好的位置也能着色(作业书的装配后)');
+      call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0], tint: 255 }, { id: 'sidB', offset: [20, 0, 0] }] });
+      call('asm.show', { parts: [{ id: 'sidA', offset: [0, 0, 0] }, { id: 'sidB', offset: [20, 0, 0] }], anim: 500 });
       assert.strictEqual(call('asm.poll').v.active, true, '补间中 = 在显示');
       call('asm.edit', { on: true, ids: ['sidB'] });
       await wait(120);

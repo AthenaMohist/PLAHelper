@@ -8432,16 +8432,18 @@ impl PlaApp {
                     }
                 }
                 {
-                    let labels = vec![
-                        tr("BOM", "BOM").to_string(),
-                        t!("零件库 {}", "Parts library {}", self.lib.entries.len()),
-                        tr("出图", "Drawings").to_string(),
-                        tr("外发", "Release").to_string(),
-                        tr("装配", "Assembly").to_string(),
+                    // 显示顺序(用户 2026-12-23): 零件库, BOM, 装配, 出图, 外发; 数字 = bom_tab 的编号(不随顺序变)
+                    let tabs: [(u8, String); 5] = [
+                        (1, t!("零件库 {}", "Parts library {}", self.lib.entries.len())),
+                        (0, tr("BOM", "BOM").to_string()),
+                        (4, tr("装配", "Assembly").to_string()),
+                        (2, tr("出图", "Drawings").to_string()),
+                        (3, tr("外发", "Release").to_string()),
                     ];
-                    let mut s = self.bom_tab as usize;
+                    let labels: Vec<String> = tabs.iter().map(|t| t.1.clone()).collect();
+                    let mut s = tabs.iter().position(|t| t.0 == self.bom_tab).unwrap_or(1);
                     if rz_tabs(ui, &labels, &mut s, None) {
-                        self.bom_tab = s as u8;
+                        self.bom_tab = tabs[s].0;
                     }
                     ui.add_space(4.0);
                 }

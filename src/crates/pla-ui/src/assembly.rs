@@ -58,14 +58,17 @@ pub struct StepView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<Value>,
+    /// 记视角时的爆炸系数: 作业指导书这一页按它摆零件, 否则取景对不上(用户 2026-12-23: 150 % 时记的, 按 100 % 摆就偏出画面)。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
 }
 
 impl StepView {
     pub fn named(name: &str) -> Self {
-        StepView { name: name.into(), pose: None }
+        StepView { name: name.into(), pose: None, scale: None }
     }
-    pub fn custom(pose: Value) -> Self {
-        StepView { name: "custom".into(), pose: Some(pose) }
+    pub fn custom(pose: Value, scale: f64) -> Self {
+        StepView { name: "custom".into(), pose: Some(pose), scale: Some(scale) }
     }
 }
 
@@ -124,6 +127,10 @@ fn is_zero(v: &[f64; 3]) -> bool {
 impl Step {
     pub fn new(id: String, items: Vec<String>, names: Vec<String>) -> Self {
         Step { id, title: String::new(), items, names, path: Vec::new(), follows: None, confirmed: false, trail: true, note: String::new(), manual: true, stage: String::new(), kit: None, carrier: None, rest: [0.0; 3], view: None }
+    }
+    /// 没有装配动作。
+    pub fn flat(&self) -> bool {
+        self.path.iter().all(|g| g.dist.abs() < 1e-9)
     }
     pub fn has_rest(&self) -> bool {
         !is_zero(&self.rest)
@@ -354,6 +361,18 @@ impl Assembly {
         (0..self.steps.len()).filter(|&j| j != i && self.chain(j).contains(&i)).flat_map(|j| self.steps[j].items.iter().cloned()).collect()
     }
 
+    /// 跟随别的步骤、自己没有路径 → 跟那一步一起装(同一步): 返回那一步; 其它 = 自己。
+    pub fn lead(&self, i: usize) -> usize {
+        let mut x = i;
+        while self.steps[x].kit.is_none() && self.steps[x].flat() {
+            match self.steps[x].follows.as_ref().and_then(|f| self.index_of(f)) {
+                Some(j) if j < x => x = j,
+                _ => return i,
+            }
+        }
+        if self.steps[x].flat() { i } else { x }
+    }
+
     /// 自己 + 一层层往上的搬运步。
     fn chain(&self, i: usize) -> Vec<usize> {
         let mut v = vec![i];
@@ -366,11 +385,11 @@ impl Assembly {
     /// 「只显示当前步」时第 j 步留不留: 当前步 cur 本身, 和同一工序里已经装上的(含整体装进来的下级组件); 没有工序 = 已装的都留。
     pub fn in_focus(&self, j: usize, cur: usize) -> bool {
         let Some(c) = self.steps.get(cur) else { return true };
-        let ch = self.chain(j);
-        if ch.contains(&cur) {
+        let (ch, at) = (self.chain(j), self.lead(j));
+        if at == cur || ch.contains(&cur) {
             return true;
         }
-        j <= cur && (c.stage.is_empty() || ch.iter().any(|&x| x <= cur && self.steps[x].stage == c.stage))
+        at <= cur && (c.stage.is_empty() || ch.iter().any(|&x| x <= cur && self.steps[x].stage == c.stage))
     }
 
     /// 下级组件要先装好才能装进上级: 顺序反了的步数。
@@ -620,6 +639,7 @@ impl Assembly {
     }
     /// 第 i 步的虚线点(件中心的偏移): 跟随偏移 → 逐段累加。
     pub fn trail_of(&self, i: usize, cursor: usize, k: f64) -> Vec<[f64; 3]> {
+        let i = self.lead(i); // 跟着别的步骤走的, 走的是那一步的路径
         let (carry, _) = self.offset_full(i, cursor, k);
         let mut pts = vec![carry];
         let mut p = carry;
@@ -643,7 +663,7 @@ impl Assembly {
     /// 静止的不单独占一步: 播放跳过, 不编号, 作业指导书并到下一个会动的步骤那一页。
     pub fn still(&self) -> Vec<bool> {
         let n = self.steps.len();
-        let flat: Vec<bool> = self.steps.iter().map(|s| s.path.iter().all(|g| g.dist.abs() < 1e-9)).collect();
+        let flat: Vec<bool> = self.steps.iter().map(|s| s.flat()).collect();
         if !flat.contains(&true) {
             return flat;
         }
@@ -677,8 +697,8 @@ impl Assembly {
     }
 
     fn trail_visible(&self, i: usize, cursor: usize) -> bool {
-        let s = &self.steps[i];
-        self.trails && s.trail && !s.path.is_empty() && i >= cursor && (!self.only_current_trail || i == cursor)
+        let l = self.lead(i);
+        self.trails && self.steps[i].trail && !self.steps[l].path.is_empty() && l >= cursor && (!self.only_current_trail || l == cursor)
     }
 }
 
@@ -705,7 +725,7 @@ pub struct ViewOpts {
     pub only_current: bool,
     /// 只显示当前步时以哪一步为准(None = cursor): 播放时刚装的这步先移动到位, 再换到下一步的零件。
     pub focus: Option<usize>,
-    /// 当前这步(下标 = cursor)着色。
+    /// 当前这步(focus)着色, 连同跟着它走的、它整体装进来的零件。
     pub tint_current: Option<u32>,
     /// 补间毫秒(0 = 直接到位)。
     pub anim_ms: u32,
@@ -722,10 +742,11 @@ pub fn show_args(a: &Assembly, o: &ViewOpts) -> Value {
     let mut parts = Vec::new();
     let mut paths = Vec::new();
     // 最后一个会动的步骤之后只剩静止的零件: 没有下一页了, 跟它一起显示
-    let tail = o.hide_after && a.still().iter().skip(o.cursor + 1).all(|s| *s);
     let focus = o.focus.unwrap_or(o.cursor);
+    let tail = o.hide_after && a.still().iter().skip(focus + 1).all(|s| *s);
     for (i, s) in a.steps.iter().enumerate() {
-        let hide = !(tail && i > o.cursor) && ((o.hide_after && i > o.cursor) || (o.only_current && !a.in_focus(i, focus)));
+        let at = a.lead(i);
+        let hide = !(tail && at > focus) && ((o.hide_after && at > focus) || (o.only_current && !a.in_focus(i, focus)));
         let (_, total) = a.offset_full(i, o.cursor, o.k);
         let trail = if !hide && a.trail_visible(i, o.cursor) { Some(a.trail_of(i, o.cursor, o.k)) } else { None };
         // 搬运步自己没有零件: 整组一条, 从组的中心
@@ -742,7 +763,7 @@ pub fn show_args(a: &Assembly, o: &ViewOpts) -> Value {
                 if let Some(t) = &trail {
                     p["trail"] = json!(t);
                 }
-                if let Some(c) = o.tint_current.filter(|_| i == o.cursor) {
+                if let Some(c) = o.tint_current.filter(|_| at == focus || a.chain(i).contains(&focus)) {
                     p["tint"] = json!(c);
                 }
             }
@@ -1487,7 +1508,7 @@ pub fn trails_all(a: &Assembly, k: f64) -> Vec<(String, Vec<[f64; 3]>)> {
     a.steps
         .iter()
         .enumerate()
-        .filter(|(_, s)| a.trails && s.trail && !s.path.is_empty())
+        .filter(|(i, s)| a.trails && s.trail && !a.steps[a.lead(*i)].path.is_empty())
         .flat_map(|(i, s)| s.items.iter().map(move |it| (it.clone(), a.trail_of(i, 0, k))))
         .collect()
 }
@@ -1567,11 +1588,26 @@ pub fn parts_of(s: &Step) -> Vec<(String, usize)> {
     out
 }
 
-/// 作业指导书的一页: 一个会动的步骤 + 在它之前要先放好的静止零件。
+/// 作业指导书的一页: 一个会动的步骤 + 跟着它一起装的 + 在它之前要先放好的静止零件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookPage {
     pub step: usize,
+    pub with: Vec<usize>,
     pub still: Vec<usize>,
+}
+
+/// 一张截图(垫片 cam.thumbnail 的回包)。
+#[derive(Debug, Clone, Default)]
+pub struct Shot {
+    pub png: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Shot {
+    pub fn from(v: &Value) -> Shot {
+        Shot { png: v["data"].as_str().unwrap_or("").into(), w: v["width"].as_u64().unwrap_or(1) as u32, h: v["height"].as_u64().unwrap_or(1) as u32 }
+    }
 }
 
 /// 分页(界面 / MCP 共用): 只有会动的步骤占一页; 静止的并到它后面第一个会动的步骤, 最后剩下的并到最后一页。
@@ -1579,10 +1615,13 @@ pub fn book_plan(a: &Assembly) -> Vec<BookPage> {
     let mut out: Vec<BookPage> = Vec::new();
     let mut wait = Vec::new();
     for (i, s) in a.still().into_iter().enumerate() {
-        if s {
-            wait.push(i);
+        let l = a.lead(i);
+        if !s {
+            out.push(BookPage { step: i, with: Vec::new(), still: std::mem::take(&mut wait) });
+        } else if let Some(p) = out.iter_mut().find(|p| l != i && p.step == l) {
+            p.with.push(i);
         } else {
-            out.push(BookPage { step: i, still: std::mem::take(&mut wait) });
+            wait.push(i);
         }
     }
     if let Some(p) = out.last_mut() {
@@ -1591,12 +1630,22 @@ pub fn book_plan(a: &Assembly) -> Vec<BookPage> {
     out
 }
 
-/// 一页的显示: 本步(着色、拆开、带虚线)+ 它要装到的零件; 爆炸系数固定 1, 不受界面上的滑块 / 勾选影响。
-pub fn book_show(a: &Assembly, step: usize, tint: u32) -> Value {
+/// 一页的显示(after = 装好以后, 否则 = 装之前: 本步拆开、带虚线): 本步着色 + 它要装到的零件。
+/// 爆炸系数 = 记视角时的; 没记 = 装配标签上的(拉到 0 时按 1, 否则两张图一样)。前后两张的 bbox 相同 → 自动取景也相同。
+pub fn book_show(a: &Assembly, step: usize, after: bool, tint: u32) -> Value {
     let mut a = a.clone();
     a.trails = true;
     a.only_current_trail = true;
-    show_args(&a, &ViewOpts { cursor: step, k: 1.0, hide_after: true, only_current: true, tint_current: Some(tint), ..Default::default() })
+    let k = a.steps[step].view.as_ref().and_then(|v| v.scale).unwrap_or(a.explode_scale);
+    let k = if k < 0.01 { 1.0 } else { k };
+    let at = |after: bool| show_args(&a, &ViewOpts { cursor: step + after as usize, k, hide_after: true, only_current: true, focus: Some(step), tint_current: Some(tint), ..Default::default() });
+    let (mut v, other) = (at(after), at(!after));
+    for (p, q) in v["parts"].as_array_mut().into_iter().flatten().zip(other["parts"].as_array().into_iter().flatten()) {
+        if q["offset"].is_array() {
+            p["also"] = q["offset"].clone();
+        }
+    }
+    v
 }
 
 /// 一页的取景(垫片 cam.view 的参数): 步骤指定的视角; 没指定 = 默认视角, 自动缩放到这一页显示的零件。不看用户当前的视角。
@@ -1618,8 +1667,8 @@ pub fn book_shot() -> Value {
     json!({ "maxWidth": 1800, "settle": 5000 })
 }
 
-/// 一页 SVG(297 × 210 mm)。png = 截图 base64, (w, h) = 像素。
-pub fn book_page_svg(doc: &str, no: usize, total: usize, a: &Assembly, page: &BookPage, png: &str, w: u32, h: u32) -> String {
+/// 一页 SVG(297 × 210 mm)。shots = 装配前、装配后(上下两张; 用户 2026-12-23)。
+pub fn book_page_svg(doc: &str, no: usize, total: usize, a: &Assembly, page: &BookPage, shots: &[Shot; 2]) -> String {
     let s = &a.steps[page.step];
     const PW: f64 = 297.0;
     const PH: f64 = 210.0;
@@ -1627,32 +1676,41 @@ pub fn book_page_svg(doc: &str, no: usize, total: usize, a: &Assembly, page: &Bo
     const TABLE_W: f64 = 80.0;
     let img_w = PW - 3.0 * M - TABLE_W;
     let img_h = PH - 2.0 * M - 14.0;
-    let (iw, ih) = {
-        let r = (w.max(1) as f64) / (h.max(1) as f64);
-        if img_w / img_h > r { (img_h * r, img_h) } else { (img_w, img_w / r) }
-    };
-    let ix = M + (img_w - iw) / 2.0;
-    let iy = M + 14.0 + (img_h - ih) / 2.0;
+    const CAP: f64 = 6.0;
+    let cell = (img_h - 2.0) / 2.0;
     let mut o = String::new();
     o.push_str(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{PW}mm" height="{PH}mm" viewBox="0 0 {PW} {PH}" font-family="Microsoft YaHei, SimHei, sans-serif">"#));
     o.push_str(&format!(r#"<rect x="0" y="0" width="{PW}" height="{PH}" fill="white"/><rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="black" stroke-width="0.5"/>"#, M / 2.0, M / 2.0, PW - M, PH - M));
     o.push_str(&format!(r#"<text x="{M}" y="{}" font-size="6" font-weight="bold">{} {no} / {total}: {}</text>"#, M + 6.0, xml(&pla_bridge::i18n::tr("步骤", "Step")), xml(&s.label())));
     o.push_str(&format!(r#"<text x="{}" y="{}" font-size="3" text-anchor="end" fill="dimgray">{}</text>"#, PW - M, M + 6.0, xml(doc)));
     o.push_str(&format!(r#"<line x1="{M}" y1="{}" x2="{}" y2="{}" stroke="black" stroke-width="0.3"/>"#, M + 10.0, PW - M, M + 10.0));
-    o.push_str(&format!(r#"<image x="{ix:.2}" y="{iy:.2}" width="{iw:.2}" height="{ih:.2}" href="data:image/png;base64,{png}"/>"#));
+    for (i, (s, cap)) in shots.iter().zip([pla_bridge::i18n::tr("装配前", "Before"), pla_bridge::i18n::tr("装配后", "After")]).enumerate() {
+        let r = (s.w.max(1) as f64) / (s.h.max(1) as f64);
+        let (bw, bh) = (img_w, cell - CAP);
+        let (iw, ih) = if bw / bh > r { (bh * r, bh) } else { (bw, bw / r) };
+        let y0 = M + 13.0 + i as f64 * (cell + 2.0);
+        let (ix, iy) = (M + (bw - iw) / 2.0, y0 + CAP + (bh - ih) / 2.0);
+        o.push_str(&format!(r#"<text x="{ix:.2}" y="{:.2}" font-size="4" font-weight="bold">{}</text>"#, iy - 1.8, xml(&cap)));
+        o.push_str(&format!(r#"<image x="{ix:.2}" y="{iy:.2}" width="{iw:.2}" height="{ih:.2}" href="data:image/png;base64,{}"/>"#, s.png));
+        o.push_str(&format!(r#"<rect x="{ix:.2}" y="{iy:.2}" width="{iw:.2}" height="{ih:.2}" fill="none" stroke="gray" stroke-width="0.2"/>"#));
+    }
     // 零件表
     let tx = PW - M - TABLE_W;
     let mut y = M + 20.0;
     o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="4" font-weight="bold">{}</text>"#, xml(&pla_bridge::i18n::tr("本步零件", "Parts in this step"))));
     y += 3.0;
     o.push_str(&format!(r#"<line x1="{tx}" y1="{y}" x2="{}" y2="{y}" stroke="black" stroke-width="0.3"/>"#, tx + TABLE_W));
-    let mut still: Vec<(String, usize)> = Vec::new();
-    for (n, q) in page.still.iter().flat_map(|&i| a.parts_in(i)) {
-        match still.iter_mut().find(|x| x.0 == n) {
-            Some(x) => x.1 += q,
-            None => still.push((n, q)),
+    let merged = |ids: &mut dyn Iterator<Item = usize>| {
+        let mut v: Vec<(String, usize)> = Vec::new();
+        for (n, q) in ids.flat_map(|i| a.parts_in(i)) {
+            match v.iter_mut().find(|x| x.0 == n) {
+                Some(x) => x.1 += q,
+                None => v.push((n, q)),
+            }
         }
-    }
+        v
+    };
+    let still = merged(&mut page.still.iter().copied());
     fn rows(o: &mut String, tx: f64, y: &mut f64, list: Vec<(String, usize)>) {
         for (n, q) in list {
             *y += 6.0;
@@ -1664,7 +1722,7 @@ pub fn book_page_svg(doc: &str, no: usize, total: usize, a: &Assembly, page: &Bo
             o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="3.2">{}</text><text x="{}" y="{y}" font-size="3.2" text-anchor="end">× {q}</text>"#, xml(&name), tx + TABLE_W));
         }
     }
-    rows(&mut o, tx, &mut y, a.parts_in(page.step));
+    rows(&mut o, tx, &mut y, merged(&mut std::iter::once(page.step).chain(page.with.iter().copied())));
     if !still.is_empty() && y < PH - 70.0 {
         y += 10.0;
         o.push_str(&format!(r#"<text x="{tx}" y="{y}" font-size="4" font-weight="bold">{}</text>"#, xml(&pla_bridge::i18n::tr("先放好(不动)", "Put in place first (stays put)"))));
@@ -1826,13 +1884,16 @@ mod tests {
         let mut b = a.clone();
         b.steps[2] = s.clone();
         let plan = book_plan(&b);
-        assert_eq!(plan, vec![BookPage { step: 1, still: vec![0] }, BookPage { step: 2, still: vec![] }], "底板不占页, 并到盖板那页");
-        let first = book_page_svg("d", 1, 2, &b, &plan[0], "AAAA", 1600, 900);
+        assert_eq!(plan, vec![BookPage { step: 1, with: vec![], still: vec![0] }, BookPage { step: 2, with: vec![], still: vec![] }], "底板不占页, 并到盖板那页");
+        let shot = |p: &str| Shot { png: p.into(), w: 1600, h: 900 };
+        let shots = [shot("AAAA"), shot("BBBB")];
+        let first = book_page_svg("d", 1, 2, &b, &plan[0], &shots);
         assert!(first.contains("盖板") && first.contains("底板"));
-        let svg = book_page_svg("demo & co", 2, 2, &b, &plan[1], "AAAA", 1600, 900);
+        let svg = book_page_svg("demo & co", 2, 2, &b, &plan[1], &shots);
         assert!(!svg.contains("底板"));
         assert!(svg.contains(r#"width="297mm""#));
-        assert!(svg.contains("data:image/png;base64,AAAA"));
+        let (p, q) = (svg.find("base64,AAAA").unwrap(), svg.find("base64,BBBB").unwrap());
+        assert!(p < q && svg.contains("装配前") && svg.contains("装配后"), "一页两张: 先装配前, 后装配后");
         assert!(svg.contains("× 2"), "同名合并计数");
         assert!(svg.contains("&lt;2Nm&gt;") && svg.contains("demo &amp; co"));
         assert_eq!(parts_of(&s), vec![("螺钉".to_string(), 2)]);
@@ -1849,10 +1910,17 @@ mod tests {
         assert_eq!((next_move(&still, 0), next_move(&still, 2), next_move(&still, 3)), (1, 2, 4));
         assert_eq!((prev_move(&still, 4), prev_move(&still, 2), prev_move(&still, 1)), (Some(2), Some(1), None));
         let plan = book_plan(&a);
-        assert_eq!(plan, vec![BookPage { step: 1, still: vec![0] }, BookPage { step: 2, still: vec![3] }], "最后没有会动的了 → 并到最后一页");
+        assert_eq!(plan, vec![BookPage { step: 1, with: vec![], still: vec![0] }, BookPage { step: 2, with: vec![], still: vec![3] }], "最后没有会动的了 → 并到最后一页");
         let hidden = |v: &Value| v["parts"].as_array().unwrap().iter().filter(|p| p["hide"] == json!(true)).map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(hidden(&book_show(&a, 1, 1)), vec!["3", "4", "5"]);
-        assert!(hidden(&book_show(&a, 2, 1)).is_empty(), "最后一页连后面静止的一起显示");
+        assert_eq!(hidden(&book_show(&a, 1, false, 1)), vec!["3", "4", "5"]);
+        // 装配后: 同样的零件, 都在装好的位置, 没有虚线; 两张的取景范围一样
+        let (v0, v1) = (book_show(&a, 1, false, 1), book_show(&a, 1, true, 1));
+        assert_eq!(hidden(&v1), vec!["3", "4", "5"]);
+        assert_eq!((&v0["parts"][1]["offset"], &v0["parts"][1]["also"]), (&json!([0.0, 0.0, 50.0]), &json!([0.0, 0.0, 0.0])));
+        assert_eq!((&v1["parts"][1]["offset"], &v1["parts"][1]["also"]), (&json!([0.0, 0.0, 0.0]), &json!([0.0, 0.0, 50.0])));
+        assert!(v0["parts"][1]["trail"].is_array() && v1["parts"][1]["trail"].is_null());
+        assert_eq!(v1["parts"][1]["tint"], json!(1));
+        assert!(hidden(&book_show(&a, 2, false, 1)).is_empty(), "最后一页连后面静止的一起显示");
         // 播放的过渡: 光标已经到下一步, 仍以刚装的这步为准
         let v = show_args(&a, &ViewOpts { cursor: 2, only_current: true, focus: Some(1), ..Default::default() });
         assert_eq!(hidden(&v), vec!["3", "4", "5"]);
@@ -1861,10 +1929,41 @@ mod tests {
         assert_eq!(book_cam(&a.steps[1], &bb), json!({ "view": "iso", "shot": false, "margin": 1.08, "bbox": bb }));
         a.steps[1].view = Some(StepView::named("top"));
         assert_eq!(book_cam(&a.steps[1], &bb)["view"], json!("top"));
-        a.steps[1].view = Some(StepView::custom(json!({ "halfHeight": 5.0 })));
+        a.steps[1].view = Some(StepView::custom(json!({ "halfHeight": 5.0 }), 1.5));
+        assert_eq!(book_show(&a, 1, false, 1)["parts"][1]["offset"], json!([0.0, 0.0, 75.0]), "按记视角时的爆炸系数摆");
         assert_eq!(book_cam(&a.steps[1], &Value::Null)["pose"]["halfHeight"], json!(5.0));
         let back: Assembly = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(back, a, "视角存得下来");
+    }
+
+    /// 用户 2026-12-23: 一颗螺丝跟随另一颗(自己没有路径)→ 两颗一起等着、一起装上, 算同一步; 以前当成静止件, 播放时直接消失。
+    #[test]
+    fn follower_without_a_path_is_installed_with_its_leader() {
+        let mut a = asm3();
+        let mut s4 = Step::new("s4".into(), vec!["5".into()], vec!["长螺钉".into()]);
+        s4.follows = Some("s3".into());
+        a.steps.push(s4);
+        a.steps.push(Step::new("s5".into(), vec!["6".into()], vec!["铭牌".into()]));
+        a.steps[4].path = vec![seg([0.0, 1.0, 0.0], 9.0)];
+        assert_eq!(a.lead(3), 2);
+        assert_eq!((a.lead(0), a.lead(2), a.lead(4)), (0, 2, 4));
+        let part = |v: &Value, id: &str| v["parts"].as_array().unwrap().iter().find(|p| p["id"] == json!(id)).unwrap().clone();
+        let only = |cursor, focus| show_args(&a, &ViewOpts { cursor, only_current: true, focus, ..Default::default() });
+        // 等着: 和它跟的那颗偏移一样; 装上的过程(光标已过, 仍看这一步)和装好以后都在
+        let v = only(2, None);
+        assert_eq!(part(&v, "5")["offset"], part(&v, "3")["offset"]);
+        assert_eq!(part(&v, "5")["trail"], part(&v, "3")["trail"], "各画各的虚线");
+        for v in [only(4, Some(2)), only(4, None)] {
+            assert_eq!(part(&v, "5")["offset"], json!([0.0, 0.0, 0.0]));
+        }
+        assert_eq!(part(&only(1, None), "5")["hide"], json!(true), "还没轮到");
+        // 编号和页: 跟它跟的那步在同一页, 不算"先放好"
+        assert_eq!(a.numbers(), vec![None, Some(1), Some(2), None, Some(3)]);
+        let plan = book_plan(&a);
+        assert_eq!(plan[1], BookPage { step: 2, with: vec![3], still: vec![] });
+        assert_eq!(part(&book_show(&a, 2, false, 7), "5")["tint"], json!(7));
+        let svg = book_page_svg("d", 2, 3, &a, &plan[1], &Default::default());
+        assert!(svg.contains("长螺钉") && !svg.contains("先放好"));
     }
 
     fn seg(d: [f64; 3], x: f64) -> Seg {
