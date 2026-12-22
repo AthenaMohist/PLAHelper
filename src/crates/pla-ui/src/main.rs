@@ -4489,9 +4489,15 @@ impl PlaApp {
             return;
         }
         self.bom_edits_sync();
-        if self.bom_edits.project.trim().is_empty() && !self.proj_skip.contains(&self.doc_key) && !self.show_bom {
+        if !self.show_bom && Self::proj_should_ask(&self.doc_key, &self.bom_edits.project, self.proj_skip.contains(&self.doc_key)) {
             self.show_bom = true;
         }
+    }
+
+    /// 要不要自动弹项目表单。未存盘(untitled)不弹: Plasticity 打开已有文件时, 载入期间标题也是 "Untitled",
+    /// 这时弹 = 每次重开都要再确认一遍(用户 2026-12-22)。真的新文档: 存盘有了名字再问, 或自己打开生产窗口时填。
+    fn proj_should_ask(doc_key: &str, project: &str, skipped: bool) -> bool {
+        doc_key != "untitled" && project.trim().is_empty() && !skipped
     }
 
     /// 项目设置表单。返回 Some(true) = 确定, Some(false) = 稍后 / 取消。
@@ -4576,7 +4582,7 @@ impl PlaApp {
         if self.bom_edits_doc == self.doc_key && self.bom_ext_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             self.bom_ext_checked = Some(Instant::now());
             let m = pla_ui::bom_table::edits_mtime(&self.doc_key);
-            if m.is_some() && self.bom_edits_mtime.is_some() && m != self.bom_edits_mtime {
+            if self.doc_key != "untitled" && m.is_some() && self.bom_edits_mtime.is_some() && m != self.bom_edits_mtime {
                 let e = pla_ui::bom_table::load_edits(&self.doc_key);
                 if e != self.bom_edits {
                     self.bom_edits = e;
@@ -4593,7 +4599,8 @@ impl PlaApp {
         if self.bom_edits_doc != self.doc_key {
             let was_untitled = self.bom_edits_doc == "untitled";
             self.bom_edits_doc = self.doc_key.clone();
-            self.bom_edits = pla_ui::bom_table::load_edits(&self.doc_key);
+            // 未存盘的文档没有自己的存档: 按名字找会找到别的文档旁边留下的 "Untitled", 不读
+            self.bom_edits = if self.doc_key == "untitled" { Default::default() } else { pla_ui::bom_table::load_edits(&self.doc_key) };
             self.bom_cell_buf.clear();
             if self.doc_key == "untitled" {
                 if let Some(p) = &self.proj_pending {
@@ -12302,7 +12309,8 @@ impl PlaApp {
     fn doc_key_from_title(title: &str) -> String {
         let base = title.split(" - ").next().unwrap_or(title).trim();
         let base = base.trim_start_matches('*').trim();
-        if base.is_empty() || base.eq_ignore_ascii_case("Plasticity") {
+        // Plasticity 的未存盘标题是大写的 "Untitled"(打开文件的载入期间也是)→ 统一成 "untitled"
+        if base.is_empty() || base.eq_ignore_ascii_case("Plasticity") || base.eq_ignore_ascii_case("untitled") {
             return "untitled".into();
         }
         base.strip_suffix(".plasticity")
@@ -15384,6 +15392,18 @@ mod r717_tests {
         assert_eq!(PlaApp::doc_key_from_title("Plasticity"), "untitled");
         assert_eq!(PlaApp::doc_key_from_title(""), "untitled");
         assert_eq!(PlaApp::doc_key_from_title("untitled - Plasticity"), "untitled");
+        assert_eq!(PlaApp::doc_key_from_title("Untitled - Plasticity"), "untitled");
+        assert_eq!(PlaApp::doc_key_from_title("*Untitled - Plasticity"), "untitled");
         assert_eq!(PlaApp::doc_key_from_title("my-doc_v2.plasticity - Plasticity"), "my-doc_v2");
+    }
+
+    /// 重开设过项目的文件: 载入期间(Untitled)和载入后都不弹; 有名字、没设过、没点稍后的才弹。
+    #[test]
+    fn project_form_does_not_pop_up_while_a_file_is_loading() {
+        let loading = PlaApp::doc_key_from_title("Untitled - Plasticity");
+        assert!(!PlaApp::proj_should_ask(&loading, "", false));
+        assert!(!PlaApp::proj_should_ask("testjig", "MLX40900", false));
+        assert!(PlaApp::proj_should_ask("testjig", "", false));
+        assert!(!PlaApp::proj_should_ask("testjig", "", true));
     }
 }
