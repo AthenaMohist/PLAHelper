@@ -9246,7 +9246,7 @@ impl PlaApp {
                                     }
                                 });
                                 if bad {
-                                    cb.response.on_hover_text(tr("这个值不在模板的候选里: 请重新选一个, 或者到模板里把它加进候选", "This value is not among the template's options: pick one, or add it to the options in the template"));
+                                    cb.response.on_hover_text(tr("这个值不在零件库的候选里: 请重新选一个, 或者到 零件库 → 候选值… 里加上", "This value is not among the library's options: pick one, or add it under Parts library → Options…"));
                                 }
                                 if let Some(p) = pick.filter(|p| p != val) {
                                     cell_edits.push((r.key.clone(), c.id.clone(), p));

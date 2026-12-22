@@ -864,7 +864,46 @@ impl Entry {
         self.quote_for(process).map(|i| self.suppliers[i].price.trim().to_string())
     }
 
-    /// BOM「供应商」列: 单价取的那条报价的供应商; 还没报价 → 同加工方式的第一条(首选优先)的供应商。
+    /// BOM 里选了供应商(每个 BOM 配置各自选, 用户 2026-12-22)时取哪条报价: 这家的(同加工方式 > 加工方式未定)
+    /// > 没写供应商的(同样顺序)。这家没有报价 → None(不拿别家的价充数)。supplier 空 = quote_for。
+    pub fn quote_from(&self, process: &str, supplier: &str) -> Option<usize> {
+        let (p, want) = (process.trim(), supplier.trim());
+        if want.is_empty() {
+            return self.quote_for(process);
+        }
+        let find = |name: &str, proc_: Option<&str>| {
+            let ok = |s: &Supplier| s.name.trim() == name && !s.price.trim().is_empty() && proc_.is_none_or(|x| s.process.trim() == x);
+            Some(self.preferred).filter(|&i| self.suppliers.get(i).is_some_and(ok)).or_else(|| self.suppliers.iter().position(ok))
+        };
+        [want, ""].into_iter().find_map(|n| if p.is_empty() { find(n, None) } else { find(n, Some(p)).or_else(|| find(n, Some(""))) })
+    }
+
+    /// 库里有没有这家在这个加工方式下的报价(加工方式未定的也算; 没填价也算)。
+    pub fn has_quote_from(&self, process: &str, supplier: &str) -> bool {
+        let p = process.trim();
+        self.suppliers.iter().any(|s| s.name.trim() == supplier.trim() && (p.is_empty() || s.process.trim() == p || s.process.trim().is_empty()))
+    }
+
+    /// 写报价用: 这家 + 这个加工方式的那条; 没有 → 认领同加工方式、没写供应商的那条; 再没有 → 新加一条。返回下标。
+    pub fn quote_slot(&mut self, process: &str, supplier: &str) -> usize {
+        let (p, want) = (process.trim(), supplier.trim());
+        let hit = |s: &Supplier, name: Option<&str>| s.process.trim() == p && name.is_none_or(|n| s.name.trim() == n);
+        let find = |name: Option<&str>| Some(self.preferred).filter(|&i| self.suppliers.get(i).is_some_and(|s| hit(s, name))).or_else(|| self.suppliers.iter().position(|s| hit(s, name)));
+        let i = if want.is_empty() { find(None) } else { find(Some(want)).or_else(|| find(Some(""))) };
+        let i = i.unwrap_or_else(|| {
+            self.suppliers.push(Supplier { currency: "CNY".into(), process: p.to_string(), date: today(), ..Default::default() });
+            if self.suppliers.len() == 1 {
+                self.preferred = 0;
+            }
+            self.suppliers.len() - 1
+        });
+        if !want.is_empty() {
+            self.suppliers[i].name = want.to_string();
+        }
+        i
+    }
+
+    /// BOM「供应商」列(BOM 里没选时): 单价取的那条报价的供应商; 还没报价 → 同加工方式的第一条(首选优先)的供应商。
     pub fn supplier_for(&self, process: &str) -> Option<String> {
         let p = process.trim();
         let i = self.quote_for(process).or_else(|| {
