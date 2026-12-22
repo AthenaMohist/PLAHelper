@@ -2567,7 +2567,25 @@
 
   // R33d: 视口缩略图(PNG base64)。canvas 没开 preserveDrawingBuffer, 必须在渲染的同一个 JS 任务里读;
   // canvas 是透明的, 背景色来自页面 → 先铺最近的不透明祖先背景色。只含 3D 视口, 不含 Plasticity 的面板。
+  // settle: 毫秒 —— 等窗口真正画过一帧再截(异步), 最多等这么久; 一直不画(最小化)→ 报错, 不截旧画面。
+  // 刚摆好相机(cam.view shot:false)就截, 画面还是旧的; 固定等时间也不可靠(实测 2026-12-23: 闲着的后台窗口 0.5 s 才画一帧)。
   def('cam.thumbnail', 'cam.read', function (a) {
+    if (a && Number(a.settle) > 0) {
+      return new Promise(function (resolve, reject) {
+        var done = false;
+        var end = function (drawn) {
+          if (done) return;
+          done = true;
+          try {
+            if (!drawn) throw new Error('the Plasticity window is not drawing (minimised?) - restore it and try again');
+            resolve(API['cam.thumbnail'].fn({ maxWidth: a.maxWidth }));
+          } catch (e) { reject(e); }
+        };
+        var raf = typeof W.requestAnimationFrame === 'function' ? function (f) { W.requestAnimationFrame(f); } : function (f) { setTimeout(f, 16); };
+        raf(function () { setTimeout(function () { end(true); }, 0); });   // 同一帧里 Plasticity 自己的更新先跑完
+        setTimeout(function () { end(false); }, Number(a.settle));
+      });
+    }
     var V = viewport();
     var maxW = (a && a.maxWidth) || 960;
     put('vp.needsRender', true, V);
@@ -2616,13 +2634,17 @@
   }
 
   // args = { view?: front|back|left|right|top|bottom|iso(默认)|current(保持当前朝向), of?: [物体], bbox?: [[min],[max]](文档单位, 代替 of),
-  //          margin?: 1.15, maxWidth?: 960, keep?: false, shot?: true }
+  //          margin?: 1.15, maxWidth?: 960, keep?: false, shot?: true,
+  //          pose?: cam.pose 的回包(记下的视角: 朝向 + 中心 + 可见高度; 代替 view, 不自动缩放) }
   // → { view, data(PNG base64), width, height, target(文档单位), zoom, restored }
   def('cam.view', 'cam.write', function (a) {
     a = a || {};
     var name = a.view || 'iso';
-    var spec = NAMES.camViews[name];
-    if (name === 'current') {
+    var spec = NAMES.camViews[name], pose = a.pose || null;
+    if (pose) {
+      name = 'pose';
+      spec = { dir: qrot(pose.q, [0, 0, 1]), up: qrot(pose.q, [0, 1, 0]) };
+    } else if (name === 'current') {
       var cq = API['cam.get'].fn();
       var qq = [cq.qx, cq.qy, cq.qz, cq.qw];
       spec = { dir: qrot(qq, [0, 0, 1]), up: qrot(qq, [0, 1, 0]) };
@@ -2649,6 +2671,7 @@
     var toggled = false;
     if (mode0 !== NAMES.orthoMode) { invokeOn('vp.togglePerspective', [], V); toggled = true; }
     var shot, zoom, center = [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2];
+    if (pose) center = pose.center.map(function (x) { return Number(x) * k; });
     try {
       var B = viewBasis(spec.dir, spec.up);
       // 包围盒 8 个角投影到屏幕轴上的半宽 / 半高
@@ -2658,6 +2681,7 @@
         hw = Math.max(hw, Math.abs(vdot(p, B.x))); hh = Math.max(hh, Math.abs(vdot(p, B.y))); depth = Math.max(depth, Math.abs(vdot(p, B.z)));
       }
       var margin = a.margin !== undefined ? Number(a.margin) : NAMES.viewMargin;
+      if (pose) { hh = Number(pose.halfHeight) * k; hw = hh * (Number(pose.aspect) || 0); margin = 1; }
       var top = cam[NAMES.camOrthoTop], aspect = cam[NAMES.camAspect] || 1;
       zoom = top / (Math.max(hh, hw / aspect, 1e-9) * margin);
       var R = Math.max((c0.orbit && c0.orbit.radius) || 1, depth * 4);
@@ -2692,6 +2716,18 @@
     if (a.prev) API['cam.set'].fn(a.prev);
     if (a.toggled) invokeOn('vp.togglePerspective', [], viewport());
     return { restored: true };
+  });
+  // 当前视角记成与窗口大小无关的样子(装配步骤的指定视角): 朝向 + 画面中心 + 可见半高(文档单位) + 宽高比。
+  // 画面中心 = 相机正前方、与环绕中心同深的点(平移过视图也对)。透视按环绕中心处的可见高度折算。
+  // → { q, center, halfHeight, aspect } , 原样传给 cam.view 的 pose。
+  def('cam.pose', 'cam.read', function (a) {
+    var k = unitOf(a || {}).k, V = viewport(), cam = need('vp.camera', V), c = API['cam.get'].fn();
+    var q = [c.qx, c.qy, c.qz, c.qw], z = qrot(q, [0, 0, 1]), p = [c.px, c.py, c.pz], orb = c.orbit || {}, t = orb.target || [0, 0, 0];
+    var depth = vdot([p[0] - t[0], p[1] - t[1], p[2] - t[2]], z);
+    var ortho = (invokeOn('vp.snapshot', [], V).camera || {}).mode === NAMES.orthoMode;
+    var hh = ortho ? cam[NAMES.camOrthoTop] / (typeof orb.zoom === 'number' ? orb.zoom : cam.zoom) : Math.abs(depth) * Math.tan(cam.fov * Math.PI / 360) / (cam.zoom || 1);
+    if (!(hh > 0) || !isFinite(hh)) throw new Error('cannot read the visible height of the viewport');
+    return { q: q, center: [0, 1, 2].map(function (i) { return sig7((p[i] - z[i] * depth) / k); }), halfHeight: sig7(hh / k), aspect: cam[NAMES.camAspect] || 1 };
   });
 
   // =====================================================================
@@ -5177,6 +5213,8 @@
     var A = asmSt(), from = new Map(), t0 = Date.now(), job = { stop: false };
     if (A.anim) A.anim.stop = true;
     A.anim = job;
+    A.active = true;   // 补间中也算在显示(否则界面轮询到"没在显示", 会把编辑模式关掉)
+    asmStartWatch();
     A.parts.forEach(function (e, sid) { from.set(sid, e.cur.slice()); });
     var raf = typeof W.requestAnimationFrame === 'function' ? function (f) { W.requestAnimationFrame(f); } : function (f) { setTimeout(f, 16); };
     var step = function () {
@@ -5226,18 +5264,21 @@
     });
     if (A.anim) { A.anim.stop = true; A.anim = null; }
     var keep = new Set(A.edit && A.edit.on ? A.edit.sids : []);
-    // 状态变了(隐藏 ↔ 克隆, 着色, 视图换了)的先收回
+    // 状态变了(隐藏 ↔ 克隆, 着色, 视图换了)的先收回, 再重建。重建的从哪开始: 原来显示着 → 接着原来的位置;
+    // 原来藏着 → 直接出现在新位置(以前从模型原位飞过去: 用户 2026-12-23 "先移走再移回来")
+    var from = new Map();
     Array.from(A.parts.keys()).forEach(function (sid) {
       var e = A.parts.get(sid), w = want.get(sid);
       if (!w) { if (!keep.has(sid)) asmRestorePart(sid); else e.target = [0, 0, 0]; return; }
-      if (w.view !== e.view || w.hide !== e.hide || String(w.tint) !== String(e.tint)) asmRestorePart(sid);
+      if (w.view !== e.view || w.hide !== e.hide || String(w.tint) !== String(e.tint)) { from.set(sid, (e.hide ? w.off : e.cur).slice()); asmRestorePart(sid); }
     });
     var anim = Number(a.anim) > 0;
     want.forEach(function (w, sid) {
       var e = A.parts.get(sid);
       if (!e) {
-        if (!w.hide && asmZero(w.off) && !keep.has(sid)) return;
+        if (!w.hide && asmZero(w.off) && !keep.has(sid) && !(anim && from.has(sid) && !asmZero(from.get(sid)))) return;
         e = asmAddPart(sid, w);
+        if (from.has(sid)) asmSetPos(e, from.get(sid));
       }
       e.target = w.off;
       if (!anim || w.hide) asmSetPos(e, w.off);
@@ -5273,6 +5314,13 @@
              hiddenViews: hiddenAll, events: A.events.length };
   });
 
+  // 编辑组变了以后刷新。补间还在放 → 只画手柄, 收尾留给补间结束(以前直接收尾: 视口拖动开着时每一步都瞬间跳到终点)
+  function asmSettle() {
+    if (!asmSt().anim) { asmFinishShow(); return; }
+    asmDrawHandles();
+    call0(viewport(), 'vp.render');
+  }
+
   // 编辑组: refs 的全部实体一起拖; 手柄放在组中心(+ 当前偏移)。
   function asmEditRefresh(idx) {
     var A = asmSt(), E = A.edit;
@@ -5294,13 +5342,13 @@
     A.k = U.k; A.unit = U.unit;
     if (!a.on) {
       if (A.edit) { A.edit.on = false; A.handles = asmDisposeLines(A.handles); }
-      asmFinishShow();
+      asmSettle();
       return { on: false };
     }
     A.edit = { on: true, refs: (Array.isArray(a.ids) ? a.ids : []).map(String), sids: [], center: [0, 0, 0], len: 0 };
     A.hover = -1;
     asmEditRefresh(asmIndex());
-    asmFinishShow();
+    asmSettle();
     return { on: true, ids: A.edit.refs, center: A.edit.center.map(function (x) { return Number((x / A.k).toPrecision(7)); }) };
   });
 

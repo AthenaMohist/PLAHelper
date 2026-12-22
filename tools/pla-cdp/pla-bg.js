@@ -96,20 +96,31 @@ async function openDoc(doc, discard) {
     const dirty = await pageEval('!!(window.__PLA_EDITOR__ && window.__PLA_EDITOR__._hasUnsavedChanges)');
     if (dirty) throw new Error('the background document has unsaved changes (save_as first, or pass discard)');
   }
-  await mainEval('(() => { globalThis.__PLA_BG__.openPaths = ' + JSON.stringify([doc]) + '; return 1; })()');
+  writeState({ doc: null, docKey: null }); // 打不开时不能还留着上一个文档(调用方按它判断开的是哪个)
   const stem = docStem(doc);
-  const js = '(async () => { const el = document.querySelector(' + JSON.stringify(VIEWPORT_SELECTOR) + '); if (!el) return "no viewport"; '
-    + (discard ? 'if (window.__PLA_EDITOR__) window.__PLA_EDITOR__._hasUnsavedChanges = false; ' : '')
-    + 'el.dispatchEvent(new CustomEvent(' + JSON.stringify(OPEN_DOC_CMD) + ', { bubbles: true })); '
-    + 'for (let i = 0; i < 150; i++) { const t = document.title.split(" - ")[0].replace(/^\\*/, "").replace(/\\.plasticity$/i, "").trim().toLowerCase(); if (t === ' + JSON.stringify(stem) + ') return document.title; await new Promise((r) => setTimeout(r, 100)); } return "timeout: " + document.title; })()';
-  let title = await pageEval(js);
   const stemOf = (t) => docStem(String(t || '').split(' - ')[0]);
+  const head = '(async () => { const el = document.querySelector(' + JSON.stringify(VIEWPORT_SELECTOR) + '); if (!el) return "no viewport"; '
+    + (discard ? 'if (window.__PLA_EDITOR__) window.__PLA_EDITOR__._hasUnsavedChanges = false; ' : '');
+  // 同名文档已经开着(上次的副本): 标题分不出新旧, 会把旧内容当成新开的 → 先换成新文档
+  if (stemOf(await pageEval('document.title')) === stem) {
+    await pageEval(head + 'el.dispatchEvent(new CustomEvent(' + JSON.stringify(NEW_DOC_CMD) + ', { bubbles: true })); '
+      + 'for (let i = 0; i < 100 && !/^\\*?Untitled/.test(document.title); i++) await new Promise((r) => setTimeout(r, 100)); return document.title; })()');
+    const t = await waitTitleStable(1000, 10000);
+    if (stemOf(t) === stem) throw new Error('the background instance still shows the previous copy (' + t + ')');
+  }
+  // 大文件要等很久(实测 86 MB > 17 s; 以前固定等 15 s, 还没载完又重开一次, 然后放弃): 按大小给时间, 最多 10 分钟
+  const waitMs = Math.min(600000, 20000 + Math.round(fs.statSync(doc).size / 1e6) * 2000);
+  const js = head + 'el.dispatchEvent(new CustomEvent(' + JSON.stringify(OPEN_DOC_CMD) + ', { bubbles: true })); '
+    + 'const end = Date.now() + ' + waitMs + '; while (Date.now() < end) { const t = document.title.split(" - ")[0].replace(/^\\*/, "").replace(/\\.plasticity$/i, "").trim().toLowerCase(); if (t === ' + JSON.stringify(stem) + ') return document.title; await new Promise((r) => setTimeout(r, 100)); } return "timeout: " + document.title; })()';
+  let title = '';
   for (let attempt = 0; attempt < 2; attempt++) {
-    const settled = await waitTitleStable(1200, 10000);
-    if (stemOf(settled) === stem) { title = settled; break; }
-    if (attempt === 1) { title = 'timeout: replaced by ' + settled; break; }
     await mainEval('(() => { globalThis.__PLA_BG__.openPaths = ' + JSON.stringify([doc]) + '; return 1; })()');
     title = await pageEval(js);
+    if (String(title).startsWith('timeout') || title === 'no viewport') break;
+    // 开好了又被迟到的命令换掉(实测: 新文档命令在打开之后才生效)→ 再开一次
+    const settled = await waitTitleStable(1200, 10000);
+    if (stemOf(settled) === stem) { title = settled; break; }
+    title = 'timeout: replaced by ' + settled;
   }
   await mainEval('(() => { globalThis.__PLA_BG__.openPaths = null; return 1; })()');
   if (String(title).startsWith('timeout') || title === 'no viewport') throw new Error('open did not complete (' + title + ') — a dialog may have been auto-cancelled, see status');

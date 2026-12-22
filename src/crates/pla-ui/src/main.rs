@@ -664,6 +664,13 @@ fn install_cjk_fonts(ctx: &egui::Context) {
         .entry(egui::FontFamily::Monospace)
         .or_default()
         .push("simhei".to_string());
+    // 黑体和 egui 自带字体都没有的符号(⌀ ✎ ⋯ ▾ ⓘ …)由 Windows 的符号字体兜底, 否则显示成方框。
+    if let Ok(data) = std::fs::read("C:\\Windows\\Fonts\\seguisym.ttf") {
+        fonts.font_data.insert("symbol".into(), FontData::from_owned(data).into());
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("symbol".to_string());
+        }
+    }
     ctx.set_fonts(fonts);
 }
 
@@ -6707,7 +6714,7 @@ impl PlaApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, c) in sp.extra.iter_mut().enumerate() {
                         sups_dirty |= ui.add(egui::TextEdit::singleline(&mut c.header).desired_width(90.0)).lost_focus();
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("×").clicked() {
                             remove = Some(i);
                         }
                     }
@@ -15563,6 +15570,37 @@ impl eframe::App for PlaApp {
 
         // bridge 事件到达时保持重绘(轮询线程 200ms 一跳)。
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+/// 界面文字里的符号, 装上的字体都得有(没有就显示成方框: 用户 2026-12-23 装配标签的 ✕ / ⏯)。
+#[cfg(test)]
+mod glyph_tests {
+    #[test]
+    fn ui_symbols_have_glyphs() {
+        let ctx = egui::Context::default();
+        super::install_cjk_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let mut missing = std::collections::BTreeSet::new();
+        for (file, src) in [("main.rs", include_str!("main.rs")), ("asm_tab.rs", include_str!("asm_tab.rs"))] {
+            for (i, line) in src.lines().enumerate().take_while(|(_, l)| !l.starts_with("mod glyph_tests")) {
+                // 只看字符串里的: 引号分段, 注释之后不看; 出错信息 / 日志不进界面字体, 但混在一起也没坏处
+                for (k, part) in line.split('"').enumerate() {
+                    if k % 2 == 0 {
+                        if part.contains("//") {
+                            break;
+                        }
+                        continue;
+                    }
+                    for c in part.chars().filter(|c| matches!(*c as u32, 0x2010..=0x2bff | 0x1f000..=0x1ffff)) {
+                        if !ctx.fonts(|f| f.has_glyph(&egui::FontId::proportional(13.0), c)) {
+                            missing.insert(format!("{file}:{} {c} U+{:04X}", i + 1, c as u32));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "字体里没有这些符号: {missing:#?}");
     }
 }
 

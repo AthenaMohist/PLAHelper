@@ -1689,6 +1689,20 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
     assert.ok(Math.abs(tq[3]) > 0.999 || Math.abs(tq[2]) > 0.999, '顶视: 相机朝 -Z 看, 无旋转或绕 Z 180° ' + JSON.stringify(tq));
     assert.strictEqual(call('cam.view', { view: 'iso' }).ok, true);
     assert.ok(/view must be one of/.test(call('cam.view', { view: 'side' }).err));
+    // cam.pose: 记下当前视角(与窗口大小无关) → 视角被用户转走 → 按 pose 摆回来一模一样
+    const f = call('cam.view', { view: 'front', of: [id], shot: false }).v;
+    const pose = call('cam.pose').v;
+    assert.ok(Math.abs(pose.halfHeight - (5 / 1.5) * 1.15) < 1e-4, JSON.stringify(pose));
+    pose.center.forEach((x, i) => assert.ok(Math.abs(x - [5, 10, 2.5][i]) < 1e-4, JSON.stringify(pose)));
+    call('cam.view', { view: 'top', of: [id], shot: false, margin: 3 });
+    const g = call('cam.view', { pose, of: [id], shot: false }).v;
+    assert.ok(Math.abs(g.zoom / f.zoom - 1) < 1e-5, f.zoom + ' / ' + g.zoom);
+    call('cam.pose').v.q.forEach((x, i) => assert.ok(Math.abs(x - pose.q[i]) < 1e-9));
+    // settle: 等画过一帧再截
+    const nr = vp.renders2.length, late = callAsync('cam.thumbnail', { maxWidth: 100, settle: 2000 });
+    assert.strictEqual(vp.renders2.length, nr, '还没截');
+    assert.strictEqual((await late).v.data, 'UE5H');
+    call('cam.viewRestore', { prev: f.prev, toggled: f.toggled });
     vp.camMode = 'orthographic';
   });
 
@@ -2135,6 +2149,19 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
       call('asm.edit', { on: false });
       assert.strictEqual(H.children.length, 0);
       assert.strictEqual(sA.visible, true, '退出编辑: 零偏移的件收回');
+      // 补间: 藏着的件重新显示 → 直接出现在新位置(不从模型原位飞过去); 补间中换编辑组 → 不收尾、不跳到终点
+      const at = (sid) => { const c = T.children.find((o) => o.__plaAsm === sid); return c ? +(c.position.x * 1000).toFixed(3) : null; };
+      const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+      call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0] }, { id: 'sidB', hide: true }] });
+      call('asm.show', { parts: [{ id: 'sidA', offset: [0, 0, 0], tint: 255 }, { id: 'sidB', offset: [20, 0, 0] }], anim: 500 });
+      assert.deepStrictEqual([at('sidA'), at('sidB')], [10, 20], '显示着的接着原位置走(改着色也不跳), 藏着的直接到位');
+      assert.strictEqual(call('asm.poll').v.active, true, '补间中 = 在显示');
+      call('asm.edit', { on: true, ids: ['sidB'] });
+      await wait(120);
+      assert.ok(at('sidA') > 0 && at('sidA') <= 10 && sA.visible === false, '还在移动 ' + at('sidA'));
+      await wait(700);
+      assert.deepStrictEqual([at('sidA'), sA.visible, at('sidB'), H.children.length], [null, true, 20, 3], '放完才收回原件');
+      call('asm.edit', { on: false });
       // 命令开始(非自动移动)→ 看门狗全部复原, 事件里报原因
       call('asm.show', { parts: [{ id: 'sidA', offset: [10, 0, 0] }] });
       body.getAttribute = (a) => body.attrs[a];

@@ -208,13 +208,13 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "doc_kind": {"type": "string", "enum": ["product", "jig"]}, "series": {"type": "integer"},
             "kits": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "pcba": {"type": "object", "properties": {"mark": {"type": "array", "items": {"type": "string"}}, "unmark": {"type": "array", "items": {"type": "string"}}, "kind": {"type": "string"}}}, "config": {"type": "object"}}}},
         {"name": "assembly", "annotations": {"destructiveHint": true},
-         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps; when bound to a BOM configuration: one stage per expandable kit copy, deepest level first, same level in parallel, a finished sub-kit installed as a whole by an \"installs_kit\" step that carries its parts - all steps are re-laid out) / bind {config: BOM configuration name, \"\" = model view, null = unbind; the configuration must be one tree: exactly one kit (the product) at the top, no loose parts} / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed? (draw its path line), trail?, follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step, screenshot framed on the exploded parts + parts table + note; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
+         "description": "Assembly steps and exploded views (same data as PLAhelper's Manufacture → Assembly tab, saved next to the document under .pla/assembly; the model is NEVER moved - the shim only hides originals and draws displaced copies, any Plasticity command restores the display). Each step = parts (stable solid id or \"g:<group id>\" for a whole group) + a path from the installed position outward (segments {dir, dist} in document units) + optional follows (an earlier step whose displacement it carries, e.g. screws on a cover). cursor = how many steps are installed (0 = fully exploded). Steps or segments edited by hand are 'manual' and kept by plan. actions: get / plan (auto plan from contacts + bounding boxes; replan_all = also recompute manual steps; when bound to a BOM configuration: one stage per expandable kit copy, deepest level first, same level in parallel, a finished sub-kit installed as a whole by an \"installs_kit\" step that carries its parts - all steps are re-laid out) / bind {config: BOM configuration name, \"\" = model view, null = unbind; the configuration must be one tree: exactly one kit (the product) at the top, no loose parts} / add_step {items, names?, at?} / set_step {step (1-based index or id), title?, note?, confirmed?, trail?, view? (view for its booklet page: null = default isometric fitted to the page, front / back / left / right / top / bottom fitted, \"current\" = remember the foreground viewport's view and zoom), follows? (step or null), path? [{dir: \"+Z\" or [x,y,z], dist}], items?} / remove_step {step} / move_step {step, to} / settings {explode_scale?, trails?, only_current_trail?, trails_on_top?} / show {cursor?, scale?} (display in the viewport) / reset (restore the display) / booklet (assembly instructions PDF: one page per step that moves something; parts that stay put (stays_put) are listed on the next page; screenshots use each step's view, never the user's current one; camera restored) / export_step {scale?} (exploded STEP: copies the last saved file, opens the COPY in the hidden background instance, really moves the parts there, exports; the foreground document is never touched). For an exploded 2D assembly drawing set explode on the assembly sheet in the drawing tab. doc = foreground (default) / background.",
          "inputSchema": {"type": "object", "properties": {
             "doc": {"type": "string", "enum": ["foreground", "background"]},
             "action": {"type": "string", "enum": ["get", "plan", "bind", "add_step", "set_step", "remove_step", "move_step", "settings", "show", "reset", "booklet", "export_step"]},
             "replan_all": {"type": "boolean"}, "step": {}, "to": {"type": "integer"}, "at": {"type": "integer"},
             "items": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}},
-            "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {}, "rest": {"type": "array", "items": {"type": "number"}, "description": "set_step: rest position [x,y,z] of a stage (set it on the first, fixed step of the stage); the whole stage sits there, it is not an assembly move"},
+            "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {}, "view": {"type": ["string", "null"]}, "rest": {"type": "array", "items": {"type": "number"}, "description": "set_step: rest position [x,y,z] of a stage (set it on the first, fixed step of the stage); the whole stage sits there, it is not an assembly move"},
             "path": {"type": "array", "items": {"type": "object", "properties": {"dir": {}, "dist": {"type": "number"}}, "required": ["dir", "dist"]}},
             "explode_scale": {"type": "number"}, "trails": {"type": "boolean"}, "only_current_trail": {"type": "boolean"}, "trails_on_top": {"type": "boolean"},
             "cursor": {"type": "integer"}, "scale": {"type": "number"}}, "required": ["action"]}},
@@ -1340,12 +1340,13 @@ fn asm_dir(v: &Value) -> Result<[f64; 3], String> {
 
 fn asm_json(a: &pla_ui::assembly::Assembly) -> Value {
     use pla_ui::assembly as asm;
+    let nums = a.numbers();
     let steps: Vec<Value> = a
         .steps
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            json!({ "index": i + 1, "id": s.id, "label": s.label(), "title": s.title, "items": s.items, "names": s.names,
+            json!({ "index": i + 1, "step_no": nums[i], "stays_put": nums[i].is_none(), "view": s.view, "id": s.id, "label": s.label(), "title": s.title, "items": s.items, "names": s.names,
                 "path": s.path, "path_text": asm::path_text(&s.path), "follows": s.follows.as_ref().and_then(|f| a.index_of(f)).map(|j| j + 1),
                 "confirmed": s.confirmed, "trail": s.trail, "manual": s.locked(), "rest": s.rest, "note": s.note,
                 "stage": s.stage, "installs_kit": s.kit, "carried_by": s.carrier.as_ref().and_then(|c| a.index_of(c)).map(|j| j + 1),
@@ -1424,7 +1425,19 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
                     Some(Some(ids[j].clone()))
                 }
             };
+            // view: null = 默认, 标准视角名, "current" = 记下前台现在的视角
+            let view = match a.get("view") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(v)) if v == asm::DEFAULT_VIEW => Some(None),
+                Some(Value::String(v)) if v == "current" => Some(Some(asm::StepView::custom(call(pla_bridge::shim::api::CAM_POSE, &json!({}))?))),
+                Some(Value::String(v)) if asm::VIEWS.iter().any(|x| x.0 == v) => Some(Some(asm::StepView::named(v))),
+                Some(v) => return Err(format!("bad view {v} (null / iso = default, current, {})", asm::VIEWS.iter().map(|x| x.0).collect::<Vec<_>>().join(", "))),
+            };
             let s = &mut data.steps[i];
+            if let Some(v) = view {
+                s.view = v;
+            }
             if let Some(t) = a["title"].as_str() {
                 s.title = t.into();
             }
@@ -1515,28 +1528,22 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             let dir = asm::book_dir(&d.key);
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let mut bd = data.clone();
-            for s in bd.steps.iter_mut() {
-                s.confirmed = true;
+            let plan = asm::book_plan(&data);
+            if plan.is_empty() {
+                return Err("no step moves anything - give the steps a path first".into());
             }
-            bd.trails = true;
-            bd.only_current_trail = true;
-            let n = bd.steps.len();
+            let n = plan.len();
             let docname = d.key.rsplit(['/', '\\']).next().unwrap_or("").to_string();
             let mut pages = Vec::new();
-            // 取景: 全拆开时的总包围盒, 保持当前朝向(正交); 结束后还原相机
-            let full = call(pla_bridge::shim::api::ASM_SHOW, &asm::show_args(&bd, &asm::ViewOpts { cursor: 0, k: 1.0, ..Default::default() }))?;
-            let framed = if full["bbox"].is_array() {
-                call(pla_bridge::shim::api::CAM_VIEW, &json!({ "view": "current", "bbox": full["bbox"], "shot": false, "margin": 1.08 })).ok()
-            } else {
-                None
-            };
+            // 每页: 摆零件 → 按步骤的视角 / 默认视角取景 → 截图; 结束后还原第一次取景前的相机
+            let mut framed: Option<Value> = None;
             let res = (|| -> Result<(), String> {
-                for i in 0..n {
-                    let args = asm::show_args(&bd, &asm::ViewOpts { cursor: i, k: 1.0, hide_after: true, only_current: false, tint_current: Some(0xf0a020), anim_ms: 0 });
-                    call(pla_bridge::shim::api::ASM_SHOW, &args)?;
-                    let shot = call(pla_bridge::shim::api::CAM_THUMBNAIL, &json!({ "maxWidth": 1800 }))?;
-                    let svg = asm::book_page_svg(&docname, i + 1, n, &bd.steps[i], shot["data"].as_str().unwrap_or(""), shot["width"].as_u64().unwrap_or(1) as u32, shot["height"].as_u64().unwrap_or(1) as u32);
+                for (i, pg) in plan.iter().enumerate() {
+                    let shown = call(pla_bridge::shim::api::ASM_SHOW, &asm::book_show(&data, pg.step, 0xf0a020))?;
+                    let f = call(pla_bridge::shim::api::CAM_VIEW, &asm::book_cam(&data.steps[pg.step], &shown["bbox"]))?;
+                    framed.get_or_insert(f);
+                    let shot = call(pla_bridge::shim::api::CAM_THUMBNAIL, &asm::book_shot())?;
+                    let svg = asm::book_page_svg(&docname, i + 1, n, &data, pg, shot["data"].as_str().unwrap_or(""), shot["width"].as_u64().unwrap_or(1) as u32, shot["height"].as_u64().unwrap_or(1) as u32);
                     let p = dir.join(format!("step{:03}.svg", i + 1));
                     std::fs::write(&p, svg).map_err(|e| e.to_string())?;
                     pages.push(p.display().to_string());
@@ -1571,16 +1578,21 @@ fn asm_export_step(d: &Doc, data: &pla_ui::assembly::Assembly, k: f64) -> Result
     let dir = asm::STORE.dir(&d.key);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let stem = format!("{}-exploded", d.key.rsplit(['/', '\\']).next().unwrap_or("model"));
-    let copy = dir.join(format!("{stem}.plasticity"));
+    // 副本放本机临时目录: 只是工作文件, 不留在文档旁边(常在网盘里, 每次几十 MB)
+    let work = std::env::temp_dir().join("PLAhelper-explode");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let copy = work.join(format!("{stem}.plasticity"));
     std::fs::copy(&src, &copy).map_err(|e| format!("copy {} → {}: {e}", src.display(), copy.display()))?;
     let copy_s = copy.display().to_string();
     let same = |st: &Value| st["doc"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&copy_s));
-    let r = background_tool(&json!({ "action": "open", "doc": copy_s, "discard": true }));
-    if !same(&bg_state()) {
-        let r2 = background_tool(&json!({ "action": "start", "doc": copy_s }));
-        if !same(&bg_state()) {
-            return Err(format!("background instance could not open the copy: {} / {}", r, r2));
-        }
+    let said = |r: &Value| r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    let failed = |r: &Value| r["isError"] == json!(true) || !same(&bg_state());
+    let mut r = background_tool(&json!({ "action": "open", "doc": copy_s, "discard": true }));
+    if failed(&r) && said(&r).contains("not running") {
+        r = background_tool(&json!({ "action": "start", "doc": copy_s }));
+    }
+    if failed(&r) {
+        return Err(format!("后台 Plasticity 没能打开副本 / the background instance could not open the copy: {}", said(&r)));
     }
     let (_, _) = bg_doc()?; // 前台开着同名文档 → 拒绝(副本名不同, 正常不会)
     let call = |api: &'static str, args: &Value| -> Result<Value, String> { rt().block_on(pla_bridge::query::call_once(BG_PORT, 0, api, args)).map_err(|e| format!("{api}: {e:#}")) };
