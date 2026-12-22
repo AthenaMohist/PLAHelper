@@ -294,6 +294,12 @@ impl PlaApp {
                     self.asm_push(0);
                     return;
                 }
+                // 半成品当底座: 它在哪由前面的步骤定, 这里不能挪
+                if self.asm.data.is_kit_base(i) {
+                    self.asm_push(0);
+                    self.set_notice((false, tr("这个半成品的位置由前面的步骤决定, 留在装好的地方。要整体挪: 拖第一道工序的第一步", "This sub-kit stays where the earlier steps put it. To move everything, drag the first step of the first stage").to_string()));
+                    return;
+                }
                 // 已装好的步拖不动(偏移为零的显示是"装好"的): 拖它 = 把光标退到它, 让它拆开
                 if i < self.asm.cursor {
                     self.asm.cursor = i;
@@ -730,7 +736,7 @@ impl PlaApp {
         let mut drop_act: Option<(AsmDrag, String, String, bool)> = None;
         let mut menu_act: Option<(usize, &str)> = None;
         if n > 1 {
-            ui.label(egui::RichText::new(tr("拖步骤换顺序(同一工序里); 拖工序标题挪整道工序; 右键有更多", "Drag a step to reorder it within its stage; drag a stage title to move the stage; right-click for more")).size(11.0).color(COL_MUTED));
+            ui.label(egui::RichText::new(tr("前面的步骤决定后面的位置; 每道工序的第一步是底座, 不动。拖步骤换顺序(拖到最前 = 当底座), 拖工序标题挪整道工序, 右键有更多", "Earlier steps decide where later ones go; the first step of a stage is its base and stays put. Drag a step to reorder it (to the top = base), drag a stage title to move the stage, right-click for more")).size(11.0).color(COL_MUTED));
         }
         egui::ScrollArea::vertical().id_salt("asm-steps").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
             let mut prev_stage = "";
@@ -796,7 +802,7 @@ impl PlaApp {
                             }
                         }
                     });
-                    let mut meta = if s.path.is_empty() { tr("不动", "fixed").to_string() } else { asm::path_text(&s.path) };
+                    let mut meta = if self.asm.data.is_kit_base(i) { tr("底座, 留在原处", "base, stays in place").to_string() } else if s.path.is_empty() { tr("不动", "fixed").to_string() } else { asm::path_text(&s.path) };
                     if s.has_rest() {
                         meta.push_str(&t!(" · 摆在 ({}, {}, {})", " · rests at ({}, {}, {})", asm::fmt_num(s.rest[0]), asm::fmt_num(s.rest[1]), asm::fmt_num(s.rest[2])));
                     }

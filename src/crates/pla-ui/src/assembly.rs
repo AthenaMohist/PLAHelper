@@ -378,6 +378,7 @@ impl Assembly {
         let p = v.iter().position(|x| x.id == target).unwrap_or(0) + after as usize;
         v.insert(p, s);
         self.set_order(v)?;
+        self.rebase(self.group_first(p));
         Ok(p)
     }
 
@@ -484,41 +485,115 @@ impl Assembly {
         (carry, add(carry, own))
     }
 
-    /// 第 i 步所在工序的静止位置: 工序还没装进上级时起作用。
-    fn rest_of(&self, i: usize, cursor: usize, k: f64) -> [f64; 3] {
+    /// 每一步所在工序摆在哪(离模型原位的偏移)。用户 2026-12-22: 前面的步骤决定后面的位置, 不能反过来 ——
+    ///   没有下级组件的工序 = 自己的静止位置; 接收下级组件的工序从最早开始做的那个下级往上推: 上级 = 下级现在的位置 − 装入路径;
+    ///   下级就是底座(工序第一步)时没有装入路径, 上级就在下级那里。并行的另一个下级组件: 摆在上级旁边, 离它一段自己的装入路径。
+    fn frames(&self, k: f64) -> Vec<[f64; 3]> {
+        let n = self.steps.len();
+        // 工序 = 同名同搬运步的一组, 用第一步的下标代表
+        let gid: Vec<usize> = (0..n).map(|i| self.group_first(i)).collect();
+        // 工序 → (它的搬运步, 上级工序)
+        let up: Vec<Option<(usize, usize)>> = (0..n).map(|g| self.steps[g].carrier.as_ref().and_then(|c| self.index_of(c)).map(|j| (j, gid[j]))).collect();
+        // 工序(含它的全部下级)最早从哪一步开始
+        let mut start: Vec<usize> = gid.clone();
+        for g in (0..n).filter(|&g| gid[g] == g) {
+            let (mut cur, mut guard) = (g, 0);
+            while let Some((_, p)) = up[cur].filter(|_| guard < 64) {
+                start[p] = start[p].min(g);
+                cur = p;
+                guard += 1;
+            }
+        }
+        // 工序 → 最早的下级 (搬运步, 下级工序)
+        let mut first: Vec<Option<(usize, usize)>> = vec![None; n];
+        for g in (0..n).filter(|&g| gid[g] == g) {
+            if let Some((j, p)) = up[g] {
+                if first[p].is_none_or(|(_, q)| start[g] < start[q]) {
+                    first[p] = Some((j, g));
+                }
+            }
+        }
+        let wait = |j: usize| self.offset_of(j, 0, k).1;
+        let rest = |g: usize| -> [f64; 3] {
+            if self.steps[g].kit.is_some() {
+                return [0.0; 3]; // 底座是下级组件: 位置由它定
+            }
+            (0..n).filter(|&i| gid[i] == g).fold([0.0; 3], |a, i| add(a, scale(self.steps[i].rest, k)))
+        };
+        // 从最早的下级一路推上来(不算分支的起点)
+        let rise = |g: usize| -> [f64; 3] {
+            let mut line = vec![g];
+            while let Some((_, c)) = first[line[line.len() - 1]].filter(|(_, c)| !line.contains(c)) {
+                line.push(c);
+            }
+            let mut p = [0.0; 3];
+            for (d, &x) in line.iter().enumerate().rev() {
+                if d + 1 < line.len() {
+                    p = sub(p, wait(first[x].map(|f| f.0).unwrap_or(x)));
+                }
+                p = add(p, rest(x));
+            }
+            p
+        };
+        // 分支起点: 沿"最早的下级"关系往上走到头; 到根 = 0, 否则 = 那个上级 + 它的装入路径
+        let mut out = vec![[0.0; 3]; n];
+        for i in 0..n {
+            let (mut g, mut p, mut guard) = (gid[i], rise(gid[i]), 0);
+            while let Some((j, q)) = up[g].filter(|_| guard < 64) {
+                if first[q].map(|f| f.1) != Some(g) {
+                    p = add(p, add(wait(j), rise(q)));
+                }
+                g = q;
+                guard += 1;
+            }
+            out[i] = p;
+        }
+        out
+    }
+
+    /// 同一工序(同名、同一个搬运步)的第一步。
+    fn group_first(&self, i: usize) -> usize {
         let s = &self.steps[i];
-        if s.carrier.as_ref().and_then(|c| self.index_of(c)).is_some_and(|j| j < cursor) {
-            return [0.0; 3];
-        }
-        self.steps.iter().filter(|o| o.stage == s.stage && o.carrier == s.carrier).fold([0.0; 3], |a, o| add(a, scale(o.rest, k)))
+        self.steps.iter().position(|o| o.stage == s.stage && o.carrier == s.carrier).unwrap_or(i)
     }
 
-    /// 同上, 再加上工序的静止位置和搬运步(所在下级组件整体还没装进上级时跟着它走; 可多层)。显示 / 爆炸 STEP 都用这个。
+    /// 底座是下级组件: 它留在前面步骤装好的地方, 没有装入动作。
+    pub fn is_kit_base(&self, i: usize) -> bool {
+        self.steps[i].kit.is_some() && self.steps[i].path.is_empty() && self.group_first(i) == i
+    }
+
+    /// 同 offset_of, 再加上所在工序摆的位置(所在下级组件还没装进上级 = 下级自己的位置, 装了 = 上级的位置; 可多层)。
+    /// 显示 / 爆炸 STEP 都用这个。
     pub fn offset_full(&self, i: usize, cursor: usize, k: f64) -> ([f64; 3], [f64; 3]) {
-        let (mut carry, mut total) = self.offset_of(i, cursor, k);
-        let r = self.rest_of(i, cursor, k);
-        carry = add(carry, r);
-        total = add(total, r);
-        let mut seen = BTreeSet::new();
-        let mut cur = self.steps[i].carrier.clone();
-        while let Some(c) = cur {
-            if !seen.insert(c.clone()) {
-                break;
-            }
-            let Some(j) = self.index_of(&c) else { break };
-            if j >= cursor {
-                let t = self.offset_of(j, cursor, k).1;
-                carry = add(carry, t);
-                total = add(total, t);
-            }
-            let r = self.rest_of(j, cursor, k);
-            carry = add(carry, r);
-            total = add(total, r);
-            cur = self.steps[j].carrier.clone();
+        let (carry, total) = self.offset_of(i, cursor, k);
+        let (mut x, mut guard) = (i, 0);
+        while let Some(j) = self.steps[x].carrier.as_ref().and_then(|c| self.index_of(c)).filter(|&j| j < cursor && guard < 64) {
+            x = j;
+            guard += 1;
         }
-        (carry, total)
+        let p = self.frames(k)[x];
+        (add(carry, p), add(total, p))
     }
 
+    /// 每道工序的第一步 = 底座, 没有装配动作。第一步带着路径、原来的底座(没有路径)还在 → 两者对调:
+    /// 原底座沿反方向装过来(相对运动不变)。静止位置归到新底座(底座是下级组件时由下级定, 去掉)。
+    fn rebase(&mut self, g: usize) {
+        let mem: Vec<usize> = (0..self.steps.len()).filter(|&i| self.group_first(i) == g).collect();
+        if !self.steps[g].path.is_empty() {
+            if let Some(&b) = mem.iter().find(|&&i| i != g && self.steps[i].path.is_empty()) {
+                let p = std::mem::take(&mut self.steps[g].path);
+                self.steps[b].path = p.into_iter().rev().map(|s| Seg { dir: scale(s.dir, -1.0), ..s }).collect();
+                self.steps[g].follows = None;
+            }
+        }
+        let r = mem.iter().fold([0.0; 3], |a, &i| add(a, self.steps[i].rest));
+        for i in mem {
+            self.steps[i].rest = [0.0; 3];
+        }
+        if self.steps[g].kit.is_none() {
+            self.steps[g].rest = r;
+        }
+    }
     /// 第 i 步的虚线点(件中心的偏移): 跟随偏移 → 逐段累加。
     pub fn trail_of(&self, i: usize, cursor: usize, k: f64) -> Vec<[f64; 3]> {
         let (carry, _) = self.offset_full(i, cursor, k);
@@ -531,9 +606,9 @@ impl Assembly {
         // 搬运步: 下级组件还没装进来时停在它自己的静止位置上
         if self.steps[i].kit.is_some() && i >= cursor {
             if let Some(j) = self.steps.iter().position(|s| s.carrier.as_ref() == Some(&self.steps[i].id)) {
-                let r = self.rest_of(j, cursor, k);
-                if !is_zero(&r) {
-                    pts.push(r6v(add(p, r)));
+                let q = self.frames(k)[j];
+                if norm(sub(q, p)) > 1e-6 {
+                    pts.push(r6v(q));
                 }
             }
         }
@@ -689,16 +764,21 @@ pub fn pick_dir(p: &Unit, installed: &[&Unit], base_center: [f64; 3]) -> [f64; 3
 
 /// 自动规划。keep = 保留的步骤(locked); 其余零件重新排顺序、定方向和距离。返回全部步骤(保留的放回原来的位置)。
 pub fn plan(units: &[Unit], keep: &[(usize, Step)], next_id: &mut u32) -> Vec<Step> {
+    plan_on(units, keep, None, next_id)
+}
+
+/// 同 plan, 指定基座(单元 id; None = 自动挑)。
+fn plan_on(units: &[Unit], keep: &[(usize, Step)], base_id: Option<&str>, next_id: &mut u32) -> Vec<Step> {
     let kept_items: BTreeSet<&str> = keep.iter().flat_map(|(_, s)| s.items.iter().map(|x| x.as_str())).collect();
     let by_id: BTreeMap<&str, &Unit> = units.iter().map(|u| (u.id.as_str(), u)).collect();
     let free_units: Vec<&Unit> = units.iter().filter(|u| !kept_items.contains(u.id.as_str())).collect();
     let bodies: Vec<&Unit> = free_units.iter().copied().filter(|u| !u.fastener).collect();
     // 基座: 保留步骤里的第一步(若有), 否则最大件
-    let base: Option<&Unit> = keep
+    let base: Option<&Unit> = base_id.and_then(|b| by_id.get(b).copied()).or_else(|| keep
         .iter()
         .min_by_key(|(i, _)| *i)
         .and_then(|(_, s)| s.items.iter().find_map(|i| by_id.get(i.as_str()).copied()))
-        .or_else(|| bodies.iter().copied().max_by(|a, b| a.volume().partial_cmp(&b.volume()).unwrap_or(std::cmp::Ordering::Equal)));
+        .or_else(|| bodies.iter().copied().max_by(|a, b| a.volume().partial_cmp(&b.volume()).unwrap_or(std::cmp::Ordering::Equal))));
     let Some(base) = base else { return keep.iter().map(|(_, s)| s.clone()).collect() };
     let base_center = base.center();
     // 顺序: 从基座沿接触关系 BFS(同层按体积大的先), 断开的按体积接在后面
@@ -1156,7 +1236,11 @@ pub fn plan_bound(scan: &Value, geom: &Value, e: &crate::bom_table::Edits, lib: 
         if units.is_empty() {
             continue;
         }
-        let steps = plan(&units, &[], next_id);
+        // 只接一个下级组件的工序: 它就是底座, 留在装好的地方, 别的零件朝它装(用户 2026-12-22)。
+        // 接好几个的: 仍按最大件当底座, 各下级装上去(要换就把某一步拖到工序最前面)
+        let kits: Vec<&String> = unit_items.iter().filter(|(_, v)| v.2.is_some()).map(|(k, _)| k).collect();
+        let on = if kits.len() == 1 { Some(kits[0].clone()) } else { None };
+        let steps = plan_on(&units, &[], on.as_deref(), next_id);
         let mut idx = Vec::new();
         for mut s in steps {
             s.stage = stage_name.clone();
@@ -1272,9 +1356,7 @@ pub fn replan(doc_key: &str, data: &mut Assembly, scan: &Value, geom: &Value, ed
                 s.trail = o.trail;
                 s.note = o.note.clone();
                 s.rest = o.rest;
-                // 绑定时整个重排: 人工改过的路径带过去(不绑定时 plan 已经保留)
-                if bound && o.locked() {
-                    s.path = o.path.clone();
+                if bound {
                     s.manual = o.manual;
                 }
                 if !o.title.is_empty() {
@@ -1286,6 +1368,21 @@ pub fn replan(doc_key: &str, data: &mut Assembly, scan: &Value, geom: &Value, ed
         .collect();
     data.steps = if bound && old.iter().any(|o| o.manual) { keep_order(&old, steps) } else { steps };
     data.next_id = nid;
+    if bound {
+        for g in (0..data.steps.len()).filter(|&g| data.group_first(g) == g).collect::<Vec<_>>() {
+            data.rebase(g);
+        }
+        // 人工改过的路径带过去(不绑定时 plan 已经保留); 现在的底座原来不是底座 → 不带(它留在原处)
+        let was = Assembly { steps: old, ..Default::default() };
+        for i in 0..data.steps.len() {
+            let Some(oi) = was.steps.iter().position(|o| o.items == data.steps[i].items && o.kit == data.steps[i].kit) else { continue };
+            let o = &was.steps[oi];
+            let hand = o.path.iter().any(|g| g.manual()) || (o.manual && !o.path.is_empty() && !data.steps[i].path.is_empty());
+            if hand && (data.group_first(i) != i || was.group_first(oi) == oi) {
+                data.steps[i].path = o.path.clone();
+            }
+        }
+    }
     data.fix_follows();
     Ok((data.steps.len(), kept))
 }
@@ -1509,11 +1606,13 @@ mod tests {
         let arm = a.steps.iter().position(|s| s.items.contains(&"arm1".to_string())).unwrap();
         let cursor = first_p; // 模组工序都装完, 成品工序还没开始
         let carried = a.offset_full(arm, cursor, 1.0).1;
-        assert_eq!(carried, a.offset_of(ci, cursor, 1.0).1);
-        if !a.steps[ci].path.is_empty() {
-            assert!(norm(carried) > 0.0, "子装配整体还在外面");
-        }
-        assert_eq!(a.offset_full(arm, a.steps.len(), 1.0).1, [0.0; 3], "全装好 = 原位");
+        assert_eq!(carried, [0.0; 3], "最早做的模组留在原处, 后面的步骤不推它");
+        let plate = a.steps.iter().position(|s| s.items.contains(&"base".to_string())).unwrap();
+        assert!(a.is_base(plate), "接两个模组: 底板当底座");
+        let w = a.offset_of(ci, 0, 1.0).1;
+        assert_eq!(a.offset_full(plate, cursor, 1.0).1, scale(w, -1.0), "成品的底板摆在模组旁边, 离它一段装入路径");
+        assert_eq!(a.offset_full(arm, a.steps.len(), 1.0).1, scale(w, -1.0), "全装好 = 都在底板那里");
+        assert_eq!(a.offset_full(plate, a.steps.len(), 1.0).1, scale(w, -1.0), "底板从头到尾没动");
         // 两个根 → 不能绑定
         let mut c = crate::bom_table::BomConfig { name: "x".into(), ..Default::default() };
         c.parent.insert("21".into(), String::new());
@@ -1524,6 +1623,50 @@ mod tests {
         let steps = plan_bound(&scan, &json!({}), &e, &lib, Some(&c), &mut nid).unwrap();
         let in_m: usize = steps.iter().filter(|s| s.stage.starts_with('M')).map(|s| s.items.iter().filter(|i| ["n5", "n6", "n7", "n8"].contains(&i.as_str())).count()).sum();
         assert_eq!(in_m, 2);
+    }
+
+    /// 用户 2026-12-22: 一个接一个的半成品(A → B → P): 装好的留在原处当底座, 后面的零件朝它装, 一直不用挪。
+    #[test]
+    fn finished_kit_stays_and_next_stage_builds_on_it() {
+        let m = |id: &str, gp: &[(&str, &str)], lo: [f64; 3], hi: [f64; 3]| json!({ "id": id, "name": id, "path": gp.iter().map(|g| g.1).collect::<Vec<_>>(), "gpath": gp.iter().map(|g| g.0).collect::<Vec<_>>(), "bbox": [lo, hi] });
+        let l = |id: &str, gp: &[(&str, &str)], lo, hi| json!({ "key": id, "name": id, "qty": 1, "members": [m(id, gp, lo, hi)] });
+        let (p, b, a_) = ([("1", "P")], [("1", "P"), ("2", "B")], [("1", "P"), ("2", "B"), ("3", "A")]);
+        let scan = json!({ "lines": [
+            l("plate", &a_, [0.0, 0.0, 0.0], [10.0, 10.0, 2.0]), l("pcb", &a_, [1.0, 1.0, 2.0], [9.0, 9.0, 4.0]),
+            l("skin", &b, [-5.0, -5.0, -10.0], [40.0, 40.0, 0.0]), l("body", &p, [-20.0, -20.0, 4.0], [60.0, 60.0, 60.0]) ] });
+        let lib = crate::parts_lib::Library::default();
+        let mut e = crate::bom_table::Edits::default();
+        e.pcba = vec!["1".into(), "2".into(), "3".into()];
+        for k in ["1", "2", "3"] {
+            e.kit_kind.insert(k.into(), "模组".into());
+        }
+        let mut nid = 0;
+        let mut a = Assembly { steps: plan_bound(&scan, &json!({}), &e, &lib, None, &mut nid).unwrap(), ..Default::default() };
+        let at = |a: &Assembly, id: &str| a.steps.iter().position(|s| s.items.contains(&id.to_string())).unwrap();
+        let kits: Vec<usize> = (0..a.steps.len()).filter(|&i| a.steps[i].kit.is_some()).collect();
+        assert_eq!(kits.len(), 2);
+        assert!(kits.iter().all(|&i| a.is_kit_base(i)), "半成品是下一道工序的底座");
+        assert!(!a.steps[at(&a, "skin")].path.is_empty() && !a.steps[at(&a, "body")].path.is_empty(), "后面的零件朝它装");
+        // 摆一次第一步, 从头到尾都在那里
+        let pl = at(&a, "plate");
+        a.apply_rest_drag(pl, [1.0, 0.0, 0.0], 7.0, 1.0);
+        for c in 0..=a.steps.len() {
+            assert_eq!(a.offset_full(pl, c, 1.0).1, [7.0, 0.0, 0.0], "光标 {c}");
+        }
+        assert_eq!(a.offset_full(at(&a, "body"), a.steps.len(), 1.0).1, [7.0, 0.0, 0.0]);
+        // 把外壳拖到最前 → 外壳当底座, 半成品沿反方向装过去; 半成品等着的位置还是不变
+        let (skin, kit) = (a.steps[at(&a, "skin")].clone(), a.steps[kits[0]].id.clone());
+        let i = a.move_to(&skin.id, &kit, false).unwrap();
+        assert!(a.is_base(i));
+        let k = a.index_of(&kit).unwrap();
+        assert_eq!(a.steps[k].own(), scale(skin.own(), -1.0));
+        assert_eq!(a.offset_full(pl, k, 1.0).1, [7.0, 0.0, 0.0]);
+        assert_eq!(a.offset_full(i, 0, 1.0).1, add([7.0, 0.0, 0.0], skin.own()), "外壳摆在原来等着的地方");
+        assert_eq!(a.offset_full(pl, k + 1, 1.0).1, a.offset_full(i, 0, 1.0).1, "半成品装过去");
+        // 再拖回来 → 复原
+        a.move_to(&skin.id, &kit, true).unwrap();
+        assert!(a.is_kit_base(a.index_of(&kit).unwrap()));
+        assert_eq!(a.steps[a.index_of(&skin.id).unwrap()].own(), skin.own());
     }
 
     #[test]
@@ -1627,11 +1770,15 @@ mod tests {
         a.apply_rest_drag(b, [0.0, 1.0, 0.0], 10.0, 0.5);
         assert_eq!(a.steps[b].rest, [0.0, 20.0, 0.0]);
         assert!(a.steps[b].path.is_empty() && a.steps[b].locked());
-        assert_eq!(a.offset_full(b, b + 1, 1.0).1, [0.0, 20.0, 30.0]);
+        assert_eq!(a.offset_full(b, b + 1, 1.0).1, [0.0, 20.0, 0.0], "装入路径不影响它");
         assert_eq!(a.offset_full(m, b + 1, 1.0).1, add(before, [0.0, 20.0, 0.0]));
-        let other = of(&a, "M #2")[0];
-        assert_eq!(a.offset_full(other, 0, 1.0).1[1], Assembly { steps: steps.clone(), ..Default::default() }.offset_full(other, 0, 1.0).1[1], "别的工序不动");
-        assert_eq!(a.offset_full(b, ci + 1, 1.0).1, [0.0; 3]);
+        // 后面的工序以它为准: 底板 = 它 − 装入路径; 装入后它到底板那里
+        assert_eq!(a.offset_full(of(&a, "P")[0], 0, 1.0).1, [0.0, 20.0, -30.0]);
+        assert_eq!(a.offset_full(b, ci + 1, 1.0).1, [0.0, 20.0, -30.0]);
+        // 改后面的装入路径, 前面的不动
+        let mut c = a.clone();
+        c.steps[ci].path = vec![seg([1.0, 0.0, 0.0], 99.0)];
+        assert_eq!(c.offset_full(b, 0, 1.0).1, a.offset_full(b, 0, 1.0).1);
         // 装入步: 整组一条虚线, 终点 = 组现在的位置
         let v = show_args(&a, &ViewOpts { cursor: ci, ..Default::default() });
         let p = v["paths"].as_array().unwrap().iter().find(|p| p["ids"].as_array().unwrap().contains(&json!("arm1"))).unwrap();
