@@ -295,6 +295,9 @@ struct PlaApp {
     /// BOM 表: 列宽(按列 id)/ 冻结前几列; 改了等松开鼠标再存(prefs "bom_cols")。
     bom_col_w: std::collections::HashMap<String, f32>,
     bom_freeze: usize,
+    /// 列的显示顺序(列 id; 空 = 模板顺序)/ 隐藏的列(用户 2026-12-22; 只管表格显示, 不改模板和导出)。
+    bom_col_order: Vec<String>,
+    bom_col_hidden: std::collections::BTreeSet<String>,
     bom_cols_dirty: bool,
     /// 图纸预览窗口(贴生产窗口右边): 窗口状态 / 上次对齐时生产窗口的外框 / 当前图 uri(换图时缩放复位)/ 缩放 / 平移。
     draw_prev_win: FloatWin,
@@ -1120,6 +1123,18 @@ fn section_header(ui: &mut egui::Ui, text: &str) {
 // 步进数值两侧 −/+。说明文字不占面板空间, 悬停时在面板旁弹出三级面板。
 
 /// 三级面板的一行。
+/// 正在拖的表头(列 id)。
+#[derive(Clone, Debug)]
+struct ColDrag(String);
+
+/// 表头右键 / 拖动的动作(画完表再执行)。
+enum ColAct {
+    /// (哪列, 挪到哪列, 它的后面)
+    Move(String, String, bool),
+    Hide(String),
+    ShowAll,
+}
+
 /// BOM 配置里拖动的一行(组件 / 零件)。
 #[derive(Clone, Debug)]
 struct BomDrag {
@@ -2829,6 +2844,8 @@ impl PlaApp {
                 .and_then(|v| serde_json::from_value(v["w"].clone()).ok())
                 .unwrap_or_default(),
             bom_freeze: pla_ui::prefs::load_value(BOM_COLS_KEY).and_then(|v| v["freeze"].as_u64()).unwrap_or(0) as usize,
+            bom_col_order: pla_ui::prefs::load_value(BOM_COLS_KEY).and_then(|v| serde_json::from_value(v["order"].clone()).ok()).unwrap_or_default(),
+            bom_col_hidden: pla_ui::prefs::load_value(BOM_COLS_KEY).and_then(|v| serde_json::from_value(v["hidden"].clone()).ok()).unwrap_or_default(),
             bom_cols_dirty: false,
             draw_prev_win: FloatWin::load(DRAW_PREV_RECT_KEY),
             draw_prev_anchor: None,
@@ -4475,11 +4492,11 @@ impl PlaApp {
         self.bom_pending_scope = Some(scope);
     }
 
-    /// BOM 表列宽 / 冻结列数 → prefs(全局, 跨文档)。
+    /// BOM 表列宽 / 冻结列数 / 列顺序 / 隐藏的列 → prefs(全局, 跨文档)。
     fn bom_cols_save(&mut self) {
-        let v = serde_json::json!({ "w": self.bom_col_w, "freeze": self.bom_freeze });
+        let v = serde_json::json!({ "w": self.bom_col_w, "freeze": self.bom_freeze, "order": self.bom_col_order, "hidden": self.bom_col_hidden });
         if let Err(e) = pla_ui::prefs::save_value(BOM_COLS_KEY, v) {
-            self.set_notice((true, t!("列宽保存失败: {e}", "Saving column widths failed: {e}")));
+            self.set_notice((true, t!("表格列设置保存失败: {e}", "Saving the column settings failed: {e}")));
         }
     }
 
@@ -5301,6 +5318,8 @@ impl PlaApp {
             .columns
             .iter()
             .filter(|c| c.source.as_deref() == Some("field") && c.formula.is_none() && !matches!(c.id.as_str(), "pn" | "unit_price" | "sets" | "redundancy" | "usage"))
+            // 类型 = 上面的分类; 加工方式 / 供应商 / 采购链接 在下面的报价表里
+            .filter(|c| !c.per_config() && c.role != pla_ui::bom_table::ROLE_TYPE)
             .cloned()
             .collect();
         if self.lib_edit.is_some() {
@@ -8646,8 +8665,9 @@ impl PlaApp {
                             }
                             ui.add_space(12.0);
                             ui.label(egui::RichText::new(tr("冻结前", "Freeze first")).color(COL_MUTED));
-                            let mut nf = self.bom_freeze.min(cols.len());
-                            if ui.add(egui::DragValue::new(&mut nf).range(0..=cols.len())).on_hover_text(tr("左边这几列不随横向滚动", "These columns stay put when scrolling sideways")).changed() {
+                            let n_vis = pla_ui::bom_table::col_view(&cols, &self.bom_col_order, &self.bom_col_hidden).len();
+                            let mut nf = self.bom_freeze.min(n_vis);
+                            if ui.add(egui::DragValue::new(&mut nf).range(0..=n_vis)).on_hover_text(tr("左边这几列不随横向滚动", "These columns stay put when scrolling sideways")).changed() {
                                 self.bom_freeze = nf;
                                 self.bom_cols_dirty = true;
                             }
@@ -8656,6 +8676,53 @@ impl PlaApp {
                                 self.bom_col_w.clear();
                                 self.bom_cols_dirty = true;
                             }
+                            // 列的显示 / 顺序(用户 2026-12-22)
+                            let n_hid = cols.len() - n_vis;
+                            let lbl = if n_hid > 0 { t!("列显示({n_hid} 列已隐藏)", "Columns ({n_hid} hidden)") } else { tr("列显示", "Columns").to_string() };
+                            ui.menu_button(lbl, |ui| {
+                                ui.set_min_width(230.0);
+                                ui.label(egui::RichText::new(tr("勾选 = 显示。也可以直接拖表头换位置, 右键表头隐藏", "Ticked = shown. You can also drag a header to move it, or right-click it to hide it")).color(COL_MUTED).size(11.0));
+                                let order = pla_ui::bom_table::col_order(&cols, &self.bom_col_order);
+                                let mut mv: Option<(usize, usize, bool)> = None;
+                                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                    for (k, &i) in order.iter().enumerate() {
+                                        let c = &cols[i];
+                                        ui.horizontal(|ui| {
+                                            if ui.add_enabled(k > 0, egui::Button::new("▲").small()).on_hover_text(tr("往前挪", "Move left")).clicked() {
+                                                mv = Some((i, order[k - 1], false));
+                                            }
+                                            if ui.add_enabled(k + 1 < order.len(), egui::Button::new("▼").small()).on_hover_text(tr("往后挪", "Move right")).clicked() {
+                                                mv = Some((i, order[k + 1], true));
+                                            }
+                                            let can = pla_ui::bom_table::col_hideable(c);
+                                            let mut on = !can || !self.bom_col_hidden.contains(&c.id);
+                                            if ui.add_enabled(can, egui::Checkbox::new(&mut on, &c.header)).on_disabled_hover_text(tr("名称列不能隐藏", "The name column cannot be hidden")).changed() {
+                                                if on {
+                                                    self.bom_col_hidden.remove(&c.id);
+                                                } else {
+                                                    self.bom_col_hidden.insert(c.id.clone());
+                                                }
+                                                self.bom_cols_dirty = true;
+                                            }
+                                        });
+                                    }
+                                });
+                                if let Some((i, to, after)) = mv {
+                                    self.bom_col_order = pla_ui::bom_table::col_move(&cols, &self.bom_col_order, &cols[i].id, &cols[to].id, after);
+                                    self.bom_cols_dirty = true;
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(n_hid > 0, egui::Button::new(tr("全部显示", "Show all"))).clicked() {
+                                        self.bom_col_hidden.clear();
+                                        self.bom_cols_dirty = true;
+                                    }
+                                    if ui.add_enabled(!self.bom_col_order.is_empty(), egui::Button::new(tr("恢复模板顺序", "Template order"))).clicked() {
+                                        self.bom_col_order.clear();
+                                        self.bom_cols_dirty = true;
+                                    }
+                                });
+                            });
                         });
                         // ---- BOM 配置(用户 2026-12-20): 模型视图(按标记的组件嵌套)+ 自建配置(各自的层级 / 底层设置 / 虚拟组件; 只在 BOM 里, 不动模型树) ----
                         {
@@ -9230,7 +9297,8 @@ impl PlaApp {
                         let row_keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
                         let buf_map = &mut self.bom_cell_buf;
                         // 列宽(表头右缘拖动; 按列 id 记住)+ 冻结前 N 列(左边一块不随横向滚动)
-                        let nf = self.bom_freeze.min(cols.len());
+                        let vis = pla_ui::bom_table::col_view(&cols, &self.bom_col_order, &self.bom_col_hidden);
+                        let nf = self.bom_freeze.min(vis.len());
                         let mut ws: Vec<f32> = cols
                             .iter()
                             .map(|c| {
@@ -9328,7 +9396,7 @@ impl PlaApp {
                                     }
                                     if let Some(list) = lib_links.get(&r.key) {
                                         ui.menu_button("▾", |ui| {
-                                            ui.label(egui::RichText::new(tr("零件库里的链接(单价跟着选的走)", "Links in the parts library (the price follows)")).color(COL_MUTED).size(11.0));
+                                            ui.label(egui::RichText::new(tr("零件库里的链接(不影响供应商)", "Links in the parts library (the supplier stays)")).color(COL_MUTED).size(11.0));
                                             for (label, url) in list {
                                                 if ui.selectable_label(url == val, label).on_hover_text(url).clicked() {
                                                     if url != val {
@@ -9413,21 +9481,64 @@ impl PlaApp {
                                 *buf = val.clone();
                             }
                         };
+                        let col_act: std::cell::RefCell<Option<ColAct>> = std::cell::RefCell::new(None);
                         let head = |ui: &mut egui::Ui, j: usize, w: &mut f32| {
                             let c = &cols[j];
                             let h = egui::RichText::new(&c.header).size(11.5).color(if c.formula.is_some() { COL_ACCENT } else { COL_MUTED });
-                            col_head(ui, ("bom-col", &c.id), h, c.formula.as_deref(), w);
+                            let rect = col_head(ui, ("bom-col", &c.id), h, w);
+                            // 拖表头 = 换位置; 右键 = 隐藏 / 挪一格(用户 2026-12-22)
+                            let resp = ui.interact(rect, ui.id().with(("bom-col-mv", &c.id)), egui::Sense::click_and_drag());
+                            resp.dnd_set_drag_payload(ColDrag(c.id.clone()));
+                            if resp.dragged() {
+                                if let Some(p) = ui.ctx().pointer_interact_pos() {
+                                    let pt = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("bom-col-ghost")));
+                                    pt.text(p + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, &c.header, egui::FontId::proportional(13.0), COL_ACCENT);
+                                }
+                            }
+                            let after = ui.ctx().pointer_interact_pos().is_some_and(|p| p.x > rect.center().x);
+                            if resp.dnd_hover_payload::<ColDrag>().is_some_and(|p| p.0 != c.id) {
+                                let x = if after { rect.right() + 4.0 } else { rect.left() - 4.0 };
+                                ui.painter().vline(x, rect.y_range(), egui::Stroke::new(2.0_f32, COL_ACCENT));
+                            }
+                            if let Some(p) = resp.dnd_release_payload::<ColDrag>().filter(|p| p.0 != c.id) {
+                                *col_act.borrow_mut() = Some(ColAct::Move(p.0.clone(), c.id.clone(), after));
+                            }
+                            resp.context_menu(|ui| {
+                                let k = vis.iter().position(|&x| x == j).unwrap_or(0);
+                                let mut act = None;
+                                if ui.add_enabled(pla_ui::bom_table::col_hideable(c), egui::Button::new(t!("隐藏「{}」", "Hide \"{}\"", c.header))).clicked() {
+                                    act = Some(ColAct::Hide(c.id.clone()));
+                                }
+                                if ui.add_enabled(k > 0, egui::Button::new(tr("往左挪", "Move left"))).clicked() {
+                                    act = Some(ColAct::Move(c.id.clone(), cols[vis[k - 1]].id.clone(), false));
+                                }
+                                if ui.add_enabled(k + 1 < vis.len(), egui::Button::new(tr("往右挪", "Move right"))).clicked() {
+                                    act = Some(ColAct::Move(c.id.clone(), cols[vis[k + 1]].id.clone(), true));
+                                }
+                                if ui.add_enabled(vis.len() < cols.len(), egui::Button::new(tr("显示全部列", "Show all columns"))).clicked() {
+                                    act = Some(ColAct::ShowAll);
+                                }
+                                if act.is_some() {
+                                    *col_act.borrow_mut() = act;
+                                    ui.close_menu();
+                                }
+                            });
+                            let tip = tr("拖动换位置; 右键隐藏", "Drag to move; right-click to hide");
+                            resp.on_hover_text(match &c.formula {
+                                Some(f) => format!("{f}\n{tip}"),
+                                None => format!("{}\n{tip}", c.header),
+                            });
                         };
                         let totals_cell = |ui: &mut egui::Ui, j: usize, w: f32| {
                             if cols[j].sum {
                                 fixed_label(ui, w, egui::RichText::new(&totals[j]).strong().color(COL_ACCENT));
-                            } else if cols.get(j + 1).is_some_and(|n| n.sum) {
+                            } else if vis.iter().position(|&x| x == j).and_then(|k| vis.get(k + 1)).is_some_and(|&n| cols[n].sum) {
                                 fixed_label(ui, w, egui::RichText::new(tr("合计", "total")).color(COL_MUTED));
                             } else {
                                 fixed_label(ui, w, egui::RichText::new(""));
                             }
                         };
-                        let has_sum = cols.iter().any(|c| c.sum);
+                        let has_sum = vis.iter().any(|&j| cols[j].sum);
                         // 表格自带纵向 + 横向滚动, 高度 = 窗口剩下的部分 → 两根滚动条都贴在窗口边上(用户 2026-12-20: 调了窗口大小后
                         // 看不到滚动条 —— 原来横向条在几百行的表格最底下, 纵向是整个窗口滚)。冻结块与右边同步纵向滚动。
                         // 放置区: 拖到这里 = 放到最上层(根下)
@@ -9471,7 +9582,7 @@ impl PlaApp {
                                 }
                                 fixed_label(ui, 22.0, egui::RichText::new("#").color(COL_MUTED).size(11.5));
                             });
-                            for j in 0..nf {
+                            for &j in &vis[..nf] {
                                 head(ui, j, &mut ws[j]);
                             }
                             ui.end_row();
@@ -9509,14 +9620,14 @@ impl PlaApp {
                                     }
                                     nl.on_hover_text(if r.manual { tr("手动行(模型里没有)", "Manual row (not in the model)") } else { tr("右键: 在视口里选中", "Right-click: select in the viewport") });
                                 });
-                                for j in 0..nf {
+                                for &j in &vis[..nf] {
                                     cell(ui, r, j, ws[j]);
                                 }
                                 ui.end_row();
                             }
                             if has_sum {
                                 fixed_label(ui, 44.0, egui::RichText::new(""));
-                                for j in 0..nf {
+                                for &j in &vis[..nf] {
                                     totals_cell(ui, j, ws[j]);
                                 }
                                 ui.end_row();
@@ -9544,7 +9655,7 @@ impl PlaApp {
                             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                             .show(ui, |ui| {
                             egui::Grid::new("bom-grid-h").min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
-                                for j in nf..cols.len() {
+                                for &j in &vis[nf..] {
                                     head(ui, j, &mut ws[j]);
                                 }
                                 // 留足宽度(≥ 表体最后的"库"列 + 纵向滚动条), 不然表头能滚的距离比表体短, 滚到最右会错位
@@ -9561,7 +9672,7 @@ impl PlaApp {
                             .show(ui, |ui| {
                             egui::Grid::new("bom-grid").striped(true).min_row_height(RH + 2.0).spacing([8.0, 3.0]).show(ui, |ui| {
                                 for (i, r) in rows.iter().enumerate() {
-                                    for j in nf..cols.len() {
+                                    for &j in &vis[nf..] {
                                         cell(ui, r, j, ws[j]);
                                     }
                                     ui.horizontal(|ui| {
@@ -9766,7 +9877,7 @@ impl PlaApp {
                                 }
                                 // 合计行
                                 if has_sum {
-                                    for j in nf..cols.len() {
+                                    for &j in &vis[nf..] {
                                         totals_cell(ui, j, ws[j]);
                                     }
                                     ui.label("");
@@ -9945,6 +10056,17 @@ impl PlaApp {
                                 self.bom_col_w.insert(c.id.clone(), *w);
                             }
                             self.bom_cols_dirty = true;
+                        }
+                        if let Some(a) = col_act.into_inner() {
+                            match a {
+                                ColAct::Move(id, to, after) => self.bom_col_order = pla_ui::bom_table::col_move(&cols, &self.bom_col_order, &id, &to, after),
+                                ColAct::Hide(id) => {
+                                    self.bom_col_hidden.insert(id);
+                                }
+                                ColAct::ShowAll => self.bom_col_hidden.clear(),
+                            }
+                            self.bom_cols_dirty = true;
+                            ui.ctx().request_repaint();
                         }
                         if self.bom_cols_dirty && !ui.input(|i| i.pointer.any_down()) {
                             self.bom_cols_dirty = false;
@@ -13143,12 +13265,10 @@ fn fixed_label(ui: &mut egui::Ui, w: f32, text: egui::RichText) -> egui::Respons
 }
 
 /// 可拖宽的表头: 固定宽度 w 的标题, 右缘 ±4 px 可拖(30 ~ 600)。
-fn col_head(ui: &mut egui::Ui, id: impl std::hash::Hash, text: egui::RichText, hover: Option<&str>, w: &mut f32) {
+fn col_head(ui: &mut egui::Ui, id: impl std::hash::Hash, text: egui::RichText, w: &mut f32) -> egui::Rect {
     let r = fixed_label(ui, *w, text);
-    let cell = r.rect;
-    if let Some(h) = hover {
-        r.on_hover_text(h);
-    }
+    // 整格的宽度(标题的 rect 只有文字那么宽)
+    let cell = egui::Rect::from_min_size(r.rect.left_top(), egui::vec2(*w, r.rect.height()));
     let x = cell.right() + 4.0; // 列间距(8)的中线
     let handle = egui::Rect::from_min_max(egui::pos2(x - 4.0, cell.top()), egui::pos2(x + 4.0, cell.bottom()));
     let resp = ui.interact(handle, ui.id().with(id), egui::Sense::drag());
@@ -13159,6 +13279,7 @@ fn col_head(ui: &mut egui::Ui, id: impl std::hash::Hash, text: egui::RichText, h
     if resp.dragged() {
         *w = (*w + resp.drag_delta().x).clamp(30.0, 600.0);
     }
+    cell
 }
 
 /// 独立浮窗(笔记 / 尺寸)的状态: 位置记忆 + 自管拖动/调大小会话。

@@ -44,7 +44,7 @@ pub const ROLE_TYPE: &str = "type";
 pub const ROLE_PROCESS: &str = "process";
 /// 供应商: 每个 BOM 配置各自选(同加工方式), 单价取这家的报价; 没选 = 单价取的那条报价的供应商。
 pub const ROLE_SUPPLIER: &str = "supplier";
-/// 采购链接(用户 2026-12-22): 每个 BOM 配置各自填 / 选, 单价取这个链接的报价; 没填 = 单价取的那条报价的链接。零件库报价汇总全部。
+/// 采购链接(用户 2026-12-22): 每个 BOM 配置各自填 / 选, 不和供应商绑定(互不影响); 没填 = 单价取的那条报价的链接。零件库报价汇总全部。
 pub const ROLE_LINK: &str = "link";
 /// 模板编辑器里可选的列角色。
 pub const ROLES: [&str; 6] = ["", ROLE_PART, ROLE_TYPE, ROLE_PROCESS, ROLE_SUPPLIER, ROLE_LINK];
@@ -1384,6 +1384,48 @@ fn fill_row(t: &Template, e: &Edits, lib: &crate::parts_lib::Library, base: &dyn
         spec,
         ..Default::default()
     }
+}
+
+/// 表格里列的显示顺序(下标; 不改模板): order = 用户排过的列 id; 没排过的(模板新加的)跟在模板里它前一列的后面。
+pub fn col_order(cols: &[Col], order: &[String]) -> Vec<usize> {
+    let mut v: Vec<usize> = Vec::with_capacity(cols.len());
+    for id in order {
+        if let Some(i) = cols.iter().position(|c| c.id == *id).filter(|i| !v.contains(i)) {
+            v.push(i);
+        }
+    }
+    for i in 0..cols.len() {
+        if !v.contains(&i) {
+            let at = i.checked_sub(1).and_then(|p| v.iter().position(|&x| x == p)).map_or(0, |p| p + 1);
+            v.insert(at, i);
+        }
+    }
+    v
+}
+
+/// 名称列不能隐藏(树形的展开 / 拖动都在上面)。
+pub fn col_hideable(c: &Col) -> bool {
+    c.source.as_deref() != Some("name")
+}
+
+/// 显示出来的列: col_order 去掉隐藏的。
+pub fn col_view(cols: &[Col], order: &[String], hidden: &std::collections::BTreeSet<String>) -> Vec<usize> {
+    col_order(cols, order).into_iter().filter(|&i| !(hidden.contains(&cols[i].id) && col_hideable(&cols[i]))).collect()
+}
+
+/// 把一列挪到另一列的前 / 后 → 新的完整顺序(列 id, 含隐藏的)。
+pub fn col_move(cols: &[Col], order: &[String], id: &str, target: &str, after: bool) -> Vec<String> {
+    let mut v: Vec<String> = col_order(cols, order).into_iter().map(|i| cols[i].id.clone()).collect();
+    if id == target || !v.iter().any(|x| x == id) {
+        return v;
+    }
+    let before = v.clone();
+    v.retain(|x| x != id);
+    match v.iter().position(|x| x == target) {
+        Some(p) => v.insert(p + after as usize, id.to_string()),
+        None => return before,
+    }
+    v
 }
 
 /// 已链接的零件库条目给 BOM 的值(列 id → 值): 条目字段 + 料号 + 名称 + 类型列(分类名)+ 单价(按加工方式取报价)。

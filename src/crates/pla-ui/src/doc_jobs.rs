@@ -458,7 +458,7 @@ pub fn writeback_diff(lib: &Library, tpl: &Template, row: &Row) -> Vec<(String, 
             let new = row.cells[i].trim().to_string();
             // 供应商 / 采购链接是每个 BOM 配置各自选的: 库里已经有这家 / 这个链接的报价就不用写
             if c.per_config() {
-                let known = if c.role == bom_table::ROLE_LINK { en.has_quote(&process, &sup, &new) } else { en.has_quote(&process, &new, "") };
+                let known = if c.role == bom_table::ROLE_LINK { en.has_quote("", "", &new) } else { en.has_quote(&process, &new, "") };
                 return (!new.is_empty() && !known).then(|| (c.id.clone(), c.header.clone(), lib_default.get(id).cloned().unwrap_or_default(), new));
             }
             (old.trim() != new).then(|| (c.id.clone(), c.header.clone(), old, new))
@@ -481,7 +481,9 @@ fn set_entry_value(lib: &mut Library, tpl: &Template, cur: &str, id: &str, new: 
         en.category = code;
     } else if is_name {
         en.name = new.to_string();
-    } else if col.is_some_and(|c| c.role == bom_table::ROLE_SUPPLIER || c.role == bom_table::ROLE_LINK) {
+    } else if col.is_some_and(|c| c.role == bom_table::ROLE_SUPPLIER) {
+        en.attach_quote(process, supplier, "");
+    } else if col.is_some_and(|c| c.role == bom_table::ROLE_LINK) {
         en.attach_quote(process, supplier, link);
     } else if id == "unit_price" {
         let i = en.price_slot(process, supplier, link);
@@ -570,22 +572,13 @@ pub fn apply_cell_edit(lib: &mut Library, edits: &mut Edits, tpl: &Template, row
     let manual = row_key.starts_with("manual:");
     if col.per_config() && !manual {
         edits.set_config_cell(row_key, col_id, &value);
-        // 换了一项, 原来选的另外几项和它对不上任何报价 → 去掉, 跟着新选的报价走:
-        // 换加工方式 → 供应商 / 链接没有这个加工方式的报价; 换供应商 → 链接是库里别家的; 换链接 → 供应商不是这个链接的那家。
-        // 库里没见过的(刚填的新供应商 / 新链接)不动。
-        if let (false, Some(en)) = (value.is_empty(), edits.links.get(row_key).and_then(|pn| lib.find_any(pn))) {
-            let process = edits_process(edits, tpl, row_key);
-            let sup = edits_choice(lib, edits, tpl, row_key, bom_table::ROLE_SUPPLIER);
-            let link = edits_choice(lib, edits, tpl, row_key, bom_table::ROLE_LINK);
-            let known_link = !link.is_empty() && en.has_quote("", "", &link);
-            let (drop_sup, drop_link) = match col.role.as_str() {
-                bom_table::ROLE_PROCESS => (!sup.is_empty() && !en.has_quote(&process, &sup, ""), known_link && !en.has_quote(&process, "", &link)),
-                bom_table::ROLE_SUPPLIER => (false, known_link && !en.has_quote("", &sup, &link)),
-                _ => (known_link && !sup.is_empty() && !en.has_quote("", &sup, &link), false),
-            };
-            for (role, off) in [(bom_table::ROLE_SUPPLIER, drop_sup), (bom_table::ROLE_LINK, drop_link)] {
-                if let Some((_, c)) = tpl.role_col(role).filter(|_| off) {
-                    edits.set_config_cell(row_key, &c.id, "");
+        // 换了加工方式, 原来选的供应商没有这个加工方式的报价 → 去掉选择, 供应商和单价一起跟着新报价走。
+        // 采购链接不和供应商绑定(用户 2026-12-22): 换什么都不动它。
+        if col.role == bom_table::ROLE_PROCESS {
+            if let (Some((_, sc)), Some(en)) = (tpl.role_col(bom_table::ROLE_SUPPLIER), edits.links.get(row_key).and_then(|pn| lib.find_any(pn))) {
+                let sup = edits_choice(lib, edits, tpl, row_key, bom_table::ROLE_SUPPLIER);
+                if !sup.is_empty() && !en.has_quote(&edits_process(edits, tpl, row_key), &sup, "") {
+                    edits.set_config_cell(row_key, &sc.id, "");
                 }
             }
         }
@@ -796,7 +789,7 @@ mod tests {
         assert!(!e2.parts.get("k").is_some_and(|m| m.contains_key("supplier")));
     }
 
-    /// 采购链接(用户 2026-12-22): 每个 BOM 配置各自一个, 单价跟链接对应的报价, 零件库汇总全部。
+    /// 采购链接(用户 2026-12-22): 每个 BOM 配置各自一个, 不和供应商绑定, 零件库汇总全部。
     #[test]
     fn purchase_link_per_config_library_keeps_all() {
         let mut t = oym_tpl();
@@ -823,26 +816,36 @@ mod tests {
         let s3 = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
         // 没选: 跟着报价走
         assert_eq!(get(&row(&e, &lib)), s3("甲店", a, "5"));
-        // 配置 1 选库里另一条链接 → 供应商 / 单价跟着变, 没有要写回的; 模型视图不变
+        // 配置 1 选库里别家的链接 → 供应商 / 单价不动, 没有要写回的; 模型视图不变
         e.add_config(None);
         assert_eq!(apply_cell_edit(&mut lib, &mut e, &t, "k", "buy_link", b), Ok(CellTarget::Config));
         let r = row(&e, &lib);
-        assert_eq!(get(&r), s3("乙店", b, "8"));
+        assert_eq!(get(&r), s3("甲店", b, "5"));
         assert!(writeback_diff(&lib, &t, &r).is_empty());
         let c1 = e.active_config.clone();
         e.active_config.clear();
         assert_eq!(get(&row(&e, &lib)), s3("甲店", a, "5"));
         e.active_config = c1;
-        // 换供应商 → 别家的链接去掉; 换成别家的链接 → 供应商跟着链接走
-        apply_cell_edit(&mut lib, &mut e, &t, "k", "supplier", "甲店").unwrap();
-        assert_eq!(get(&row(&e, &lib)), s3("甲店", a, "5"));
-        apply_cell_edit(&mut lib, &mut e, &t, "k", "buy_link", b).unwrap();
+        // 换供应商 → 单价跟着, 选过的链接不动
+        apply_cell_edit(&mut lib, &mut e, &t, "k", "supplier", "乙店").unwrap();
         assert_eq!(get(&row(&e, &lib)), s3("乙店", b, "8"));
-        // 粘分享文字 → 只留网址; 新链接没报价 → 不拿别的链接的价充数
+        apply_cell_edit(&mut lib, &mut e, &t, "k", "supplier", "甲店").unwrap();
+        assert_eq!(get(&row(&e, &lib)), s3("甲店", b, "5"));
+        // 粘分享文字 → 只留网址; 供应商 / 单价不动
         apply_cell_edit(&mut lib, &mut e, &t, "k", "buy_link", &format!("【淘宝】超值 {n} 点击打开")).unwrap();
-        let r = row(&e, &lib);
-        assert_eq!(r.cells[li], n);
-        assert!(!["5", "8"].contains(&r.cells[pi].as_str()));
+        assert_eq!(get(&row(&e, &lib)), s3("甲店", n, "5"));
+        // 没选供应商, 新链接 + 新单价 → 记成显示的那家的一条新报价, 原来那条的价不改
+        let (mut lib2, mut e3) = (Library::default(), Edits::default());
+        lib2.upsert(lib.find_any(pn).unwrap().clone());
+        e3.links.insert("k".into(), pn.into());
+        apply_cell_edit(&mut lib2, &mut e3, &t, "k", "buy_link", n).unwrap();
+        apply_cell_edit(&mut lib2, &mut e3, &t, "k", "unit_price", "4").unwrap();
+        let d = writeback_diff(&lib2, &t, &row(&e3, &lib2));
+        assert_eq!(d.len(), 2, "{d:?}");
+        writeback_apply(&mut lib2, &mut e3, &t, "k", pn, &d).unwrap();
+        let q: Vec<_> = lib2.find_any(pn).unwrap().suppliers.iter().map(|s| (s.name.clone(), s.url.clone(), s.price.clone())).collect();
+        assert_eq!(q, vec![s3("甲店", a, "5"), s3("乙店", b, "8"), s3("甲店", n, "4")]);
+        assert_eq!(get(&row(&e3, &lib2)), s3("甲店", n, "4"));
         // 供应商 + 单价 → 写回成一条新报价, 原来两条都在; 之后没有剩下的改动
         apply_cell_edit(&mut lib, &mut e, &t, "k", "supplier", "丙店").unwrap();
         apply_cell_edit(&mut lib, &mut e, &t, "k", "unit_price", "3").unwrap();
@@ -875,6 +878,28 @@ mod tests {
         let en = lib.find(&pn2).unwrap();
         assert_eq!(en.suppliers[0].url, n);
         assert!(!en.fields.contains_key("buy_link"));
+    }
+
+    #[test]
+    fn column_view_order_and_hidden() {
+        let t = oym_tpl();
+        let ids = |v: Vec<usize>| v.into_iter().map(|i| t.columns[i].id.clone()).collect::<Vec<_>>();
+        let all: Vec<String> = t.columns.iter().map(|c| c.id.clone()).collect();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(ids(bom_table::col_view(&t.columns, &[], &none)), all);
+        // 最后一列挪到第一列后面, 再挪回去
+        let (first, last, prev) = (all[0].clone(), all[all.len() - 1].clone(), all[all.len() - 2].clone());
+        let o = bom_table::col_move(&t.columns, &[], &last, &first, true);
+        assert_eq!((o[1].clone(), o.len()), (last.clone(), all.len()));
+        assert_eq!(bom_table::col_move(&t.columns, &o, &last, &prev, true), all);
+        assert_eq!(bom_table::col_move(&t.columns, &o, &last, "nope", true), o);
+        // 模板新加的列(顺序里没有)跟在模板里前一列后面; 顺序里已删的列忽略
+        let part: Vec<String> = std::iter::once("gone".to_string()).chain(all.iter().filter(|x| **x != all[2]).cloned()).collect();
+        assert_eq!(ids(bom_table::col_view(&t.columns, &part, &none)), all);
+        // 隐藏; 名称列不能隐藏
+        let name = t.columns.iter().find(|c| !bom_table::col_hideable(c)).unwrap().id.clone();
+        let v = ids(bom_table::col_view(&t.columns, &[], &[last.clone(), name.clone()].into_iter().collect()));
+        assert!(!v.contains(&last) && v.contains(&name));
     }
 
     #[test]

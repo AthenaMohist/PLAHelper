@@ -850,9 +850,10 @@ impl Library {
 }
 
 impl Entry {
-    /// 给 BOM 用的报价: 按 BOM 里选的(加工方式, 供应商, 采购链接)挑一条, 空 = 没选。唯一来源, 单价 / 供应商 / 链接都从它取。
-    /// 选了的必须对上, 或者那条报价没写(加工方式未定 / 没写供应商 / 没写链接); 对上的优先(链接 > 供应商 > 加工方式), 再首选优先。
-    /// 对不上 → None: 不拿别家 / 别的链接的价充数。priced = 只要有价的。
+    /// 给 BOM 用的报价: 按 BOM 里选的(加工方式, 供应商)挑一条, 空 = 没选。唯一来源, 单价 / 供应商 / 默认链接都从它取。
+    /// 选了的必须对上, 或者那条报价没写(加工方式未定 / 没写供应商); 对上的优先(供应商 > 加工方式), 再首选优先。
+    /// 对不上 → None: 不拿别家的价充数。priced = 只要有价的。
+    /// 采购链接不和供应商绑定(用户 2026-12-22): 只在挑中的那家、那个加工方式有好几条报价时, 用来认是哪一条。
     pub fn pick_quote(&self, process: &str, supplier: &str, link: &str, priced: bool) -> Option<usize> {
         // 0 = 对上 / 没选, 1 = 报价没写, None = 写的是别的
         let rank = |want: &str, have: &str| match (want.trim(), have.trim()) {
@@ -861,13 +862,23 @@ impl Entry {
             (_, "") => Some(1),
             _ => None,
         };
-        self.suppliers
+        let ok = |s: &Supplier| !priced || !s.price.trim().is_empty();
+        let base = self
+            .suppliers
             .iter()
             .enumerate()
-            .filter(|(_, s)| !priced || !s.price.trim().is_empty())
-            .filter_map(|(i, s)| Some(((rank(link, &s.url)?, rank(supplier, &s.name)?, rank(process, &s.process)?, i != self.preferred, i), i)))
+            .filter(|(_, s)| ok(s))
+            .filter_map(|(i, s)| Some(((rank(supplier, &s.name)?, rank(process, &s.process)?, i != self.preferred, i), i)))
             .min()
-            .map(|(_, i)| i)
+            .map(|(_, i)| i)?;
+        let b = &self.suppliers[base];
+        self.same_quote(&b.name, &b.process, link).filter(|&i| ok(&self.suppliers[i])).or(Some(base))
+    }
+
+    /// 这家 + 这个加工方式 + 这个链接的那条(链接空 = None)。
+    fn same_quote(&self, name: &str, process: &str, link: &str) -> Option<usize> {
+        let l = link.trim();
+        self.suppliers.iter().position(|s| !l.is_empty() && s.url.trim() == l && s.name.trim() == name.trim() && s.process.trim() == process.trim())
     }
 
     /// 库里有没有这家 / 这个链接在这个加工方式下的报价(空 = 不限; 加工方式未定的也算; 没填价也算)。
@@ -876,17 +887,29 @@ impl Entry {
         self.suppliers.iter().any(|s| (n.is_empty() || s.name.trim() == n) && (l.is_empty() || s.url.trim() == l) && (p.is_empty() || s.process.trim() == p || s.process.trim().is_empty()))
     }
 
-    /// 把供应商 / 链接记进库: 给挑中的那条报价补上没写的; 没有合适的 → 新加一条(原有的都留着)。返回下标。
+    /// 把供应商 / 链接记进库: 给挑中的那条报价补上没写的; 它已经有别的链接 → 同一家新加一条(原有的都留着)。返回下标。
     pub fn attach_quote(&mut self, process: &str, supplier: &str, link: &str) -> usize {
-        let i = self.pick_quote(process, supplier, link, true).or_else(|| self.pick_quote(process, supplier, link, false));
-        self.fill_quote(i, process, supplier, link)
+        self.quote_slot(process, supplier, link, false)
     }
 
-    /// 写单价用: 挑中的那条正好是这个加工方式的就写它, 否则新加一条这个加工方式的。返回下标。
+    /// 写单价用: 同 attach_quote, 但只写正好是这个加工方式的报价, 没有就新加。返回下标。
     pub fn price_slot(&mut self, process: &str, supplier: &str, link: &str) -> usize {
-        let same = |i: &usize| self.suppliers[*i].process.trim() == process.trim();
-        let i = self.pick_quote(process, supplier, link, true).filter(same).or_else(|| self.pick_quote(process, supplier, link, false).filter(same));
-        self.fill_quote(i, process, supplier, link)
+        self.quote_slot(process, supplier, link, true)
+    }
+
+    fn quote_slot(&mut self, process: &str, supplier: &str, link: &str, exact: bool) -> usize {
+        let same = |i: &usize| !exact || self.suppliers[*i].process.trim() == process.trim();
+        let (priced, any) = (self.pick_quote(process, supplier, link, true), self.pick_quote(process, supplier, link, false));
+        let base = priced.filter(same).or(any.filter(same));
+        // 没选供应商 = 用着的那条报价的供应商(BOM 里显示的就是它)
+        let name = if supplier.trim().is_empty() { priced.or(any).map(|i| self.suppliers[i].name.clone()).unwrap_or_default() } else { supplier.to_string() };
+        if let Some(i) = self.same_quote(&name, process, link) {
+            return i;
+        }
+        // 库里别处已经有这个链接(如别家的): 不往这家抄
+        let link = if self.has_quote("", "", link) { "" } else { link.trim() };
+        let i = base.filter(|&i| link.is_empty() || self.suppliers[i].url.trim().is_empty());
+        self.fill_quote(i, process, &name, link)
     }
 
     /// 标识变了(没料号的条目 = sku:<供应商>:<料号>, 改供应商名会变)→ 旧标识记进 former, BOM 里的链接照样认。
