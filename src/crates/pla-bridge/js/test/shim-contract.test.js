@@ -1706,6 +1706,38 @@ const callAsync = async (name, args) => JSON.parse(await run(`window.__PLA__.cal
     assert.ok(Math.abs(pp.halfHeight / pose.halfHeight - 1) < 1e-5, JSON.stringify(pp));
     pp.center.forEach((x, i) => assert.ok(Math.abs(x - pose.center[i]) < 1e-4, JSON.stringify(pp)));
     vp.camMode = 'orthographic';
+    // anim: 从当前视角平滑过渡(平移 + 旋转 + 缩放), 不突变; 到点和直接摆的一样; 中途别处摆相机 → 让位
+    // 仿 26.2.3 实测: 透视时直接摆相机, 紧接着的那次 update 会把镜头缩放写成临时值(再 update 一次才回来)
+    const oc0 = vp.orbitControls, upd0 = oc0.update;
+    vp.camera.updateProjectionMatrix = () => {};
+    oc0.update = function () { this.updates++; if (vp.camMode === 'perspective') { vp.camera.zoom = this.zoom * 0.1; setTimeout(() => { if (vp.camMode === 'perspective') vp.camera.zoom = this.zoom; }, 4); } };
+    for (const m of ['orthographic', 'perspective']) {
+      vp.camMode = m;
+      vp.camera.isPerspectiveCamera = m === 'perspective';
+      if (m === 'perspective') vp.camera.zoom = oc0.zoom;
+      const go = (o) => call('cam.view', Object.assign({ of: [id], shot: false, keepMode: true }, o));
+      const qd = (a, b) => 1 - Math.abs(a.reduce((s, x, i) => s + x * b[i], 0));
+      go({ view: 'top', margin: 6 });
+      const a0 = call('cam.pose').v;
+      assert.ok(go({ pose, anim: 300 }).ok);
+      const seen = [call('cam.pose').v];
+      assert.ok(qd(seen[0].q, a0.q) < 1e-6 && Math.abs(seen[0].halfHeight / a0.halfHeight - 1) < 1e-5, m + ': 从当前视角开始');
+      for (let i = 0; i < 9; i++) { await new Promise((r) => setTimeout(r, 30)); seen.push(call('cam.pose').v); }
+      for (let i = 1; i < seen.length; i++) assert.ok(seen[i].halfHeight <= seen[i - 1].halfHeight * (1 + 1e-6), m + ': 缩放单调');
+      assert.ok(seen.some((p) => p.halfHeight < a0.halfHeight * 0.9 && p.halfHeight > pose.halfHeight * 1.1 && qd(p.q, a0.q) > 1e-3 && qd(p.q, pose.q) > 1e-3), m + ': 有中间过程');
+      await new Promise((r) => setTimeout(r, 350));
+      const e = call('cam.pose').v;
+      assert.ok(qd(e.q, pose.q) < 1e-9 && Math.abs(e.halfHeight / pose.halfHeight - 1) < 1e-5, m + ': 到位 ' + JSON.stringify(e));
+      go({ view: 'top', anim: 300 });
+      go({ pose });
+      assert.ok(Math.abs(call('cam.pose').v.halfHeight / pose.halfHeight - 1) < 1e-5, m + ': 摆完当场就是对的缩放, 不等下一帧');
+      await new Promise((r) => setTimeout(r, 400));
+      assert.ok(qd(call('cam.pose').v.q, pose.q) < 1e-9, m + ': 被直接摆的取代');
+    }
+    vp.camMode = 'orthographic';
+    oc0.update = upd0;
+    delete vp.camera.isPerspectiveCamera;
+    delete vp.camera.updateProjectionMatrix;
     // settle: 等画过一帧再截
     const nr = vp.renders2.length, late = callAsync('cam.thumbnail', { maxWidth: 100, settle: 2000 });
     assert.strictEqual(vp.renders2.length, nr, '还没截');

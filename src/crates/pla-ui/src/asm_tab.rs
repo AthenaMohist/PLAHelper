@@ -26,8 +26,10 @@ enum AsmDrag {
 }
 
 const PLAY_EVERY: Duration = Duration::from_millis(1100);
+/// 切视角的过渡时间(平移 + 旋转 + 缩放)。播放时排在"到位"和"下一步开始移动"之间: SETTLE_AFTER + 它 < PLAY_EVERY_VIEW。
+const VIEW_MS: u32 = 800;
 /// 跟随视角时每步多停一会儿: 切了视角要先看清零件在哪, 再动。
-const PLAY_EVERY_VIEW: Duration = Duration::from_millis(1700);
+const PLAY_EVERY_VIEW: Duration = Duration::from_millis(1900);
 /// 只显示当前步: 这一步移动到位后停多久再换到下一步的零件。
 const SETTLE_AFTER: Duration = Duration::from_millis(ANIM_MS as u64 + 150);
 
@@ -249,6 +251,7 @@ impl PlaApp {
     fn asm_send_view(&mut self, i: usize, bbox: &Value) {
         let mut args = asm::book_cam(&self.asm.data.steps[i], bbox);
         args["keepMode"] = json!(true);
+        args["anim"] = json!(VIEW_MS); // 平滑过渡, 不突然跳过去
         self.asm.view_sent = true;
         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::CAM_VIEW, args });
     }

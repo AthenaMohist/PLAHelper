@@ -1005,6 +1005,7 @@
   // 顺序: 先写相机, 再写轨道控制器(当前值 + *End 两份, 否则阻尼插值会拉回), 最后 update + 重绘。
   // 投影参数只在透视相机上写(正交 ProxyCamera 的 updateProjectionMatrix 有破坏性副作用, R7-31h)。
   def('cam.set', 'cam.write', function (o) {
+    if (state.camTween && !state.camTween.own) state.camTween.end();   // 别处要摆相机 → 过渡让位
     var cam = need('vp.camera');
     cam.position.set(o.px, o.py, o.pz);
     cam.quaternion.set(o.qx, o.qy, o.qz, o.qw);
@@ -1037,6 +1038,8 @@
     }
     if (persp && proj) { try { cam.updateProjectionMatrix(); } catch (e) {} }
     call0(oc, 'oc.update');
+    // 透视: 直接摆相机后的这次 update 会把镜头缩放写成临时值, 再下一次才回来(实测 2026-12-23) → 立刻写回, 否则过渡时画面忽大忽小
+    if (persp && typeof o.zoom === 'number' && cam.zoom !== o.zoom) { cam.zoom = o.zoom; try { cam.updateProjectionMatrix(); } catch (e) {} }
     // 标记轨道控制器"需要更新": 否则它的更新循环要等下一次交互才跑(R21 用户反馈: 恢复后缩放要动一下视口才生效)。
     markOrbitDirty(oc);
     call0(viewport(), 'vp.render');
@@ -2633,10 +2636,48 @@
     return [ix * w + iw * -x + iy * -z - iz * -y, iy * w + iw * -y + iz * -x - ix * -z, iz * w + iw * -z + ix * -y - iy * -x];
   }
 
+  // 视角过渡: from / to = { q, center, hh }(内部单位; hh = 可见半高), put(s) 摆到一个中间状态, finish() = 终点。
+  // 朝向走球面插值, 中心直线, 可见高度按比例(等比)变。用户按鼠标 / 滚轮 → 停在当时的位置; 窗口不画 → 到点直接到位。
+  function camTween(from, to, ms, put, finish) {
+    if (state.camTween) state.camTween.end();
+    var q1 = to.q.slice(), d = from.q[0] * q1[0] + from.q[1] * q1[1] + from.q[2] * q1[2] + from.q[3] * q1[3];
+    if (d < 0) { q1 = q1.map(function (x) { return -x; }); d = -d; }
+    var th = Math.acos(Math.min(1, d)), st = Math.sin(th), t0 = Date.now(), evs = ['pointerdown', 'wheel'];
+    var job = { own: false, stop: false };
+    var listen = typeof W.addEventListener === 'function' && typeof W.removeEventListener === 'function';
+    job.end = function () {
+      if (job.stop) return;
+      job.stop = true;
+      clearTimeout(job.timer);
+      if (listen) evs.forEach(function (e) { W.removeEventListener(e, job.end, true); });
+      if (state.camTween === job) state.camTween = null;
+    };
+    state.camTween = job;
+    if (listen) evs.forEach(function (e) { W.addEventListener(e, job.end, true); });
+    var own = function (f) { job.own = true; try { f(); } catch (e) { job.end(); } finally { job.own = false; } };
+    var done = function () { if (job.stop) return; own(finish); job.end(); };
+    var raf = typeof W.requestAnimationFrame === 'function' ? function (f) { W.requestAnimationFrame(f); } : function (f) { setTimeout(f, 16); };
+    var step = function () {
+      if (job.stop) return;
+      var u = (Date.now() - t0) / ms;
+      if (u >= 1) { done(); return; }
+      var s = u * u * u * (u * (u * 6 - 15) + 10), g = 1 - s;   // 起步和到位都平缓
+      var w0 = st < 1e-6 ? g : Math.sin(g * th) / st, w1 = st < 1e-6 ? s : Math.sin(s * th) / st;
+      var q = [0, 1, 2, 3].map(function (i) { return from.q[i] * w0 + q1[i] * w1; }), l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+      own(function () {
+        put({ q: q.map(function (x) { return x / l; }), center: [0, 1, 2].map(function (i) { return from.center[i] * g + to.center[i] * s; }), hh: Math.pow(from.hh, g) * Math.pow(to.hh, s) });
+      });
+      raf(step);
+    };
+    job.timer = setTimeout(done, ms + 250);
+    raf(step);
+  }
+
   // args = { view?: front|back|left|right|top|bottom|iso(默认)|current(保持当前朝向), of?: [物体], bbox?: [[min],[max]](文档单位, 代替 of),
   //          margin?: 1.15, maxWidth?: 960, keep?: false, shot?: true,
   //          pose?: cam.pose 的回包(记下的视角: 朝向 + 中心 + 可见高度; 代替 view, 不自动缩放),
-  //          keepMode?: true(透视就留在透视, 不切正交; 给用户自己看的, 不是截图) }
+  //          keepMode?: true(透视就留在透视, 不切正交; 给用户自己看的, 不是截图),
+  //          anim?: ms(从当前视角平滑过渡过去: 平移 + 旋转 + 缩放; 只和 shot: false 一起用, 立即返回) }
   // → { view, data(PNG base64), width, height, target(文档单位), zoom, restored }
   def('cam.view', 'cam.write', function (a) {
     a = a || {};
@@ -2698,7 +2739,21 @@
       c.orbit.focal = [0, 0, 0]; c.orbit.focalEnd = [0, 0, 0];
       c.orbit.radius = R; c.orbit.radiusEnd = R;
       c.orbit.zoom = zoom; c.orbit.zoomEnd = zoom;
-      API['cam.set'].fn(c);
+      if (Number(a.anim) > 0 && a.shot === false) {
+        var p0 = API['cam.pose'].fn(a);
+        camTween({ q: p0.q, center: p0.center.map(function (x) { return x * k; }), hh: p0.halfHeight * k },
+                 { q: B.q, center: center, hh: Math.max(hh, hw / aspect, 1e-9) * margin }, Number(a.anim),
+                 function (s) {
+                   var m = JSON.parse(JSON.stringify(c)), z = qrot(s.q, [0, 0, 1]);
+                   var r = persp ? s.hh * (cam.zoom || 1) / Math.tan(cam.fov * Math.PI / 360) : R;
+                   m.px = s.center[0] + z[0] * r; m.py = s.center[1] + z[1] * r; m.pz = s.center[2] + z[2] * r;
+                   m.qx = s.q[0]; m.qy = s.q[1]; m.qz = s.q[2]; m.qw = s.q[3];
+                   m.orbit.target = m.orbit.targetEnd = s.center;
+                   m.orbit.radius = m.orbit.radiusEnd = r;
+                   if (!persp) m.orbit.zoom = m.orbit.zoomEnd = top / s.hh;
+                   API['cam.set'].fn(m);
+                 }, function () { API['cam.set'].fn(c); });
+      } else API['cam.set'].fn(c);
       // shot: false = 只摆相机、不截(调用方隔一个任务再 cam.thumbnail, 然后 cam.viewRestore)。
       // 实测 2026-11-17(窗口可见时): 同一个同步调用里 set 完立刻渲染, 画面还是旧相机; 隔开一次调用再截就对了。
       if (a.shot === false) {
