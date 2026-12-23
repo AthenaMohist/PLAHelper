@@ -216,7 +216,7 @@ The spec, a map (bodies, solid ids, undo range) and a log are saved under the do
             "items": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}},
             "title": {"type": "string"}, "note": {"type": "string"}, "confirmed": {"type": "boolean"}, "trail": {"type": "boolean"}, "follows": {}, "view": {"type": ["string", "null"]}, "rest": {"type": "array", "items": {"type": "number"}, "description": "set_step: rest position [x,y,z] of a stage (set it on the first, fixed step of the stage); the whole stage sits there, it is not an assembly move"},
             "path": {"type": "array", "items": {"type": "object", "properties": {"dir": {}, "dist": {"type": "number"}}, "required": ["dir", "dist"]}},
-            "explode_scale": {"type": "number"}, "trails": {"type": "boolean"}, "only_current_trail": {"type": "boolean"}, "trails_on_top": {"type": "boolean"},
+            "explode_scale": {"type": "number"}, "trails": {"type": "boolean"}, "only_current_trail": {"type": "boolean"}, "trails_on_top": {"type": "boolean"}, "follow_view": {"type": "boolean", "description": "settings: while playing in the Assembly tab the viewport switches to each step's view (default view when a step has none)"},
             "cursor": {"type": "integer"}, "scale": {"type": "number"}}, "required": ["action"]}},
         {"name": "bom_export", "annotations": {"destructiveHint": true},
          "description": "Export a document's BOM as CSV (next to the document, under .pla/bom). doc = foreground / background; scope = configuration name.",
@@ -1353,7 +1353,7 @@ fn asm_json(a: &pla_ui::assembly::Assembly) -> Value {
                 "offset_exploded": a.offset_full(i, 0, 1.0).1 })
         })
         .collect();
-    json!({ "steps": steps, "explode_scale": a.explode_scale, "trails": a.trails, "only_current_trail": a.only_current_trail, "trails_on_top": a.trails_on_top, "bom_config": a.bom_config })
+    json!({ "steps": steps, "explode_scale": a.explode_scale, "trails": a.trails, "only_current_trail": a.only_current_trail, "trails_on_top": a.trails_on_top, "follow_view": a.follow_view, "bom_config": a.bom_config })
 }
 
 fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
@@ -1508,6 +1508,9 @@ fn assembly_tool(d: &Doc, a: &Value) -> Result<Value, String> {
             }
             if let Some(b) = a["trails_on_top"].as_bool() {
                 data.trails_on_top = b;
+            }
+            if let Some(b) = a["follow_view"].as_bool() {
+                data.follow_view = b;
             }
             save(&data)?;
             Ok(json!({ "assembly": asm_json(&data) }))

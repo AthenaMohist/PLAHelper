@@ -174,6 +174,9 @@ pub struct Assembly {
     pub only_current_trail: bool,
     #[serde(default)]
     pub trails_on_top: bool,
+    /// 播放 / 逐步前进时, 视口自动切到每一步的视角(没指定的 = 默认视角, 自动缩放)。
+    #[serde(default)]
+    pub follow_view: bool,
     #[serde(default)]
     pub next_id: u32,
     /// 绑定的 BOM 配置(Some("") = 模型视图; None = 不绑定, 全局按接触规划)。
@@ -183,7 +186,7 @@ pub struct Assembly {
 
 impl Default for Assembly {
     fn default() -> Self {
-        Assembly { version: 1, steps: Vec::new(), explode_scale: 1.0, trails: true, only_current_trail: false, trails_on_top: false, next_id: 0, bom_config: None }
+        Assembly { version: 1, steps: Vec::new(), explode_scale: 1.0, trails: true, only_current_trail: false, trails_on_top: false, follow_view: false, next_id: 0, bom_config: None }
     }
 }
 
@@ -1639,13 +1642,18 @@ pub fn book_show(a: &Assembly, step: usize, after: bool, tint: u32) -> Value {
     let k = a.steps[step].view.as_ref().and_then(|v| v.scale).unwrap_or(a.explode_scale);
     let k = if k < 0.01 { 1.0 } else { k };
     let at = |after: bool| show_args(&a, &ViewOpts { cursor: step + after as usize, k, hide_after: true, only_current: true, focus: Some(step), tint_current: Some(tint), ..Default::default() });
-    let (mut v, other) = (at(after), at(!after));
+    let mut v = at(after);
+    frame_with(&mut v, &at(!after));
+    v
+}
+
+/// 取景时把 other 里各件的位置也算进去(同一套步骤的 show_args): 装之前、装好以后都在画面里。
+pub fn frame_with(v: &mut Value, other: &Value) {
     for (p, q) in v["parts"].as_array_mut().into_iter().flatten().zip(other["parts"].as_array().into_iter().flatten()) {
         if q["offset"].is_array() {
             p["also"] = q["offset"].clone();
         }
     }
-    v
 }
 
 /// 一页的取景(垫片 cam.view 的参数): 步骤指定的视角; 没指定 = 默认视角, 自动缩放到这一页显示的零件。不看用户当前的视角。
@@ -1932,8 +1940,10 @@ mod tests {
         a.steps[1].view = Some(StepView::custom(json!({ "halfHeight": 5.0 }), 1.5));
         assert_eq!(book_show(&a, 1, false, 1)["parts"][1]["offset"], json!([0.0, 0.0, 75.0]), "按记视角时的爆炸系数摆");
         assert_eq!(book_cam(&a.steps[1], &Value::Null)["pose"]["halfHeight"], json!(5.0));
+        a.follow_view = true;
         let back: Assembly = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(back, a, "视角存得下来");
+        assert!(!serde_json::from_str::<Assembly>("{}").unwrap().follow_view, "旧存档没有这一项 = 不跟随");
     }
 
     /// 用户 2026-12-23: 一颗螺丝跟随另一颗(自己没有路径)→ 两颗一起等着、一起装上, 算同一步; 以前当成静止件, 播放时直接消失。

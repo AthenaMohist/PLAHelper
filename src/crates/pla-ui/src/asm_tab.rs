@@ -26,6 +26,8 @@ enum AsmDrag {
 }
 
 const PLAY_EVERY: Duration = Duration::from_millis(1100);
+/// 跟随视角时每步多停一会儿: 切了视角要先看清零件在哪, 再动。
+const PLAY_EVERY_VIEW: Duration = Duration::from_millis(1700);
 /// 只显示当前步: 这一步移动到位后停多久再换到下一步的零件。
 const SETTLE_AFTER: Duration = Duration::from_millis(ANIM_MS as u64 + 150);
 
@@ -129,7 +131,7 @@ impl PlaApp {
         }
         // 播放
         if let Some(t) = self.asm.play {
-            if t.elapsed() >= PLAY_EVERY {
+            if t.elapsed() >= if self.asm.data.follow_view { PLAY_EVERY_VIEW } else { PLAY_EVERY } {
                 if self.asm.cursor < self.asm.data.steps.len() {
                     self.asm.play = Some(Instant::now());
                     self.asm_advance();
@@ -139,6 +141,7 @@ impl PlaApp {
             }
         }
         if self.asm.settle.is_some_and(|t| Instant::now() >= t) {
+            self.asm_follow();
             self.asm_push(0);
         }
         // 滑块: 拖动中最多每 60 ms 发一次
@@ -212,14 +215,16 @@ impl PlaApp {
     fn asm_advance(&mut self) {
         let still = self.asm.data.still();
         let c = asm::next_move(&still, self.asm.cursor);
-        // 还没显示过 / 上一拍没走完: 先把要装的零件摆到等着的位置, 才看得到它移动
-        if !self.asm.shown || self.asm.settle.is_some() {
+        let follow = self.asm.data.follow_view;
+        // 还没显示过 / 上一拍没走完 / 要先切到这一步的视角: 先把要装的零件摆到等着的位置, 才看得到它移动
+        if !self.asm.shown || self.asm.settle.is_some() || follow {
             self.asm.cursor = c;
+            self.asm_follow();
             self.asm_push(0);
         }
         self.asm.cursor = asm::next_move(&still, c + 1);
         self.asm_sel_cursor();
-        if self.asm.data.only_current_trail && c < still.len() {
+        if (self.asm.data.only_current_trail || follow) && c < still.len() {
             self.asm_push_at(ANIM_MS, Some(c));
             self.asm.settle = Some(Instant::now() + SETTLE_AFTER);
         } else {
@@ -248,6 +253,13 @@ impl PlaApp {
         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::CAM_VIEW, args });
     }
 
+    /// 「跟随视角」: 下一次显示后, 视口切到光标这一步的视角(没指定 = 默认视角)。全部装好了就不动。
+    fn asm_follow(&mut self) {
+        if self.asm.data.follow_view {
+            self.asm.goto = self.asm.data.steps.get(self.asm.cursor).map(|s| s.id.clone());
+        }
+    }
+
     /// 按当前光标 / 系数发一次 asm.show(编辑模式下再刷新把手)。
     fn asm_push(&mut self, anim: u32) {
         self.asm_push_at(anim, None);
@@ -256,10 +268,15 @@ impl PlaApp {
     fn asm_push_at(&mut self, anim: u32, focus: Option<usize>) {
         self.asm.settle = None;
         if self.asm.book.is_some() {
+            self.asm.goto = None;
             return; // 作业指导书在逐页截图, 别改它的画面
         }
         let o = ViewOpts { cursor: self.asm.cursor, k: self.asm.data.explode_scale, only_current: self.asm.data.only_current_trail, focus, anim_ms: anim, ..Default::default() };
-        let args = asm::show_args(&self.asm.data, &o);
+        let mut args = asm::show_args(&self.asm.data, &o);
+        if self.asm.goto.is_some() {
+            // 要按这次的零件取景: 装好以后的位置也算进去, 移动时不会跑出画面
+            asm::frame_with(&mut args, &asm::show_args(&self.asm.data, &ViewOpts { cursor: o.cursor + 1, focus: Some(focus.unwrap_or(o.cursor)), ..o }));
+        }
         self.cdp.send(pla_bridge::cdp::CdpCmd::Call { name: api::ASM_SHOW, args });
         self.asm.shown = true;
         if self.asm.edit && focus.is_none() {
@@ -563,6 +580,7 @@ impl PlaApp {
         self.asm.edit = false;
         self.asm.play = None;
         self.asm.settle = None;
+        self.asm.goto = None;
         self.asm.book = Some(Book { i: 0, plan, pages: Vec::new(), data: self.asm.data.clone(), before: None, frame: None });
         self.asm_book_show();
     }
@@ -739,12 +757,14 @@ impl PlaApp {
                 self.asm.cursor = asm::next_move(&still, 0);
                 self.asm.play = None;
                 self.asm_sel_cursor();
+                self.asm_follow();
                 self.asm_push(if only { 0 } else { ANIM_MS });
             }
             let prev = asm::prev_move(&still, self.asm.cursor);
             if ui.add_enabled(prev.is_some() && !busy, egui::Button::new("◀")).on_hover_text(tr("上一步", "Previous step")).clicked() {
                 self.asm.cursor = prev.unwrap_or(0);
                 self.asm_sel_cursor();
+                self.asm_follow();
                 self.asm_push(ANIM_MS);
             }
             let (done, all) = (still.iter().take(self.asm.cursor).filter(|s| !**s).count(), still.iter().filter(|s| !**s).count());
@@ -767,6 +787,7 @@ impl PlaApp {
                     self.asm.play = None;
                 } else {
                     self.asm.cursor = asm::next_move(&still, if self.asm.cursor >= n { 0 } else { self.asm.cursor });
+                    self.asm_follow();
                     self.asm_push(if only { 0 } else { ANIM_MS });
                     self.asm.play = Some(Instant::now());
                 }
@@ -818,6 +839,16 @@ impl PlaApp {
                 .add_enabled(self.asm.data.trails, egui::Checkbox::new(&mut self.asm.data.trails_on_top, tr("透过零件", "Through parts")))
                 .on_hover_text(tr("虚线画在最前面, 不被零件挡住", "Draw lines on top, never hidden by parts"))
                 .changed();
+            if ui
+                .checkbox(&mut self.asm.data.follow_view, tr("跟随视角", "Follow view"))
+                .on_hover_text(tr("播放和逐步前进 / 后退时, 视口自动切到每一步记下的视角; 没指定视角的步骤用默认视角(等轴测, 自动缩放)", "While playing or stepping, the viewport switches to each step's saved view; steps without one use the default view (isometric, fitted)"))
+                .changed()
+            {
+                changed = true;
+                if self.asm.shown {
+                    self.asm_follow(); // 勾上就先切到当前这一步
+                }
+            }
             if changed {
                 self.asm_save();
                 if self.asm.shown {
