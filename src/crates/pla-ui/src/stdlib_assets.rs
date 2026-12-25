@@ -380,6 +380,21 @@ fn pack_name(name: &str) -> String {
     format!("PLAhelper JLC {}.plasticitypack", base.trim())
 }
 
+/// 资产显示名: 规格在前("M4 六角螺母 GB/T 6170")。Plasticity 的 Assets 面板只显示名字开头一小段、也没有悬浮全名,
+/// 规格放后面就分不出大小(用户 2026-12-25)。型材: 截面 / 类型 / 壁厚在前, "欧标40" 挪到最后(系列看 pack 名)。
+pub fn display_name(group: &str, name: &str, label: &str) -> String {
+    if group == "profile" {
+        return match name.split_once(' ') {
+            Some((std, rest)) => format!("{rest} {std}"),
+            None => name.to_string(),
+        };
+    }
+    match name.strip_suffix(label) {
+        Some(series) if !label.is_empty() && !series.trim().is_empty() => format!("{label} {}", series.trim()),
+        _ => name.to_string(),
+    }
+}
+
 fn num_after(s: &str, key: char) -> Option<f64> {
     let i = s.rfind(key)?;
     let t: String = s[i + 1..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
@@ -410,7 +425,7 @@ pub fn packs_from_manifest(root: &Path, only: &[String]) -> Result<Vec<(String, 
         let file = root.join(p["file"].as_str().unwrap());
         // 导入要等多少个实体 = 文件里的实体数(三组合有的分三件, 有的已合成一件)
         let expect = std::fs::read_to_string(&file).map(|t| t.matches("MANIFOLD_SOLID_BREP").count().max(1)).unwrap_or(1);
-        let it = json!({ "import": file.display().to_string(), "name": name, "item": item, "group": p["group"], "d": d, "l": l, "sku": p["sku"], "expect": expect });
+        let it = json!({ "import": file.display().to_string(), "name": display_name(p["group"].as_str().unwrap_or(""), &name, label), "item": item, "group": p["group"], "d": d, "l": l, "sku": p["sku"], "expect": expect });
         match by.iter_mut().find(|x| x.0 == item) {
             Some(x) => x.2.push(it),
             None => by.push((item.clone(), pack_name(if series.is_empty() { &item } else { &series }), vec![it])),
@@ -548,6 +563,8 @@ mod tests {
         assert_eq!(p.len(), 2);
         let shcs = p.iter().find(|x| x.0 == "shcs").unwrap();
         assert_eq!(shcs.1, "PLAhelper JLC 内六角圆柱头螺钉 GB-T 70.1.plasticitypack");
+        assert_eq!(shcs.2[0]["name"], "M3x10 内六角圆柱头螺钉 GB/T 70.1", "规格在前");
+        assert_eq!(p.iter().find(|x| x.0 == "eu4040").unwrap().2[0]["name"], "4040 标准 壁厚2.4 L100 欧标40");
         assert_eq!(shcs.2[0]["d"], json!(3.0), "按规格排序");
         assert_eq!(shcs.2[1]["l"], json!(10.0));
         assert_eq!(p.iter().find(|x| x.0 == "eu4040").unwrap().2[0]["l"], json!(100.0));
